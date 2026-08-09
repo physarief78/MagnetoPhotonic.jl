@@ -14,8 +14,8 @@ plus an honest list of what it does *not* do yet.
 | **Sources** | `GaussianPulse` / `ContinuousSource`; `PointSource`, `PlaneSource`, guided `ModeSource` |
 | **Mode solver** | scalar waveguide eigenmode (`solve_waveguide_mode`) for mode sources/overlap |
 | **Monitors** | `PointMonitor`, `FieldMonitor` (slices), `FluxMonitor` (signed Poynting), `DFTMonitor`, and the polarimetric `ProbeReadout` |
-| **Magneto-optics** | tunable two-sublattice GdFeCo: 4-temperature bath + two-sublattice **LLB** + magnetization-dependent gyrotropy |
-| **Read-out** | pump–probe **T / R / A**, **Faraday & Kerr** rotation + ellipticity, group delay, switched fraction |
+| **Magneto-optics** | tunable two-sublattice GdFeCo: 4-temperature bath + two-sublattice **LLB**, selectable AOS switching models, optional Langevin noise, and magnetization-dependent gyrotropy |
+| **Read-out** | pump-probe **T / R / A**, **Faraday & Kerr** rotation + ellipticity, true reference-subtracted reflected Kerr, group delay, switched fraction |
 | **Geometry** | `Box`, `PolygonShape`, `Waveguide`, `TaperedWaveguide`, `Cylinder`, `Letter`; `Scene` builder; OBJ/SVG export; device library (`not_gate_60um`, …) |
 | **I/O & viz** | HDF5 schema I/O; field video; device cross-sections / 3-D renders (optional extensions) |
 | **Backends** | CPU and CUDA via KernelAbstractions, with a native `@cuda` Maxwell fast path |
@@ -26,10 +26,14 @@ plus an honest list of what it does *not* do yet.
   signed power flux, near-field DFT amplitudes.
 - **All-optical switching**: the full coupled pump dynamics — absorbed power → 4-temperature
   evolution → LLB sublattice reversal — yielding per-cell temperatures, magnetizations, switched
-  fraction, and the transient ferromagnetic window.
+  fraction, branch occupancy for M=0 starts, and the transient ferromagnetic window. The default
+  `:forced` switching model preserves the v0.1 validation path; `:physical` and
+  `:physical_calibrated` expose the July-campaign physical/latch variants.
 - **Magneto-optic read-out**: launch a probe through frozen *initial* and *switched* magnetic
   states and recover the polarization rotation contrast (the logic output), with a bare-waveguide
-  reference normalization for T/R/A.
+  reference normalization for T/R/A. A chained incident Jones reference separates the true
+  reflected Kerr signal from the incident-contaminated pre-plane field, and the MO consistency
+  helper decomposes the geometric Kerr pedestal from the odd-in-M MOKE signal.
 
 ## Backends and GPU
 
@@ -57,6 +61,12 @@ On the reference 3-D production device (a 4099×190×100 non-uniform mesh, ≈ 7
 consumer **GeForce RTX 3050 (6 GB)**, the coupled pump runs at roughly **90–96 s per 1000 steps**,
 at parity with the hand-written CUDA reference (~92.7 s/1000). The Maxwell kernels dominate
 (~98 % of step time); the 4-temperature/LLB and read-out add ~1–2 %.
+
+The v0.2 AOS campaign features are flag-gated. With the defaults
+`switching_model=:forced`, `stochastic_noise=false`, and
+`initial_magnetization=:equilibrium`, the hot path remains the same performance-oriented
+configuration. Stochastic runs add a single `(N_material, 6)` noise buffer and refresh it only
+before multiphysics windows.
 
 !!! note "Measuring fairly on a laptop GPU"
     A consumer card boost-clocks when cool and throttles under sustained load, so **absolute**

@@ -34,9 +34,10 @@ ENV["PROBE_SPEED_STEPS"] = STEPS
 get!(ENV, "PACKAGE_VALIDATION_DIR",
      abspath(joinpath(@__DIR__, "..", "..", "PackageValidation_PerfTest")))
 
-@info "perf test: production-exact probe, profiled" steps = STEPS outdir = ENV["PACKAGE_VALIDATION_DIR"]
+@info "perf test: production-exact probe, profiled" steps=STEPS outdir=basename(normpath(ENV["PACKAGE_VALIDATION_DIR"]))
 
 # replicate_production.jl reads its tier from ARGS[1] at include time.
 empty!(ARGS)
 push!(ARGS, "probespeed")
 include(joinpath(@__DIR__, "replicate_production.jl"))
+run_probespeed()

@@ -1,19 +1,15 @@
 using Documenter
 
-# ┌──────────────────────────────────────────────────────────────────────────┐
-# │ The Documentation GitHub Action deploys the built site to                  │
-# │   https://physarief78.github.io/MagnetoPhotonic.jl                         │
-# │ via the gh-pages branch. For that to work the repo needs EITHER            │
-# │ "Read and write" workflow permissions (Settings → Actions → General) so    │
-# │ the default GITHUB_TOKEN can push gh-pages, OR a DOCUMENTER_KEY deploy      │
-# │ secret (see the README). GH_USER/GH_REPO must match the actual repo.       │
-# └──────────────────────────────────────────────────────────────────────────┘
+# Pull requests build the site without deployment credentials. Trusted push
+# jobs set DOCS_DEPLOY=true and use the job-scoped GITHUB_TOKEN to update the
+# gh-pages branch. GH_USER/GH_REPO must match the actual repository.
 const GH_USER = "physarief78"        # GitHub username (repo owner)
 const GH_REPO = "MagnetoPhotonic.jl" # repository name
 
 makedocs(
     sitename = "MagnetoPhotonic.jl",
     authors = "Muhammad Arief Mulyana",
+    build = get(ENV, "DOCS_BUILD_DIR", "build"),
     repo = Remotes.GitHub(GH_USER, GH_REPO),
     format = Documenter.HTML(
         prettyurls = get(ENV, "CI", "false") == "true",
@@ -38,9 +34,11 @@ makedocs(
     warnonly = true,
 )
 
-# Deploys to GitHub Pages (gh-pages branch) on push to `main` via .github/workflows/Documentation.yml.
-deploydocs(
-    repo = "github.com/$(GH_USER)/$(GH_REPO).git",  # VERIFY
-    devbranch = "main",
-    push_preview = true,
-)
+# Deployment is opt-in so local and pull-request builds never attempt a push.
+if get(ENV, "DOCS_DEPLOY", "false") == "true"
+    deploydocs(
+        repo = "github.com/$(GH_USER)/$(GH_REPO).git",  # VERIFY
+        devbranch = "main",
+        push_preview = false,
+    )
+end

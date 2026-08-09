@@ -87,6 +87,8 @@ A grouped overview of the public surface. All names are exported by `using Magne
 | `run_pump_probe_sim(config; model, thermal_kick, relax_steps, …)` | high-level switching driver |
 | `FDTDState`, `step!`, `relax_step!`, `run!` | low-level coupled solver |
 | `ThermalState`, `MagnetizationState`, `llb_step`, `build_m_eq_lut` | 4TM / LLB building blocks |
+| `switching_model_id`, `initial_magnetization_id`, `thermal_field_sigma` | AOS model flags and Langevin FDT helper |
+| `hot_electron_drive`, `exchange_scatter_angular_momentum`, `switching_diagnostics` | physical switching helpers and state-relative diagnostics |
 | `probe_jones_angles_deg`, `energy_balance` | Kerr/Faraday + T/R/A helpers |
 
 ## Drivers and configuration
@@ -101,9 +103,14 @@ A grouped overview of the public surface. All names are exported by `using Magne
 
 | Symbol | Description |
 |---|---|
-| `save_state`, `load_state` | serialized state I/O |
+| `save_state`, `load_state` | Julia-native serialized state I/O (trusted files only; version-sensitive) |
 | `save_hdf5_state`, `load_hdf5_state` | HDF5 I/O (requires the `HDF5` extension) |
 | `render_field_video` | heatmap video (requires the `CairoMakie` extension) |
+
+!!! warning "Trusted serialized files only"
+    `load_state` uses Julia's native deserializer. Do not use it for downloaded,
+    user-supplied, or otherwise untrusted files. Prefer the HDF5 APIs for durable
+    research exchange.
 
 !!! note
     Loading `CUDA`, `HDF5` or `CairoMakie` activates the corresponding package extension

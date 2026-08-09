@@ -1,5 +1,12 @@
 using Serialization
 
+"""
+    save_state(filename, state)
+
+Persist `state` with Julia's native `Serialization` format. This format is
+Julia-version- and type-definition-sensitive; prefer HDF5 for durable or
+interoperable research artifacts.
+"""
 function save_state(filename::AbstractString, state)
     open(filename, "w") do io
         serialize(io, state)
@@ -7,6 +14,15 @@ function save_state(filename::AbstractString, state)
     return filename
 end
 
+"""
+    load_state(filename)
+
+Load a state written by [`save_state`](@ref).
+
+!!! warning
+    Load only files you trust. Julia's native deserializer is not a safe input
+    boundary for files obtained from untrusted or unverified sources.
+"""
 function load_state(filename::AbstractString)
     open(filename, "r") do io
         return deserialize(io)

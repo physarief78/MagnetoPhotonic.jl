@@ -4,6 +4,7 @@ using Adapt
 using KernelAbstractions
 using LinearAlgebra
 using Printf
+using Random
 using SparseArrays
 
 include("core/Constants.jl")
@@ -12,6 +13,7 @@ include("core/Backend.jl")
 include("core/Precision.jl")
 include("core/Materials.jl")
 include("physics/Models.jl")
+include("physics/SwitchingModels.jl")
 
 include("geometry/VecMath.jl")
 include("geometry/Shapes.jl")
@@ -44,6 +46,7 @@ include("fdtd/Kernels.jl")
 include("fdtd/Solver.jl")
 
 include("sim/Monitors.jl")
+include("sim/SwitchingDiagnostics.jl")
 include("sim/ProbeReadout.jl")
 include("sim/Simulation.jl")
 include("sim/Run.jl")
@@ -64,7 +67,7 @@ export EM_FIELD_STORAGE_TYPE, FDTDParams, get_n_sio2, get_n_si3n4, cfl_dt
 export Medium, medium_epsr, medium_material
 export GridConfig, SourceConfig, DeviceConfig, PMLConfig, ModelConfig, ProbeConfig, OutputConfig, BackendConfig, SimConfig, RenderConfig
 export AbstractBackend, CPUBackend, CUDABackend, backend, ka_device, synchronize, array_type, has_gpu
-export zeros_backend, fill_backend, adapt_backend, to_host, default_compute_type, resolve_compute_type, compute_type
+export zeros_backend, fill_backend, seed_rng!, randn_noise!, adapt_backend, to_host, default_compute_type, resolve_compute_type, compute_type
 export Vec2, vx, vy, dot2, norm2, normalize2, as_tuple
 export AbstractShape, Box, PolygonShape, Waveguide, TaperedWaveguide, Cylinder, Letter
 export generate_waveguide_polygon, generate_tapered_polygon, generate_H_geometry, generate_M_geometry
@@ -86,12 +89,13 @@ export DLPole, create_pole, discrete_pole_chi, build_pump_poles, build_probe_pol
 export ADEState, allocate_ade_state, patch_E_dispersive!
 export MagnetoOpticADEState, allocate_mo_ade_state, patch_E_mo_gyration!
 export update_H!, update_E!, update_H_1d!, update_E_1d!, update_H_2d!, update_E_2d!
-export FDTDState, step!, relax_step!, run!, flush_multiphysics!
+export FDTDState, step!, relax_step!, run!, flush_multiphysics!, free_state!
 export freeze_multiphysics!, enable_multiphysics!, reset_ade_states!, configure_probe_mode!
 export magnetization_snapshot, apply_magnetization!
 export Simulation, PointMonitor, FieldMonitor, FluxMonitor, DFTMonitor
 export Transmission, Reflection, Absorption, Polarimetry, SwitchedFraction, FilmAverage, AbsorbedPower, Progress, NaNGuard
 export HotCellTrace, CallbackMonitor, switching_metrics
+export switching_diagnostics
 export ProbeReadout, probe_shot, probe_contrast, mo_consistency_metrics, film_active_snapshot
 export record!, monitor_data
 export Phase, Pump, Relax, Probe, Result, init_state, run_phase!, run_experiment
@@ -101,6 +105,8 @@ export optical_coupling, absorbed_power_density
 export ThermalState, AbsorptionState, thermal_step!, update_4tm, update_Te_energy
 export MagnetizationState, llb_step, lookup_m_eq_lut, hot_weight
 export brillouin, order_cap, build_m_eq_lut, cayley_rotate
+export switching_model_id, initial_magnetization_id, hot_electron_drive
+export exchange_scatter_angular_momentum, thermal_field_sigma
 export multiphysics_step!, accumulate_absorption!
 export probe_jones_angles_deg, energy_balance
 export PUB_THEME, MATERIAL_COLORS

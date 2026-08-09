@@ -108,7 +108,13 @@ function Simulation(; cell=(1.0,), resolution=nothing, dx=nothing, geometry=Scen
     poles = hasproperty(geo, :poles) ? DLPole{Float64}[geo.poles...] : DLPole{Float64}[]
     active_indices = hasproperty(geo, :active_indices) ? collect(Int, geo.active_indices) : Int[]
     active_fill = hasproperty(geo, :active_fill) ? collect(Float64, geo.active_fill) : Float64[]
-    active_inv_eps = hasproperty(geo, :active_inv_eps) ? collect(Float64, geo.active_inv_eps) : Float64[]
+    # The ADE patch's semi-implicit denominator needs the screening factor 1/(ε0·ε_r), matching
+    # the field-update inv_eps (which is scaled by inv_eps0 above) and the production FDTDState
+    # path (Solver.jl: "the legacy raster supplies 1/ε_r, so scale by 1/ε0 here"). The legacy
+    # rasterizers emit active_inv_eps = 1/ε_r, so without this factor the dispersive polarization
+    # current is ε0× too small (~1e-11) and the material behaves as vacuum.
+    active_inv_eps = hasproperty(geo, :active_inv_eps) ?
+        collect(Float64, geo.active_inv_eps) ./ Float64(params.eps0) : Float64[]
     cpml = _build_sim_cpml(boundary, grid, dt, params)
     ade = _allocate_sim_ade(dimension, mode, active_indices, poles)
     srcs = AbstractEMSource[sources...]

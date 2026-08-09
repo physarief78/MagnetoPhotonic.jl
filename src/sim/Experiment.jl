@@ -193,7 +193,12 @@ end
 # read). Pass Float64 (or set MP_CPML_PSI=f64) for the full-precision slabs.
 function init_state(cfg::SimConfig; model::AbstractPhysicsModel=MagnetoOpticModel(),
                     scene=nothing, enable_magneto_optic::Bool=true, diag_poles=nothing,
-                    geo=nothing, cpml_psi_T::Type=Float32)
+                    geo=nothing, cpml_psi_T::Type=Float32,
+                    switching_model::Symbol=:forced,
+                    initial_magnetization::Symbol=:equilibrium,
+                    stochastic_noise::Bool=false,
+                    noise_seed::Integer=1,
+                    zero_thermal_seed_scale::Real=1e-3)
     p = FDTDParams(cfg.source.lambda0)
     b = backend(cfg)
     CT = compute_type(cfg)
@@ -222,7 +227,12 @@ function init_state(cfg::SimConfig; model::AbstractPhysicsModel=MagnetoOpticMode
                      multiphysics_every=cfg.model.multiphysics_subcycle,
                      subcycles=cfg.model.multiphysics_subcycle,
                      brillouin_iters=cfg.model.brillouin_iters,
-                     absorption_model=cfg.model.absorption_model)
+                     absorption_model=cfg.model.absorption_model,
+                     switching_model=switching_model,
+                     initial_magnetization=initial_magnetization,
+                     stochastic_noise=stochastic_noise,
+                     noise_seed=noise_seed,
+                     zero_thermal_seed_scale=zero_thermal_seed_scale)
 end
 
 function _monitor_view(state::FDTDState)
@@ -291,9 +301,19 @@ function _phase_source!(state::FDTDState, ::Relax, cfg::SimConfig)
     return state
 end
 
+# A phase switch can make the previous source/ADE scratch unreachable. Finalize those
+# arrays and return allocator reserve before starting the timed loop; on WDDM this keeps
+# transient allocations from competing with the resident field volumes.
+function _prepare_phase_memory!(state::FDTDState)
+    GC.gc(false)
+    reclaim_device_memory!(state.backend)
+    return state
+end
+
 function run_phase!(state::FDTDState, phase::Pump, cfg::SimConfig; phase_index::Integer=1)
     _phase_source!(state, phase, cfg)
     _attach_mode_monitors!(phase.monitors, state.source)
+    _prepare_phase_memory!(state)
     nsteps = _phase_steps(phase, state.dt; default_steps=cfg.steps)
     n0 = state.n
     t0 = state.t
@@ -346,6 +366,7 @@ end
 function run_phase!(state::FDTDState, phase::Probe, cfg::SimConfig; phase_index::Integer=1)
     _phase_source!(state, phase, cfg)
     _attach_mode_monitors!(phase.monitors, state.source)
+    _prepare_phase_memory!(state)
     nsteps = _phase_steps(phase, state.dt; default_steps=cfg.steps)
     n0 = state.n
     t0 = state.t
@@ -393,6 +414,7 @@ end
 
 function run_phase!(state::FDTDState, phase::Relax, cfg::SimConfig; phase_index::Integer=1)
     _phase_source!(state, phase, cfg)
+    _prepare_phase_memory!(state)
     dt_relax = phase.dt === nothing ? state.dt : phase.dt
     nsteps = _phase_steps(phase, dt_relax; default_steps=0)
     n0 = state.n
@@ -430,8 +452,18 @@ function _result_summary(state::FDTDState)
 end
 
 function run_experiment(cfg::SimConfig; phases=[Pump(steps=cfg.steps)], model::AbstractPhysicsModel=MagnetoOpticModel(),
-                        scene=nothing, enable_magneto_optic::Bool=true, on_init=nothing)
-    state = init_state(cfg; model=model, scene=scene, enable_magneto_optic=enable_magneto_optic)
+                        scene=nothing, enable_magneto_optic::Bool=true, on_init=nothing,
+                        switching_model::Symbol=:forced,
+                        initial_magnetization::Symbol=:equilibrium,
+                        stochastic_noise::Bool=false,
+                        noise_seed::Integer=1,
+                        zero_thermal_seed_scale::Real=1e-3)
+    state = init_state(cfg; model=model, scene=scene, enable_magneto_optic=enable_magneto_optic,
+                       switching_model=switching_model,
+                       initial_magnetization=initial_magnetization,
+                       stochastic_noise=stochastic_noise,
+                       noise_seed=noise_seed,
+                       zero_thermal_seed_scale=zero_thermal_seed_scale)
     on_init === nothing || on_init(state)
     # Return init-time temporaries (raster/scene uploads) held as pool reserve to the
     # driver before the hot loops start — VRAM headroom matters on saturated WDDM cards.

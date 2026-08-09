@@ -3,12 +3,19 @@ module MagnetoPhotonicCUDAExt
 using MagnetoPhotonic
 import Adapt
 import CUDA
+import Random
 
 # Each method below is MORE SPECIFIC (::CUDABackend / ::CuArray) than the generic
 # `AbstractBackend` fallbacks in core, so these ADD methods rather than overwrite
 # them — safe to precompile as an extension.
 MagnetoPhotonic.zeros_backend(::MagnetoPhotonic.CUDABackend, ::Type{T}, dims::Integer...) where {T} =
     CUDA.zeros(T, Int.(dims)...)
+
+MagnetoPhotonic.seed_rng!(::MagnetoPhotonic.CUDABackend, seed::Integer) =
+    (CUDA.seed!(Int(seed)); nothing)
+
+MagnetoPhotonic.randn_noise!(::MagnetoPhotonic.CUDABackend, A) =
+    (Random.randn!(A); A)
 
 MagnetoPhotonic.ka_device(::MagnetoPhotonic.CUDABackend) = CUDA.CUDABackend()
 MagnetoPhotonic.array_type(::MagnetoPhotonic.CUDABackend) = CUDA.CuArray

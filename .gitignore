@@ -1,5 +1,6 @@
 # Julia
 /Manifest.toml
+/LocalPreferences.toml
 *.jl.cov
 *.jl.*.cov
 *.jl.mem
@@ -10,6 +11,26 @@ deps/deps.jl
 # Generated example / study outputs (regenerable)
 /examples/outputs/
 *.mp4
+*.h5
+*.hdf5
+*.jld2
+*.npz
+*.log
+*.out
+
+# Secrets and host-local credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+.netrc
+credentials*
+secrets*
 
 # Editor / OS
 .vscode/

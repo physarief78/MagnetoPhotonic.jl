@@ -85,7 +85,7 @@ and validated end-to-end against a CUDA production reference.
 
 **Where Meep is still ahead — honestly.** Meep is far more mature, with adjoint/inverse design,
 eigenmode decomposition, near-to-far transforms, cylindrical coordinates, large-scale MPI, and a
-big material library and community. MagnetoPhotonic.jl is a young (v0.1), focused, single-node
+big material library and community. MagnetoPhotonic.jl is a young (v0.2), focused, single-node
 solver specialized for **coupled magneto-optic switching**. Use Meep for general nanophotonics;
 use this when the magnetization must *evolve*.
 
@@ -203,7 +203,9 @@ julia --project=docs -e 'using Pkg; Pkg.develop(path="."); Pkg.instantiate()'
 julia --project=docs docs/make.jl          # output in docs/build/index.html
 ```
 
-On push to `main`, the `Documentation` GitHub Action builds and deploys the site to GitHub Pages.
+Pull requests build the documentation without deployment credentials. Trusted
+pushes to `main` or a tag build and deploy the site to GitHub Pages with a
+job-scoped token.
 
 ---
 
@@ -238,6 +240,79 @@ test/          CPU test suite
   extensions (device arrays, HDF5 I/O, plotting/video).
 - **Planned**: a DGTD solver under the same umbrella; per-section mixed precision; broader
   device/material libraries.
+
+## Reproducing the paper data
+
+The full validation campaign used for the manuscript is implemented in
+[`examples/replicate_validation.jl`](examples/replicate_validation.jl). Run one
+phase per Julia invocation from the repository root. Production phases require
+the CUDA and HDF5 weak dependencies and a CUDA-capable GPU; P5 is a multi-hour,
+full-resolution pump-relax-probe calculation.
+
+```powershell
+git checkout v0.2.0
+julia --project=. -e "using Pkg; Pkg.instantiate()"
+julia --project=. examples/replicate_validation.jl P1
+```
+
+The available phases are:
+
+| Phase | Purpose |
+|---|---|
+| P1 | Forced-channel deterministic regression |
+| P2 / P2off | Fixed-temperature Langevin noise calibration, on/off |
+| P3up / P3down | Calibrated toggle from +M / -M |
+| P3rawup / P3rawdown | Pure-physical toggle baselines |
+| P4 | M=0 stochastic ensemble over a requested seed count |
+| P5 | M=0 seed-1001 pump-relax plus three-shot gold-standard probe |
+| P6 | Full-3D fluence anchors at requested pump-amplitude scales |
+
+Examples:
+
+```powershell
+julia --project=. examples/replicate_validation.jl P4 16
+julia --project=. examples/replicate_validation.jl P5
+julia --project=. examples/replicate_validation.jl P6 1.00 1.15 1.40 1.55
+```
+
+After P5 completes, validate its schema, reflected-Kerr scalars, streamed frame
+metadata, and frame-691 cross-polarized field maps before manuscript extraction:
+
+```powershell
+julia --project=. examples/verify_p5_output.jl
+```
+
+The verifier uses `ENGINE_GOLDSTD_H5` to override its engine-reference path.
+It reports the strict pointwise `max|difference| / peak(engine)` metric against
+a 1% target and applies a 2.5% hard guard, which covers the 1.5--2.0% spread
+measured between the pre-release package and engine files. Both thresholds can
+be overridden with `PROBE_FIELD_TARGET_RTOL` and `PROBE_FIELD_HARD_RTOL`.
+
+Output paths can be controlled without editing source files:
+
+- `PAPER_DATA_DIR`: default destination for all phase outputs. It defaults to
+  `Lab/PaperData` relative to this repository.
+- `MAG_SOURCE_H5`: optional P5 override for the frozen-magnetization source
+  consumed by the switched probe shot.
+- `GOLDSTD_OUT_H5`: optional P5 override for the three-shot probe HDF5 output;
+  it must resolve below `PAPER_DATA_DIR` / `PACKAGE_VALIDATION_DIR`.
+- `CONSIST_OUT_H5`: optional lower-level MO-consistency output; it is subject to
+  the same output-root restriction.
+- `ENGINE_GOLDSTD_H5`: engine reference used only by
+  `examples/verify_p5_output.jl`.
+- `PACKAGE_VALIDATION_DIR`: compatibility alias used by the lower-level
+  production harness; `PAPER_DATA_DIR` sets it automatically when absent.
+
+The manuscript-side extraction and rendering pipeline is in
+`../ManuscriptWriting/figures/scripts`. Its pinned Julia environment converts
+the large phase outputs into a compact `figdata.h5`, then renders the individual
+PDF/PNG panels and combined figures. The large raw HDF5 files are regenerable
+products and are not required in the source repository.
+
+For privacy, HDF5 provenance fields and example logs record file basenames, not
+host-specific absolute paths. `load_state` uses Julia's native serialization
+format and must only be used with trusted files; use the HDF5 APIs for durable
+or externally exchanged artifacts.
 
 ## Citing
 

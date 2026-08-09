@@ -15,13 +15,20 @@ function multiphysics_step!(thermal::ThermalState, mag::MagnetizationState, fiel
                             model::MagnetoOpticModel, lut, dt::Real;
                             subcycles::Integer=1, absorption=nothing,
                             brillouin_iters::Integer=2,
+                            switching_model=Val(SWITCHING_MODEL_FORCED),
+                            stochastic_noise=Val(STOCHASTIC_NOISE_OFF),
+                            noise=nothing, V_cell_all=nothing, calib_latch=nothing,
                             backend::AbstractBackend=CPUBackend(),
                             compute_T::Type=default_compute_type(backend),
                             _legacy_kwargs...)
     subcycles > 0 || throw(ArgumentError("subcycles must be positive"))
     return _ka_multiphysics_step!(backend, thermal, mag, fields, region, model, lut, dt;
                                   subcycles=subcycles, absorption=absorption,
-                                  brillouin_iters=brillouin_iters, compute_T=compute_T)
+                                  brillouin_iters=brillouin_iters,
+                                  switching_model=switching_model,
+                                  stochastic_noise=stochastic_noise,
+                                  noise=noise, V_cell_all=V_cell_all,
+                                  calib_latch=calib_latch, compute_T=compute_T)
 end
 
 # Per-EM-step accumulation of the absorbed power density into `absorption`

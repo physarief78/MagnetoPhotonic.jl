@@ -41,9 +41,10 @@ ENV["SPOT_DURATION_FS"] = DURATION_FS
 get!(ENV, "PACKAGE_VALIDATION_DIR",
      abspath(joinpath(@__DIR__, "..", "..", "PackageValidation_PerfTest")))
 
-@info "perf test: production-exact pump, profiled" duration_fs = DURATION_FS outdir = ENV["PACKAGE_VALIDATION_DIR"]
+@info "perf test: production-exact pump, profiled" duration_fs=DURATION_FS outdir=basename(normpath(ENV["PACKAGE_VALIDATION_DIR"]))
 
 # replicate_production.jl reads its tier from ARGS[1] at include time.
 empty!(ARGS)
 push!(ARGS, "spotcheck")
 include(joinpath(@__DIR__, "replicate_production.jl"))
+run_spotcheck()

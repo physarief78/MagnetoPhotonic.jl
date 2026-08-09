@@ -106,7 +106,9 @@ end
                   te_current, ts_TM_old, ts_RE_old,
                   gd::FerrimagnetParameters, m_eq_TM_lut, m_eq_RE_lut,
                   lut_T_min::Real, lut_inv_dT::Real, lut_N::Integer,
-                  dt::Real, brillouin_iters::Integer)
+                  dt::Real, brillouin_iters::Integer,
+                  switching_model::Val{SM}, stochastic_noise::Val{SN},
+                  noise, V_cell_all, calib_target_sign_TM, cell_n::Integer) where {SM,SN}
     ts_avg = 0.5 * (ts_TM_old + ts_RE_old)
     ratio_TM = ts_TM_old * gd.inv_T_Curie
     ratio_RE = ts_RE_old * gd.inv_T_Curie
@@ -143,11 +145,29 @@ end
     Hex_TM_x = c_TM * mx_RE; Hex_TM_y = c_TM * my_RE; Hex_TM_z = c_TM * mz_RE
     Hex_RE_x = c_RE * mx_TM; Hex_RE_y = c_RE * my_TM; Hex_RE_z = c_RE * mz_TM
 
+    if SM == SWITCHING_MODEL_PHYSICAL_CALIBRATED
+        hex_scale = hex_decouple_scale(te_current, gd)
+        Hex_TM_x *= hex_scale; Hex_TM_y *= hex_scale; Hex_TM_z *= hex_scale
+        Hex_RE_x *= hex_scale; Hex_RE_y *= hex_scale; Hex_RE_z *= hex_scale
+    end
+
     Hani_TM_x = gd.two_K_over_Ms_TM * mx_TM
     Hani_RE_x = gd.two_K_over_Ms_RE * mx_RE
 
     Hx_TM = Hex_TM_x + Hani_TM_x - Hsw; Hy_TM = Hex_TM_y; Hz_TM = Hex_TM_z
     Hx_RE = Hex_RE_x + Hani_RE_x + Hsw; Hy_RE = Hex_RE_y; Hz_RE = Hex_RE_z
+
+    if SN == STOCHASTIC_NOISE_ON
+        V_cell = V_cell_all[cell_n]
+        sigma_TM = thermal_field_sigma(gd.alpha0_TM, ts_TM_old, gd.Ms_TM, gd.mu_TM, V_cell, dt, gd.gamma_gyro, gd.kb)
+        sigma_RE = thermal_field_sigma(gd.alpha0_RE, ts_RE_old, gd.Ms_RE, gd.mu_RE, V_cell, dt, gd.gamma_gyro, gd.kb)
+        Hx_TM += finite_clamp(sigma_TM * noise[cell_n, 1], -THERMAL_FIELD_CLAMP_T, THERMAL_FIELD_CLAMP_T)
+        Hy_TM += finite_clamp(sigma_TM * noise[cell_n, 2], -THERMAL_FIELD_CLAMP_T, THERMAL_FIELD_CLAMP_T)
+        Hz_TM += finite_clamp(sigma_TM * noise[cell_n, 3], -THERMAL_FIELD_CLAMP_T, THERMAL_FIELD_CLAMP_T)
+        Hx_RE += finite_clamp(sigma_RE * noise[cell_n, 4], -THERMAL_FIELD_CLAMP_T, THERMAL_FIELD_CLAMP_T)
+        Hy_RE += finite_clamp(sigma_RE * noise[cell_n, 5], -THERMAL_FIELD_CLAMP_T, THERMAL_FIELD_CLAMP_T)
+        Hz_RE += finite_clamp(sigma_RE * noise[cell_n, 6], -THERMAL_FIELD_CLAMP_T, THERMAL_FIELD_CLAMP_T)
+    end
 
     if ts_avg < gd.T_Curie
         for _ in 1:brillouin_iters
@@ -184,10 +204,20 @@ end
     inv_m2_TM = 1.0 / (m2_TM + 1e-30)
     inv_m2_RE = 1.0 / (m2_RE + 1e-30)
 
-    g = gd.gamma_gyro
-    Lambda_TM = clamp(g * Hlong_fac_TM, -1.0 / 0.12e-12, 1.0 / 2.80e-12)
-    Lambda_RE = clamp(g * Hlong_fac_RE, -1.0 / 0.45e-12, 1.0 / 3.20e-12)
+    max_demag_rate_TM = 1.0 / 0.12e-12
+    max_demag_rate_RE = 1.0 / 0.45e-12
+    max_recover_rate_TM = 1.0 / 2.80e-12
+    max_recover_rate_RE = 1.0 / 3.20e-12
 
+    if SM == SWITCHING_MODEL_PHYSICAL || SM == SWITCHING_MODEL_PHYSICAL_CALIBRATED
+        Lambda_TM = clamp(gd.gamma_gyro * Hlong_fac_TM, -gd.inv_tau_TM_demag, max_recover_rate_TM)
+        Lambda_RE = clamp(gd.gamma_gyro * Hlong_fac_RE, -gd.inv_tau_RE_demag, max_recover_rate_RE)
+    else
+        Lambda_TM = clamp(gd.gamma_gyro * Hlong_fac_TM, -max_demag_rate_TM, max_recover_rate_TM)
+        Lambda_RE = clamp(gd.gamma_gyro * Hlong_fac_RE, -max_demag_rate_RE, max_recover_rate_RE)
+    end
+
+    g = gd.gamma_gyro
     dm_TM_x_trans = -g * cx_TM + g * alpha_par_TM * inv_m2_TM * mdotH_TM * mx_TM - g * alpha_perp_TM * inv_m2_TM * ccx_TM
     dm_TM_y_trans = -g * cy_TM + g * alpha_par_TM * inv_m2_TM * mdotH_TM * my_TM - g * alpha_perp_TM * inv_m2_TM * ccy_TM
     dm_TM_z_trans = -g * cz_TM + g * alpha_par_TM * inv_m2_TM * mdotH_TM * mz_TM - g * alpha_perp_TM * inv_m2_TM * ccz_TM
@@ -195,42 +225,93 @@ end
     dm_RE_y_trans = -g * cy_RE + g * alpha_par_RE * inv_m2_RE * mdotH_RE * my_RE - g * alpha_perp_RE * inv_m2_RE * ccy_RE
     dm_RE_z_trans = -g * cz_RE + g * alpha_par_RE * inv_m2_RE * mdotH_RE * mz_RE - g * alpha_perp_RE * inv_m2_RE * ccz_RE
 
-    # Validation-matched TM-first / RE-delayed branch-selection channel.
-    W_TM_scatter = hot_weight(te_current, 0.92 * gd.T_Curie, 1.0 / 40.0)
-    W_RE_scatter = hot_weight(ts_RE_old, 0.95 * gd.T_Curie, 1.0 / 75.0)
-    cool_TM = 1.0 - hot_weight(ts_TM_old, 0.90 * gd.T_Curie, 1.0 / 55.0)
-    cool_RE = 1.0 - hot_weight(ts_RE_old, 0.88 * gd.T_Curie, 1.0 / 75.0)
-    tm_switched_gate = hot_weight(-mx_TM, 0.006, 1.0 / 0.010)
+    if SM == SWITCHING_MODEL_PHYSICAL
+        exchange_gate = hot_weight(te_current, 0.92 * gd.T_Curie, 1.0 / 40.0) *
+                        hot_electron_drive(te_current, gd)
+        exchange_rate = gd.Gamma_E * exchange_gate
+        inv_dt_llb = 1.0 / dt
 
-    re_res_floor = 0.28 * W_TM_scatter * (1.0 - 0.50 * W_RE_scatter)
-    tm_cross_floor = 0.16 * W_TM_scatter
-    tm_target_mag = 0.50 + 0.49 * cool_TM
-    tm_target_x_pre = -max(abs(mx_RE), re_res_floor, tm_cross_floor)
-    tm_target_x_post = -tm_target_mag
-    tm_target_x = (1.0 - tm_switched_gate) * tm_target_x_pre + tm_switched_gate * tm_target_x_post
-    rate_TM_pre = 10.0e12 * W_TM_scatter
-    rate_TM_post = 1.15e12 * W_TM_scatter + 0.24e12 * cool_TM
-    rate_TM = (1.0 - tm_switched_gate) * rate_TM_pre + tm_switched_gate * rate_TM_post
+        tm_x_ex, re_x_ex = exchange_scatter_angular_momentum(mx_TM, mx_RE, exchange_rate, gd.mu_TM, gd.mu_RE, dt)
+        tm_y_ex, re_y_ex = exchange_scatter_angular_momentum(my_TM, my_RE, exchange_rate, gd.mu_TM, gd.mu_RE, dt)
+        tm_z_ex, re_z_ex = exchange_scatter_angular_momentum(mz_TM, mz_RE, exchange_rate, gd.mu_TM, gd.mu_RE, dt)
 
-    re_branch_gate = tm_switched_gate * W_RE_scatter
-    re_target_mag = 0.18 + 0.80 * cool_RE
-    re_target_x = (1.0 - re_branch_gate) * mx_RE + re_branch_gate * re_target_mag
-    rate_RE = 0.45e12 * W_RE_scatter + 0.25e12 * cool_RE
+        dm_exscat_TM_x = (tm_x_ex - mx_TM) * inv_dt_llb
+        dm_exscat_TM_y = (tm_y_ex - my_TM) * inv_dt_llb
+        dm_exscat_TM_z = (tm_z_ex - mz_TM) * inv_dt_llb
+        dm_exscat_RE_x = (re_x_ex - mx_RE) * inv_dt_llb
+        dm_exscat_RE_y = (re_y_ex - my_RE) * inv_dt_llb
+        dm_exscat_RE_z = (re_z_ex - mz_RE) * inv_dt_llb
+    else
+        W_TM_scatter = hot_weight(te_current, 0.92 * gd.T_Curie, 1.0 / 40.0)
+        W_RE_scatter = hot_weight(ts_RE_old, 0.95 * gd.T_Curie, 1.0 / 75.0)
+        cool_TM = 1.0 - hot_weight(ts_TM_old, 0.90 * gd.T_Curie, 1.0 / 55.0)
+        cool_RE = 1.0 - hot_weight(ts_RE_old, 0.88 * gd.T_Curie, 1.0 / 75.0)
 
-    dm_TM_x = dm_TM_x_trans + rate_TM * (tm_target_x - mx_TM)
-    dm_TM_y = dm_TM_y_trans - rate_TM * my_TM
-    dm_TM_z = dm_TM_z_trans - rate_TM * mz_TM
-    dm_RE_x = dm_RE_x_trans + rate_RE * (re_target_x - mx_RE)
-    dm_RE_y = dm_RE_y_trans - rate_RE * my_RE
-    dm_RE_z = dm_RE_z_trans - rate_RE * mz_RE
+        target_sign_TM = -1.0
+        decided_gate = 1.0
+        if SM == SWITCHING_MODEL_PHYSICAL_CALIBRATED
+            latched = calib_target_sign_TM[cell_n]
+            if latched == CALIB_LATCH_UNSET &&
+               W_TM_scatter > CALIB_LATCH_HOT_W_MIN &&
+               te_current > gd.T_Curie &&
+               mag_TM < CALIB_LATCH_TM_QUENCH_MAX &&
+               abs(mx_RE) > CALIB_LATCH_RE_MEMORY_MIN &&
+               mag_TM < CALIB_LATCH_TM_TO_RE_RATIO * abs(mx_RE)
+                latched = mx_RE >= 0.0 ? 1.0 : -1.0
+                calib_target_sign_TM[cell_n] = latched
+            end
+            if latched == CALIB_LATCH_UNSET
+                decided_gate = 0.0
+            else
+                target_sign_TM = latched
+            end
+        end
+
+        tm_switched_gate = hot_weight(target_sign_TM * mx_TM, 0.006, 1.0 / 0.010)
+        re_res_floor = 0.28 * W_TM_scatter * (1.0 - 0.50 * W_RE_scatter)
+        tm_cross_floor = 0.16 * W_TM_scatter
+        tm_target_mag = 0.50 + 0.49 * cool_TM
+        tm_target_x_pre = target_sign_TM * max(abs(mx_RE), re_res_floor, tm_cross_floor)
+        tm_target_x_post = target_sign_TM * tm_target_mag
+        tm_target_x = (1.0 - tm_switched_gate) * tm_target_x_pre + tm_switched_gate * tm_target_x_post
+        rate_TM_pre = 10.0e12 * W_TM_scatter
+        rate_TM_post = 1.15e12 * W_TM_scatter + 0.24e12 * cool_TM
+        rate_TM = decided_gate * ((1.0 - tm_switched_gate) * rate_TM_pre + tm_switched_gate * rate_TM_post)
+
+        re_branch_gate = tm_switched_gate * W_RE_scatter
+        re_target_mag = 0.18 + 0.80 * cool_RE
+        re_target_x = (1.0 - re_branch_gate) * mx_RE + re_branch_gate * (-target_sign_TM * re_target_mag)
+        rate_RE = decided_gate * (0.45e12 * W_RE_scatter + 0.25e12 * cool_RE)
+
+        dm_exscat_TM_x = rate_TM * (tm_target_x - mx_TM)
+        dm_exscat_TM_y = -rate_TM * my_TM
+        dm_exscat_TM_z = -rate_TM * mz_TM
+        dm_exscat_RE_x = rate_RE * (re_target_x - mx_RE)
+        dm_exscat_RE_y = -rate_RE * my_RE
+        dm_exscat_RE_z = -rate_RE * mz_RE
+    end
+
+    dm_TM_x = dm_TM_x_trans + dm_exscat_TM_x
+    dm_TM_y = dm_TM_y_trans + dm_exscat_TM_y
+    dm_TM_z = dm_TM_z_trans + dm_exscat_TM_z
+    dm_RE_x = dm_RE_x_trans + dm_exscat_RE_x
+    dm_RE_y = dm_RE_y_trans + dm_exscat_RE_y
+    dm_RE_z = dm_RE_z_trans + dm_exscat_RE_z
 
     dm_TM_x, dm_TM_y, dm_TM_z = damp_radial_growth(mx_TM, my_TM, mz_TM, dm_TM_x, dm_TM_y, dm_TM_z, mag_TM, 0.990, 0.55)
     dm_RE_x, dm_RE_y, dm_RE_z = damp_radial_growth(mx_RE, my_RE, mz_RE, dm_RE_x, dm_RE_y, dm_RE_z, mag_RE, 0.968, 0.50)
 
     lambda_TM_eff = Lambda_TM
     lambda_RE_eff = Lambda_RE
-    if mx_TM < -0.020 && lambda_TM_eff < 0.0
-        lambda_TM_eff = 0.0
+    if lambda_TM_eff < 0.0
+        if SM == SWITCHING_MODEL_FORCED && mx_TM < -0.020
+            lambda_TM_eff = 0.0
+        elseif SM == SWITCHING_MODEL_PHYSICAL_CALIBRATED
+            latched_lock = calib_target_sign_TM[cell_n]
+            if latched_lock != CALIB_LATCH_UNSET && latched_lock * mx_TM > 0.020
+                lambda_TM_eff = 0.0
+            end
+        end
     end
     lambda_TM_eff > 0.0 && (lambda_TM_eff *= clamp((0.990 - mag_TM) / 0.55, 0.0, 1.0))
     lambda_RE_eff > 0.0 && (lambda_RE_eff *= clamp((0.968 - mag_RE) / 0.50, 0.0, 1.0))
@@ -262,6 +343,20 @@ end
             Hani_TM_x, Hani_RE_x)
 end
 
+@inline function llb_step(mx_TM, my_TM, mz_TM, mx_RE, my_RE, mz_RE,
+                  te_current, ts_TM_old, ts_RE_old,
+                  gd::FerrimagnetParameters, m_eq_TM_lut, m_eq_RE_lut,
+                  lut_T_min::Real, lut_inv_dT::Real, lut_N::Integer,
+                  dt::Real, brillouin_iters::Integer)
+    return llb_step(mx_TM, my_TM, mz_TM, mx_RE, my_RE, mz_RE,
+                    te_current, ts_TM_old, ts_RE_old,
+                    gd, m_eq_TM_lut, m_eq_RE_lut,
+                    lut_T_min, lut_inv_dT, lut_N,
+                    dt, brillouin_iters,
+                    Val(SWITCHING_MODEL_FORCED), Val(STOCHASTIC_NOISE_OFF),
+                    nothing, nothing, nothing, 1)
+end
+
 # Per-material-cell magnetization vectors for both sublattices (TM = FeCo, RE = Gd).
 mutable struct MagnetizationState{A}
     m_TM_x::A; m_TM_y::A; m_TM_z::A
@@ -271,12 +366,41 @@ end
 Adapt.@adapt_structure MagnetizationState
 
 function MagnetizationState(N::Integer, model::MagnetoOpticModel; seed_tilt::Real=1e-4,
+                            initial_magnetization::Symbol=:equilibrium,
+                            stochastic_noise::Bool=false,
+                            zero_thermal_seed_scale::Real=1e-3,
+                            rng=Random.default_rng(),
                             T=Float64, backend::AbstractBackend=CPUBackend())
     gd = model.params
     tm_lut, re_lut, T_min, inv_dT, lut_N = build_m_eq_lut(gd)
     mtm0 = T(lookup_m_eq_lut(tm_lut, gd.T0, T_min, inv_dT, lut_N))
     mre0 = T(lookup_m_eq_lut(re_lut, gd.T0, T_min, inv_dT, lut_N))
     st = T(seed_tilt)
+    mode_id = initial_magnetization_id(initial_magnetization)
+    if mode_id == INITIAL_MAG_ZERO
+        scale = Float64(zero_thermal_seed_scale)
+        (!isfinite(scale) || scale < 0.0) &&
+            throw(ArgumentError("zero_thermal_seed_scale must be finite and non-negative"))
+        function seeded_component()
+            (!stochastic_noise || scale == 0.0) && return zeros_backend(backend, T, N)
+            vals = Vector{T}(undef, Int(N))
+            @inbounds for i in eachindex(vals)
+                vals[i] = T(finite_clamp(scale * randn(rng), -scale, scale))
+            end
+            return adapt_backend(backend, vals)
+        end
+        return MagnetizationState(
+            seeded_component(), seeded_component(), seeded_component(),
+            seeded_component(), seeded_component(), seeded_component(),
+        )
+    end
+    if mode_id == INITIAL_MAG_UP
+        mtm0 = T(abs(Float64(mtm0)))
+        mre0 = T(-abs(Float64(mre0)))
+    elseif mode_id == INITIAL_MAG_DOWN
+        mtm0 = T(-abs(Float64(mtm0)))
+        mre0 = T(abs(Float64(mre0)))
+    end
     return MagnetizationState(
         fill_backend(backend, mtm0, N), zeros_backend(backend, T, N), fill_backend(backend, st, N),
         fill_backend(backend, mre0, N), zeros_backend(backend, T, N), fill_backend(backend, st, N),

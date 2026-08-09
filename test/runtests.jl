@@ -1,4 +1,5 @@
 using Test
+using Random
 using MagnetoPhotonic
 
 @testset "Vec2 and polygons" begin
@@ -73,6 +74,8 @@ end
     step!(state)
     @test state.n == 1
     @test isfinite(field_energy(state.fields, grid, p))
+    @test free_state!(state) === nothing
+    @test free_state!(state) === nothing
 end
 
 @testset "CPML structure and absorption" begin
@@ -600,6 +603,171 @@ end
     end
 
     @test isapprox(one_patch(1.0), one_patch(-1.0); rtol=1e-12, atol=1e-12)
+end
+
+@testset "AOS campaign switching extensions" begin
+    model = MagnetoOpticModel()
+    gd = model.params
+    tm_lut, re_lut, Tmin, invdT, lutN = build_m_eq_lut(gd)
+    @test switching_model_id(:forced) == MagnetoPhotonic.SWITCHING_MODEL_FORCED
+    @test switching_model_id(:physical) == MagnetoPhotonic.SWITCHING_MODEL_PHYSICAL
+    @test switching_model_id(:physical_calibrated) == MagnetoPhotonic.SWITCHING_MODEL_PHYSICAL_CALIBRATED
+    @test initial_magnetization_id(:zero) == MagnetoPhotonic.INITIAL_MAG_ZERO
+    @test isapprox(thermal_field_sigma(0.05, 300.0, 1.1e6, gd.mu_TM, 5.4e-25,
+                                       0.5e-15, gd.gamma_gyro, gd.kb),
+                   2.81; rtol=0.03)
+    @test MagnetoPhotonic.finite_clamp(Inf, -1.0, 1.0) == 0.0
+
+    args = (0.8, 0.01, 1e-4, -0.7, 0.02, 1e-4,
+            1200.0, 1200.0, 800.0, gd, tm_lut, re_lut, Tmin, invdT, lutN, 0.5e-15, 2)
+    old_forced = llb_step(args...)
+    latch = [0.0]
+    noise = zeros(1, 6)
+    vols = [5.4e-25]
+    new_forced = llb_step(args..., Val(MagnetoPhotonic.SWITCHING_MODEL_FORCED),
+                          Val(MagnetoPhotonic.STOCHASTIC_NOISE_OFF),
+                          noise, vols, latch, 1)
+    @test new_forced == old_forced
+
+    latch_pos = [0.0]
+    llb_step(0.10, 0.0, 0.0, 0.55, 0.0, 0.0, 1200.0, 1200.0, 1200.0, gd,
+             tm_lut, re_lut, Tmin, invdT, lutN, 0.5e-15, 2,
+             Val(MagnetoPhotonic.SWITCHING_MODEL_PHYSICAL_CALIBRATED),
+             Val(MagnetoPhotonic.STOCHASTIC_NOISE_OFF), noise, vols, latch_pos, 1)
+    @test latch_pos[1] == 1.0
+    latch_neg = [0.0]
+    llb_step(-0.10, 0.0, 0.0, -0.55, 0.0, 0.0, 1200.0, 1200.0, 1200.0, gd,
+             tm_lut, re_lut, Tmin, invdT, lutN, 0.5e-15, 2,
+             Val(MagnetoPhotonic.SWITCHING_MODEL_PHYSICAL_CALIBRATED),
+             Val(MagnetoPhotonic.STOCHASTIC_NOISE_OFF), noise, vols, latch_neg, 1)
+    @test latch_neg[1] == -1.0
+    @test MagnetoPhotonic.hex_decouple_scale(1200.0, gd) < 0.05
+    @test MagnetoPhotonic.hex_decouple_scale(300.0, gd) > 0.99
+
+    A = zeros(4, 6); B = similar(A); C = similar(A)
+    seed_rng!(CPUBackend(), 11); randn_noise!(CPUBackend(), A)
+    seed_rng!(CPUBackend(), 11); randn_noise!(CPUBackend(), B)
+    seed_rng!(CPUBackend(), 12); randn_noise!(CPUBackend(), C)
+    @test A == B
+    @test A != C
+end
+
+@testset "Initial magnetization modes and switching diagnostics" begin
+    model = MagnetoOpticModel()
+    mzero = MagnetizationState(32, model; initial_magnetization=:zero,
+                               stochastic_noise=false,
+                               zero_thermal_seed_scale=1e-3,
+                               rng=MersenneTwister(7))
+    @test all(==(0.0), mzero.m_TM_x)
+    @test all(==(0.0), mzero.m_RE_z)
+    m0 = MagnetizationState(1000, model; initial_magnetization=:zero,
+                            stochastic_noise=true,
+                            zero_thermal_seed_scale=1e-3,
+                            rng=MersenneTwister(7))
+    @test maximum(abs, m0.m_TM_x) <= 1e-3
+    @test maximum(abs, m0.m_RE_z) <= 1e-3
+    @test abs(sum(m0.m_TM_x) / length(m0.m_TM_x)) < 1e-4
+    mup = MagnetizationState(4, model; initial_magnetization=:up)
+    mdown = MagnetizationState(4, model; initial_magnetization=:down)
+    @test all(>(0.0), mup.m_TM_x) && all(<(0.0), mup.m_RE_x)
+    @test all(<(0.0), mdown.m_TM_x) && all(>(0.0), mdown.m_RE_x)
+
+    tm0 = fill(-1.0, 100)
+    re0 = fill(1.0, 100)
+    tm = vcat(fill(1.0, 80), fill(-1.0, 20))
+    re = vcat(fill(-1.0, 80), fill(1.0, 20))
+    d = switching_diagnostics(tm, re, tm0, re0)
+    @test isapprox(d.switched_fraction, 0.8; atol=1e-12)
+    @test d.switch_reference.initial_sign_TM == -1.0
+    @test d.switch_reference.target_sign_TM == 1.0
+    balanced0 = vcat(fill(-1.0, 50), fill(1.0, 50))
+    d_explicit = switching_diagnostics(tm, re, balanced0, -balanced0;
+                                       initial_magnetization=:down)
+    @test isapprox(d_explicit.switched_fraction, 0.8; atol=1e-12)
+    @test d_explicit.switch_reference.initial_sign_TM == -1.0
+
+    z = zeros(100)
+    tmz = vcat(fill(-1.0, 60), fill(1.0, 40))
+    rez = vcat(fill(1.0, 60), fill(-1.0, 40))
+    dz = switching_diagnostics(tmz, rez, z, z)
+    @test dz.switch_reference.zero_start
+    @test isapprox(dz.branch_occupancy, 0.6; atol=1e-12)
+end
+
+@testset "AOS buffer allocation gates" begin
+    model = MagnetoOpticModel()
+    grid = uniform_grid((0.0, 2e-7), (0.0, 2e-7), (0.0, 2e-7), 1e-7)
+    scene = Scene()
+    add_shape!(scene, Box(0.0, 2e-7, 0.0, 2e-7, 0.0, 2e-7),
+               Material("GdFeCo"; epsr=1.0, model=model))
+    geo = rasterize(scene, grid; subpixel=1)
+    dt = cfl_dt(grid; courant=0.2)
+
+    forced = FDTDState(grid, geo; dt=dt, model=model, enable_dispersion=false,
+                       switching_model=:forced, stochastic_noise=false)
+    @test forced.calib_latch === nothing
+    @test forced.V_cell === nothing
+    @test forced.noise === nothing
+
+    calibrated = FDTDState(grid, geo; dt=dt, model=model, enable_dispersion=false,
+                           switching_model=:physical_calibrated, stochastic_noise=false)
+    @test calibrated.calib_latch !== nothing
+    @test calibrated.V_cell === nothing
+
+    noisy = FDTDState(grid, geo; dt=dt, model=model, enable_dispersion=false,
+                      switching_model=:forced, stochastic_noise=true, noise_seed=3)
+    @test noisy.calib_latch === nothing
+    @test noisy.V_cell !== nothing
+    @test noisy.noise !== nothing
+end
+
+@testset "True Kerr subtraction and MO decomposition" begin
+    readout = ProbeReadout(pre=0.0, post=1.0, omega_bins=[1.0])
+    theta = 5.0 * pi / 180.0
+    incident = (ComplexF64(0.0), ComplexF64(1.0))
+    reflected = (ComplexF64(sin(theta)), ComplexF64(cos(theta)))
+    pre = (incident[1] + reflected[1], incident[2] + reflected[2])
+    readout.initialized = true
+    readout.Ny = 1; readout.Nz = 1
+    readout.area_yz = reshape([1.0], 1, 1)
+    readout.mode_w = reshape([1.0], 1, 1)
+    readout.mode_norm = 1.0
+    readout.omega_bins = [1.0]
+    readout.center_bin = 1
+    readout.dft_Ey_pre = reshape([pre[1]], 1, 1, 1)
+    readout.dft_Ez_pre = reshape([pre[2]], 1, 1, 1)
+    readout.dft_Hy_pre = zeros(ComplexF64, 1, 1, 1)
+    readout.dft_Hz_pre = zeros(ComplexF64, 1, 1, 1)
+    readout.dft_Ey_post = zeros(ComplexF64, 1, 1, 1)
+    readout.dft_Ez_post = reshape([1.0 + 0im], 1, 1, 1)
+    readout.dft_Hy_post = zeros(ComplexF64, 1, 1, 1)
+    readout.dft_Hz_post = zeros(ComplexF64, 1, 1, 1)
+    readout.energy_pre = zeros(1, 1)
+    readout.energy_post = zeros(1, 1)
+    shot = probe_shot(readout; incident_jones_kerr=incident)
+    @test isapprox(shot.theta_kerr_reflected_deg, 5.0; atol=1e-12)
+    @test shot.jones_kerr == pre
+    @test shot.jones_kerr_reflected == reflected
+
+    plus = (T_plus_R_plus_A=1.0, theta_faraday_deg=2.0,
+            theta_kerr_reflected_deg=-3.53, ellipticity_kerr_reflected_deg=1.5)
+    zero = (T_plus_R_plus_A=1.0, theta_faraday_deg=0.0,
+            theta_kerr_reflected_deg=-11.77, ellipticity_kerr_reflected_deg=0.25)
+    minus = (T_plus_R_plus_A=1.0, theta_faraday_deg=-2.0,
+             theta_kerr_reflected_deg=-20.01, ellipticity_kerr_reflected_deg=-1.0)
+    metrics = mo_consistency_metrics(plus, zero, minus)
+    @test metrics.kerr_geometric_pedestal_theta_chi_deg == [-11.77, 0.25]
+    @test isapprox(metrics.moke_pure_theta_plus_minus_deg[1], 8.24; atol=1e-12)
+    @test isapprox(metrics.moke_pure_theta_plus_minus_deg[2], -8.24; atol=1e-12)
+    @test isapprox(metrics.moke_theta_oddness_residual_deg, 0.0; atol=1e-12)
+
+    h5ext = read(joinpath(@__DIR__, "..", "ext", "MagnetoPhotonicHDF5Ext.jl"), String)
+    @test occursin(":theta_kerr_reflected_deg", h5ext)
+    @test occursin(":ellipticity_kerr_reflected_deg", h5ext)
+    @test occursin(":kerr_reflected_mode_amplitude_ratio", h5ext)
+    @test occursin(":jones_kerr_reflected_Ey_re_im", h5ext)
+    @test occursin(":delta_theta_kerr_reflected_deg", h5ext)
+    @test occursin(":delta_ellipticity_kerr_reflected_deg", h5ext)
 end
 
 @testset "Snapshot helpers safe without magnetization" begin

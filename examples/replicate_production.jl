@@ -79,10 +79,64 @@ const RELAX_STEPS = 15200                  # cool-down at a fixed coarse dt (dt-
 const RELAX_DT = 1e-15
 
 # Big outputs land here so they can be git-ignored while the package source is published.
+# Resolved relative to the repository (../../PackageValidation, i.e. beside the repo
+# rather than inside it) so a clone on any machine writes somewhere sensible; override
+# with PACKAGE_VALIDATION_DIR. This must not be an absolute path from one developer's
+# machine — examples/replicate_validation.jl derives PAPER_DATA_DIR the same way.
 const OUTDIR = get(ENV, "PACKAGE_VALIDATION_DIR",
                    normpath(joinpath(@__DIR__, "..", "..", "PackageValidation")))
 mkpath(OUTDIR)
-outpath(name::AbstractString) = joinpath(OUTDIR, name)
+
+function public_path_label(path)
+    path === nothing && return ""
+    value = String(path)
+    return isempty(value) ? "" : basename(normpath(value))
+end
+
+function _path_is_within(candidate::AbstractString, root::AbstractString; allow_root::Bool=false)
+    relative = try
+        relpath(candidate, root)
+    catch
+        return false
+    end
+    return (allow_root && relative == ".") ||
+           (relative != "." && relative != ".." &&
+            !startswith(relative, "../") && !startswith(relative, "..\\"))
+end
+
+"""Resolve an output file below `OUTDIR`, rejecting traversal and symlink escapes."""
+function approved_output_path(path::AbstractString)
+    root = abspath(normpath(OUTDIR))
+    candidate = isabspath(path) ? abspath(normpath(path)) : abspath(normpath(joinpath(root, path)))
+    _path_is_within(candidate, root) ||
+        error("Output files must remain below the directory configured by PACKAGE_VALIDATION_DIR.")
+    isdir(candidate) && error("An output file path was expected, but the configured path is a directory.")
+    islink(candidate) && error("Refusing to use a filesystem link as an output file.")
+
+    # Check the nearest existing parent after resolving links/reparse points. This
+    # prevents a path that is lexically below OUTDIR from escaping through a link.
+    existing_parent = dirname(candidate)
+    while !ispath(existing_parent)
+        parent = dirname(existing_parent)
+        parent == existing_parent && break
+        existing_parent = parent
+    end
+    if ispath(existing_parent)
+        canonical_root = realpath(root)
+        canonical_parent = realpath(existing_parent)
+        _path_is_within(canonical_parent, canonical_root; allow_root=true) ||
+            error("Output files must not escape PACKAGE_VALIDATION_DIR through a filesystem link.")
+    end
+    return candidate
+end
+
+outpath(name::AbstractString) = approved_output_path(name)
+
+function remove_existing_output(path::AbstractString)
+    approved = approved_output_path(path)
+    isfile(approved) && rm(approved)
+    return approved
+end
 
 # dt is deterministic from the GridConfig (cfl_dt with the config courant); compute it from
 # the grid alone (no field allocation) so phase durations map to integer step counts.
@@ -127,6 +181,17 @@ function log_cuda_memory_after_init(state)
     return nothing
 end
 
+function log_cuda_memory_after_cleanup(label::AbstractString)
+    try
+        info = MagnetoPhotonic.device_memory_info(MagnetoPhotonic.CUDABackend())
+        info === nothing && return nothing
+        @info "CUDA memory after cleanup" label=label used_GiB=round(info.total_GiB - info.free_GiB; digits=3) free_GiB=round(info.free_GiB; digits=3) total_GiB=round(info.total_GiB; digits=3)
+    catch err
+        @warn "CUDA cleanup memory status failed" label exception=(err, catch_backtrace())
+    end
+    return nothing
+end
+
 # Reference geometry: Sellmeier-dispersed core ε = n_Si3N4(λ)² (4.0972 @ 800 nm,
 # 4.227 @ 532 nm), an SiO2 substrate filling z < 0, and a vacuum-base film whose
 # metal response comes entirely from the ADE poles. `bare=true` reproduces the
@@ -157,7 +222,7 @@ function reference_pump_poles(dt::Real)
             create_pole(3.0e15, 5e14, 1.2 * (3.0e15)^2, dt, eps0)]
 end
 
-function tier_config(tier::AbstractString; backend_device=:cpu)
+function tier_config(tier::AbstractString; backend_device=:cpu, multiphysics_subcycle::Integer=1)
     if tier == "production" || tier == "probe"
         return gdfeco_pump_probe(
             # Exact validated reference NOT-gate mesh (4099x190x100): mesh=:reference uses
@@ -174,7 +239,7 @@ function tier_config(tier::AbstractString; backend_device=:cpu)
             probe=ProbeConfig(kind=:mode, lambda0=PROBE_LAMBDA, amplitude=1.0e6,
                               tau=24e-15, t0=96e-15, component=:Ez,
                               position=1.0e-6, neff_guess=2.0),
-            model=ModelConfig(absorption_model=:ade_work, multiphysics_subcycle=1,
+            model=ModelConfig(absorption_model=:ade_work, multiphysics_subcycle=multiphysics_subcycle,
                               brillouin_iters=2, Hsw0=0.0, pump_E_scale=1.0),
             # Reference anisotropic CPML: 40 cells along x (propagation) for the −60 dB budget,
             # 12 transverse. Slab-stored, so the thick x-PML costs only a few MB.
@@ -244,8 +309,8 @@ function production_metadata(; source_h5="", output_h5="", frame_skip=79,
         steps_relax=steps_relax,
         steps_probe=steps_probe,
         pml_x=40, pml_y=12, pml_z=12,
-        source_h5=source_h5,
-        output_h5=output_h5,
+        source_h5=public_path_label(source_h5),
+        output_h5=public_path_label(output_h5),
         probe_tau_s=24e-15,
         eps_slice_z=WG_Z_CENTER,
         dt_relax_s=RELAX_DT,
@@ -416,72 +481,103 @@ function run_pump_relax(cfg, dev, model; pump_steps=nothing, pump_until=nothing,
                         relax_subcycles=1, nan_guard=NaNGuard(10), log_every=0,
                         on_init=nothing, equilibrate::Bool=false, diag_poles=nothing,
                         geo=nothing,
+                        switching_model::Symbol=:forced, initial_magnetization::Symbol=:equilibrium,
+                        stochastic_noise::Bool=false, noise_seed::Integer=1,
                         pump_source_fn=nothing, frame_writer_fn=nothing, frame_every=0)
     # enable_magneto_optic=false: the reference pump loop runs NO magneto-optic
     # gyration (MO is probe-only); it also saves the MO ADE state's GPU memory.
     psi_T = _cpml_psi_T(Float32)   # pump default Float32 (off the 0-free-VRAM cliff); MP_CPML_PSI=f64 overrides
     @info "pump CPML ψ storage" psi_T=psi_T
-    state = init_state(cfg; model=model, scene=dev, enable_magneto_optic=false,
-                       diag_poles=diag_poles, geo=geo, cpml_psi_T=psi_T)
-    on_init === nothing || on_init(state)
-    # The reference records initial_m_* from the as-initialized LUT equilibrium,
-    # BEFORE the equilibration dry-run (which the runtime |m| caps then trim).
-    initial_m_TM = state.mag === nothing ? 1.0 :
-        sum(Float64.(to_host(state.mag.m_TM_x))) / max(1, length(state.mag.m_TM_x))
-    initial_m_RE = state.mag === nothing ? -1.0 :
-        sum(Float64.(to_host(state.mag.m_RE_x))) / max(1, length(state.mag.m_RE_x))
-    if equilibrate && state.thermal !== nothing
-        @info "equilibration dry-run" steps=EQUIL_STEPS dt_fs=EQUIL_DT * 1e15
-        for _ in 1:EQUIL_STEPS
-            relax_step!(state, EQUIL_DT; subcycles=1)
+    state = nothing
+    writer = nothing
+    try
+        state = init_state(cfg; model=model, scene=dev, enable_magneto_optic=false,
+                           diag_poles=diag_poles, geo=geo, cpml_psi_T=psi_T,
+                           switching_model=switching_model, initial_magnetization=initial_magnetization,
+                           stochastic_noise=stochastic_noise, noise_seed=noise_seed)
+        on_init === nothing || on_init(state)
+        # The reference records initial_m_* from the as-initialized LUT equilibrium,
+        # BEFORE the equilibration dry-run (which the runtime |m| caps then trim).
+        initial_m_TM = state.mag === nothing ? 1.0 :
+            sum(Float64.(to_host(state.mag.m_TM_x))) / max(1, length(state.mag.m_TM_x))
+        initial_m_RE = state.mag === nothing ? -1.0 :
+            sum(Float64.(to_host(state.mag.m_RE_x))) / max(1, length(state.mag.m_RE_x))
+        # Full as-initialized sublattice x-arrays (pre-equilibration), for the state-relative
+        # switching diagnostics used by the P1–P5 validation harness.
+        m_TM_x0_active = state.mag === nothing ? Float64[] : copy(Float64.(to_host(state.mag.m_TM_x)))
+        m_RE_x0_active = state.mag === nothing ? Float64[] : copy(Float64.(to_host(state.mag.m_RE_x)))
+        if equilibrate && state.thermal !== nothing
+            @info "equilibration dry-run" steps=EQUIL_STEPS dt_fs=EQUIL_DT * 1e15
+            for _ in 1:EQUIL_STEPS
+                relax_step!(state, EQUIL_DT; subcycles=1)
+            end
+            MagnetoPhotonic.synchronize(state.backend)
         end
+
+        pump_avg = FilmAverage(every=pump_every)
+        monitors = Any[pump_avg, nan_guard]
+        writer = frame_writer_fn === nothing ? nothing : frame_writer_fn(state)
+        if writer !== nothing && frame_every > 0
+            push!(monitors, CallbackMonitor(sim -> record_production_frame!(writer, sim.state);
+                                            every=frame_every))
+        end
+        src = pump_source_fn === nothing ? nothing : pump_source_fn(state)
+        pump = pump_until !== nothing ?
+            Pump(until=pump_until, source=src, monitors=monitors, log_every=log_every) :
+            Pump(steps=(pump_steps === nothing ? cfg.steps : pump_steps), source=src,
+                 monitors=monitors, log_every=log_every)
+        run_phase!(state, pump, cfg)
         MagnetoPhotonic.synchronize(state.backend)
+        writer === nothing || close_frame_writer!(writer)
+        writer = nothing
+
+        # Post-pump (pre-relax) snapshot: the reference's pump-group active arrays.
+        pump_snapshot = film_active_snapshot(state)
+        U_abs = state.absorption === nothing ? Float64[] : Float64.(to_host(state.absorption.U_abs))
+        pabs_peak = state.absorption === nothing ? Float64[] : Float64.(to_host(state.absorption.peak))
+        hot_idx = isempty(U_abs) ? 1 : argmax(U_abs)
+
+        relax_avg = FilmAverage(every=relax_every)
+        swfrac = SwitchedFraction(every=relax_every)
+        hot = HotCellTrace(hot_idx; every=relax_every)
+        relax = Relax(steps=relax_steps, dt=relax_dt, subcycles=relax_subcycles,
+                      monitors=[relax_avg, swfrac, hot])
+        t0 = time_ns()
+        run_phase!(state, relax, cfg)
+        MagnetoPhotonic.synchronize(state.backend)
+        relax_elapsed = (time_ns() - t0) / 1e9
+
+        return (; state,
+                pump_data=monitor_data(pump_avg), relax_data=monitor_data(relax_avg),
+                swfrac=monitor_data(swfrac), hot=monitor_data(hot),
+                pump_snapshot, U_abs, pabs_peak, hot_cell_index=hot_idx,
+                relax_steps, relax_elapsed_s=relax_elapsed,
+                initial_m_TM_x=initial_m_TM, initial_m_RE_x=initial_m_RE,
+                m_TM_x0_active=m_TM_x0_active, m_RE_x0_active=m_RE_x0_active,
+                field_energy=field_energy(to_host(state.fields), state.grid, state.params))
+    catch
+        if writer !== nothing
+            try
+                close_frame_writer!(writer)
+            catch cleanup_err
+                @warn "failed to close production frame writer during error cleanup" exception=(cleanup_err, catch_backtrace())
+            end
+        end
+        if state !== nothing
+            try
+                MagnetoPhotonic.free_state!(state)
+            catch cleanup_err
+                @error "failed to release pump state during error cleanup" exception=(cleanup_err, catch_backtrace())
+            end
+        end
+        rethrow()
     end
-
-    pump_avg = FilmAverage(every=pump_every)
-    monitors = Any[pump_avg, nan_guard]
-    writer = frame_writer_fn === nothing ? nothing : frame_writer_fn(state)
-    if writer !== nothing && frame_every > 0
-        push!(monitors, CallbackMonitor(sim -> record_production_frame!(writer, sim.state);
-                                        every=frame_every))
-    end
-    src = pump_source_fn === nothing ? nothing : pump_source_fn(state)
-    pump = pump_until !== nothing ?
-        Pump(until=pump_until, source=src, monitors=monitors, log_every=log_every) :
-        Pump(steps=(pump_steps === nothing ? cfg.steps : pump_steps), source=src,
-             monitors=monitors, log_every=log_every)
-    run_phase!(state, pump, cfg)
-    MagnetoPhotonic.synchronize(state.backend)
-    writer === nothing || close_frame_writer!(writer)
-
-    # Post-pump (pre-relax) snapshot: the reference's pump-group active arrays.
-    pump_snapshot = film_active_snapshot(state)
-    U_abs = state.absorption === nothing ? Float64[] : Float64.(to_host(state.absorption.U_abs))
-    pabs_peak = state.absorption === nothing ? Float64[] : Float64.(to_host(state.absorption.peak))
-    hot_idx = isempty(U_abs) ? 1 : argmax(U_abs)
-
-    relax_avg = FilmAverage(every=relax_every)
-    swfrac = SwitchedFraction(every=relax_every)
-    hot = HotCellTrace(hot_idx; every=relax_every)
-    relax = Relax(steps=relax_steps, dt=relax_dt, subcycles=relax_subcycles,
-                  monitors=[relax_avg, swfrac, hot])
-    t0 = time_ns()
-    run_phase!(state, relax, cfg)
-    MagnetoPhotonic.synchronize(state.backend)
-    relax_elapsed = (time_ns() - t0) / 1e9
-
-    return (; state,
-            pump_data=monitor_data(pump_avg), relax_data=monitor_data(relax_avg),
-            swfrac=monitor_data(swfrac), hot=monitor_data(hot),
-            pump_snapshot, U_abs, pabs_peak, hot_cell_index=hot_idx,
-            relax_steps, relax_elapsed_s=relax_elapsed,
-            initial_m_TM_x=initial_m_TM, initial_m_RE_x=initial_m_RE,
-            field_energy=field_energy(to_host(state.fields), state.grid, state.params))
 end
 
 function run_probe_shot(cfg, dev, model; label, is_reference=false, magdata=nothing,
                         mag_source_h5=nothing, steps=60, frame_target=0,
-                        incident_energy=nothing, incident_sx=nothing, store_frames=true,
+                        incident_energy=nothing, incident_sx=nothing,
+                        incident_jones_kerr=nothing, store_frames=true,
                         nan_guard=NaNGuard(10), log_every=0, on_init=nothing,
                         use_reference_source::Bool=false, geo=nothing,
                         frame_stream_path=nothing, frame_stream_group::AbstractString="")
@@ -497,57 +593,78 @@ function run_probe_shot(cfg, dev, model; label, is_reference=false, magdata=noth
     # MP_CPML_PSI=f64 to A/B against full-precision ψ. The pump defaults to Float64.
     psi_T = _cpml_psi_T(Float32)
     @info "probe CPML ψ storage" label=label psi_T=psi_T
-    state = init_state(cfg; model=model, scene=dev, enable_magneto_optic=!is_reference,
-                       geo=geo, cpml_psi_T=psi_T)
-    on_init === nothing || on_init(state)
-    if mag_source_h5 !== nothing
-        apply_magnetization!(state, load_production_magnetization(mag_source_h5; state=state))
-    elseif magdata !== nothing
-        apply_magnetization!(state, magdata)
-    end
-    # Reference probe: analytic cos-taper profile on the LOWER NOT-gate arm
-    # (y = −0.75 µm) used for BOTH injection and readout overlap, frames captured
-    # at unique(round.(range(1, steps; length=903))) like the reference driver.
-    probe_profile = use_reference_source ?
-        reference_mode_profile(state.grid; y_center=PROBE_ARM_Y) : nothing
-    frame_plan = frame_target > 0 ?
-        unique(round.(Int, range(1, steps; length=min(frame_target, steps)))) : Int[]
-    streaming = frame_stream_path !== nothing && !isempty(frame_plan)
-    readout = ProbeReadout(pre=pre_x, post=post_x, mode=probe_profile,
-                           lambda0=PROBE_LAMBDA, spectrum_bins=5, trace_stride=10,
-                           frame_target=frame_target, frame_indices=frame_plan,
-                           store_frames=store_frames && !streaming,
-                           slice_z_position=use_reference_source ? WG_Z_CENTER : NaN,
-                           final_step=steps,
-                           probe_amplitude=cfg.probe.amplitude,
-                           probe_tau=cfg.probe.tau)
-    src = use_reference_source ?
-        reference_mode_source(state; amplitude=cfg.probe.amplitude,
-                              lambda=PROBE_LAMBDA, sigma=PROBE_SIGMA, y_center=PROBE_ARM_Y) :
-        nothing
-    monitors = Any[readout, nan_guard]
+    state = nothing
     writer = nothing
-    if streaming
-        writer = probe_frame_writer(frame_stream_path, state; group=frame_stream_group,
-                                    frame_count=length(frame_plan),
-                                    slice_z_pos=use_reference_source ? WG_Z_CENTER : NaN,
-                                    pre_x=pre_x, post_x=post_x)
-        push!(monitors, ProbeFrameStreamer(writer, frame_plan, Ref(1)))
+    try
+        state = init_state(cfg; model=model, scene=dev, enable_magneto_optic=!is_reference,
+                           geo=geo, cpml_psi_T=psi_T)
+        on_init === nothing || on_init(state)
+        if mag_source_h5 !== nothing
+            apply_magnetization!(state, load_production_magnetization(mag_source_h5; state=state))
+        elseif magdata !== nothing
+            apply_magnetization!(state, magdata)
+        end
+        # Reference probe: analytic cos-taper profile on the LOWER NOT-gate arm
+        # (y = −0.75 µm) used for BOTH injection and readout overlap, frames captured
+        # at unique(round.(range(1, steps; length=903))) like the reference driver.
+        probe_profile = use_reference_source ?
+            reference_mode_profile(state.grid; y_center=PROBE_ARM_Y) : nothing
+        frame_plan = frame_target > 0 ?
+            unique(round.(Int, range(1, steps; length=min(frame_target, steps)))) : Int[]
+        streaming = frame_stream_path !== nothing && !isempty(frame_plan)
+        readout = ProbeReadout(pre=pre_x, post=post_x, mode=probe_profile,
+                               lambda0=PROBE_LAMBDA, spectrum_bins=5, trace_stride=10,
+                               frame_target=frame_target, frame_indices=frame_plan,
+                               store_frames=store_frames && !streaming,
+                               slice_z_position=use_reference_source ? WG_Z_CENTER : NaN,
+                               final_step=steps,
+                               probe_amplitude=cfg.probe.amplitude,
+                               probe_tau=cfg.probe.tau)
+        src = use_reference_source ?
+            reference_mode_source(state; amplitude=cfg.probe.amplitude,
+                                  lambda=PROBE_LAMBDA, sigma=PROBE_SIGMA, y_center=PROBE_ARM_Y) :
+            nothing
+        monitors = Any[readout, nan_guard]
+        if streaming
+            writer = probe_frame_writer(frame_stream_path, state; group=frame_stream_group,
+                                        frame_count=length(frame_plan),
+                                        slice_z_pos=use_reference_source ? WG_Z_CENTER : NaN,
+                                        pre_x=pre_x, post_x=post_x)
+            push!(monitors, ProbeFrameStreamer(writer, frame_plan, Ref(1)))
+        end
+        phase = Probe(lambda0=PROBE_LAMBDA, steps=steps, source=src,
+                      monitors=monitors,
+                      freeze_magnetization=true, enable_magneto_optic=!is_reference,
+                      log_every=log_every)
+        run_phase!(state, phase, cfg)
+        writer === nothing || close_frame_writer!(writer)
+        writer = nothing
+        # Physical film absorption (the reference's A): per-cell E·J work integrated
+        # over the probe run × cell volume. Zero for the bare reference shot.
+        absorbed = state.absorption === nothing ? 0.0 :
+            sum(Float64.(to_host(state.absorption.U_abs)) .* state.region.cell_volumes)
+        shot = probe_shot(readout; state_label=label, is_reference=is_reference,
+                          incident_energy=incident_energy, incident_sx=incident_sx,
+                          incident_jones_kerr=incident_jones_kerr,
+                          dt=state.dt, steps_probe=steps, absorbed_energy=absorbed)
+        return shot, state
+    catch
+        if writer !== nothing
+            try
+                close_frame_writer!(writer)
+            catch cleanup_err
+                @warn "failed to close probe frame writer during error cleanup" label exception=(cleanup_err, catch_backtrace())
+            end
+        end
+        if state !== nothing
+            try
+                MagnetoPhotonic.free_state!(state)
+            catch cleanup_err
+                @error "failed to release probe state during error cleanup" label exception=(cleanup_err, catch_backtrace())
+            end
+        end
+        rethrow()
     end
-    phase = Probe(lambda0=PROBE_LAMBDA, steps=steps, source=src,
-                  monitors=monitors,
-                  freeze_magnetization=true, enable_magneto_optic=!is_reference,
-                  log_every=log_every)
-    run_phase!(state, phase, cfg)
-    writer === nothing || close_frame_writer!(writer)
-    # Physical film absorption (the reference's A): per-cell E·J work integrated
-    # over the probe run × cell volume. Zero for the bare reference shot.
-    absorbed = state.absorption === nothing ? 0.0 :
-        sum(Float64.(to_host(state.absorption.U_abs)) .* state.region.cell_volumes)
-    shot = probe_shot(readout; state_label=label, is_reference=is_reference,
-                      incident_energy=incident_energy, incident_sx=incident_sx,
-                      dt=state.dt, steps_probe=steps, absorbed_energy=absorbed)
-    return shot, state
 end
 
 function run_smoke()
@@ -561,7 +678,8 @@ function run_smoke()
     pump_active, shot_active, _ = production_payloads(res)
     prod_h5 = outpath("replicate_production_smoke.h5")
     gold_h5 = outpath("replicate_production_goldstd_smoke.h5")
-    isfile(prod_h5) && rm(prod_h5)
+    remove_existing_output(prod_h5)
+    remove_existing_output(gold_h5)
     write_production_h5(prod_h5, res.state; pump=res.pump_data, relaxation=res.relax_data,
                         shot_1=res.relax_data, pump_active=pump_active, shot_active=shot_active,
                         metadata=production_metadata(output_h5=prod_h5))
@@ -576,7 +694,7 @@ function run_smoke()
                                   incident_energy=ref.incident_energy_J, incident_sx=ref.Sx_inc)
     write_goldstd_h5(gold_h5, (reference=ref, initial=init, switched=sw); state=sw_state,
                      metadata=production_metadata(source_h5=prod_h5, output_h5=gold_h5))
-    @info "smoke complete" production_h5=prod_h5 goldstd_h5=gold_h5 n_material=getproperty(res.state.region, :n_material) switch_fraction=shot_active.final_switch_fraction field_energy=res.field_energy
+    @info "smoke complete" production_h5=public_path_label(prod_h5) goldstd_h5=public_path_label(gold_h5) n_material=getproperty(res.state.region, :n_material) switch_fraction=shot_active.final_switch_fraction field_energy=res.field_energy
 end
 
 function run_calibrate()
@@ -610,43 +728,57 @@ function run_production()
     frame_skip = max(1, floor(Int, steps_pump / 900))
     frame_count = cld(steps_pump, frame_skip)
     out = outpath("raw_v6_full_production_empirical_Hsw0_0T_Escale_1p27.h5")
-    isfile(out) && rm(out)
+    remove_existing_output(out)
     @info "production: physical-duration-driven pump" dt=dt steps_pump=steps_pump pump_duration_s=PUMP_DURATION_S frame_skip=frame_skip frame_count=frame_count
-    res = run_pump_relax(cfg, dev, model; pump_until=PUMP_DURATION_S,
-        relax_steps=RELAX_STEPS, relax_dt=RELAX_DT, pump_every=pump_every,
-        relax_every=relax_every, relax_subcycles=1, equilibrate=true,
-        diag_poles=reference_pump_poles(dt),
-        geo=reference_geometry(cfg, PUMP_LAMBDA),
-        nan_guard=NaNGuard([5000, 20000, 40000, 60000]),
-        log_every=1000, on_init=log_cuda_memory_after_init,
-        pump_source_fn=state -> reference_mode_source(state; amplitude=E_AMPLITUDE,
-            lambda=PUMP_LAMBDA, sigma=PUMP_SIGMA, y_center=PUMP_ARM_Y),
-        frame_writer_fn=state -> production_frame_writer(out, state;
-            frame_count=frame_count, slice_z_pos=WG_Z_CENTER),
-        frame_every=frame_skip)
-    pump_active, shot_active, fluence = production_payloads(res)
-    @info "PHASE 1 fluence diagnostics" F_abs_mJcm2=fluence.F_abs_mJcm2 U_abs_max=fluence.local_U_abs_max amp_scale_to_target=fluence.amp_scale_to_target
-    extras = (;
-        E_amplitude_scale_to_target_F_abs=fluence.amp_scale_to_target,
-        absorbed_fluence_avg_mJcm2=fluence.F_abs_mJcm2,
-        absorbed_fluence_local_max_mJcm2=fluence.local_F_abs_max_mJcm2,
-        U_abs_local_max_Jm3=fluence.local_U_abs_max,
-        initial_m_TM_x_reduced=res.initial_m_TM_x,
-        initial_m_RE_x_reduced=res.initial_m_RE_x,
-        relaxation_elapsed_s=res.relax_elapsed_s,
-        shot_elapsed_s=res.relax_elapsed_s,
-        phase2_elapsed_s=res.relax_elapsed_s,
-        final_switch_fraction=shot_active.final_switch_fraction,
-        final_core_switch_fraction=shot_active.final_core_switch_fraction,
-    )
-    write_production_h5(out, res.state; pump=res.pump_data, relaxation=res.relax_data,
-                        shot_1=res.relax_data, pump_active=pump_active, shot_active=shot_active,
-                        movies=(frame_count=frame_count,),
-                        metadata=production_metadata(output_h5=out, steps_pump=steps_pump,
-                                                     frame_skip=frame_skip, extras=extras),
-                        overwrite=false)
-    save_magnetization(outpath("frozen_switched_magnetization.h5"), res.state)
-    @info "production pump/relax complete" output=out steps_pump=steps_pump switch_fraction=shot_active.final_switch_fraction core_switch_fraction=shot_active.final_core_switch_fraction
+    res = nothing
+    try
+        res = run_pump_relax(cfg, dev, model; pump_until=PUMP_DURATION_S,
+            relax_steps=RELAX_STEPS, relax_dt=RELAX_DT, pump_every=pump_every,
+            relax_every=relax_every, relax_subcycles=1, equilibrate=true,
+            diag_poles=reference_pump_poles(dt),
+            geo=reference_geometry(cfg, PUMP_LAMBDA),
+            nan_guard=NaNGuard([5000, 20000, 40000, 60000]),
+            log_every=1000, on_init=log_cuda_memory_after_init,
+            pump_source_fn=state -> reference_mode_source(state; amplitude=E_AMPLITUDE,
+                lambda=PUMP_LAMBDA, sigma=PUMP_SIGMA, y_center=PUMP_ARM_Y),
+            frame_writer_fn=state -> production_frame_writer(out, state;
+                frame_count=frame_count, slice_z_pos=WG_Z_CENTER),
+            frame_every=frame_skip)
+        pump_active, shot_active, fluence = production_payloads(res)
+        @info "PHASE 1 fluence diagnostics" F_abs_mJcm2=fluence.F_abs_mJcm2 U_abs_max=fluence.local_U_abs_max amp_scale_to_target=fluence.amp_scale_to_target
+        extras = (;
+            E_amplitude_scale_to_target_F_abs=fluence.amp_scale_to_target,
+            absorbed_fluence_avg_mJcm2=fluence.F_abs_mJcm2,
+            absorbed_fluence_local_max_mJcm2=fluence.local_F_abs_max_mJcm2,
+            U_abs_local_max_Jm3=fluence.local_U_abs_max,
+            initial_m_TM_x_reduced=res.initial_m_TM_x,
+            initial_m_RE_x_reduced=res.initial_m_RE_x,
+            relaxation_elapsed_s=res.relax_elapsed_s,
+            shot_elapsed_s=res.relax_elapsed_s,
+            phase2_elapsed_s=res.relax_elapsed_s,
+            final_switch_fraction=shot_active.final_switch_fraction,
+            final_core_switch_fraction=shot_active.final_core_switch_fraction,
+        )
+        write_production_h5(out, res.state; pump=res.pump_data, relaxation=res.relax_data,
+                            shot_1=res.relax_data, pump_active=pump_active, shot_active=shot_active,
+                            movies=(frame_count=frame_count,),
+                            metadata=production_metadata(output_h5=out, steps_pump=steps_pump,
+                                                         frame_skip=frame_skip, extras=extras),
+                            overwrite=false)
+        frozen_h5 = remove_existing_output(outpath("frozen_switched_magnetization.h5"))
+        save_magnetization(frozen_h5, res.state)
+        @info "production pump/relax complete" output=public_path_label(out) steps_pump=steps_pump switch_fraction=shot_active.final_switch_fraction core_switch_fraction=shot_active.final_core_switch_fraction
+    finally
+        if res !== nothing
+            state = res.state
+            res = nothing
+            MagnetoPhotonic.free_state!(state)
+            state = nothing
+        end
+        GC.gc(true)
+        MagnetoPhotonic.reclaim_device_memory!(MagnetoPhotonic.CUDABackend())
+        log_cuda_memory_after_cleanup("production")
+    end
 end
 
 function run_probe()
@@ -673,11 +805,13 @@ function run_probe()
     # the reference raw_v6 file has a different mesh and will be rejected by the loader).
     source_h5 = get(ENV, "MAG_SOURCE_H5", outpath("raw_v6_full_production_empirical_Hsw0_0T_Escale_1p27.h5"))
     isfile(source_h5) ||
-        error("frozen-magnetization source not found: $source_h5\n" *
+        error("frozen-magnetization source not found: $(public_path_label(source_h5))\n" *
               "Run the `production` tier first, or set MAG_SOURCE_H5 to a package production HDF5 on the same grid.")
-    @info "probe: physical-duration-driven readout" dt=dt steps_probe=steps_probe mag_source=source_h5
-    out = outpath("raw_v6_GOLDSTD_TRA_Hsw0_0T_Escale_1p27.h5")
-    isfile(out) && rm(out)
+    @info "probe: physical-duration-driven readout" dt=dt steps_probe=steps_probe mag_source=public_path_label(source_h5)
+    # Output name overridable so the P5 (M=0) validation probe does not clobber the forced
+    # gold-standard file; default preserves the original behavior.
+    out = approved_output_path(get(ENV, "GOLDSTD_OUT_H5", outpath("raw_v6_GOLDSTD_TRA_Hsw0_0T_Escale_1p27.h5")))
+    remove_existing_output(out)
     geo_probe = reference_geometry(cfg, PROBE_LAMBDA)
     geo_bare = reference_geometry(cfg, PROBE_LAMBDA; bare=true)
     # Reference memory discipline: free every finished shot's device arrays BEFORE the
@@ -686,40 +820,60 @@ function run_probe()
     # climbs past the card (measured 9.4 GiB on 6 GiB) and WDDM demotes ~4 GiB to
     # system RAM — the next shot then runs at PCIe speed. Shot results (ref/init/sw)
     # are host-side NamedTuples, so freeing the states is safe.
-    ref, ref_state = run_probe_shot(cfg, dev_bare, model; label="reference", is_reference=true,
-                            steps=steps_probe, frame_target=0, use_reference_source=true,
-                            geo=geo_bare,
-                            nan_guard=NaNGuard([5000, 20000, 40000, 60000]),
-                            log_every=1000, on_init=log_cuda_memory_after_init)
-    MagnetoPhotonic.free_state!(ref_state); ref_state = nothing
-    init, init_state = run_probe_shot(cfg, dev, model; label="initial", is_reference=false,
-                             steps=steps_probe, frame_target=903,
-                             use_reference_source=true, geo=geo_probe,
-                             frame_stream_path=out, frame_stream_group="probe/initial",
-                             incident_energy=ref.incident_energy_J, incident_sx=ref.Sx_inc,
-                             nan_guard=NaNGuard([5000, 20000, 40000, 60000]),
-                             log_every=1000, on_init=log_cuda_memory_after_init)
-    MagnetoPhotonic.free_state!(init_state); init_state = nothing
-    sw, sw_state = run_probe_shot(cfg, dev, model; label="switched", is_reference=false,
-                                  mag_source_h5=source_h5, steps=steps_probe, frame_target=903,
-                                  use_reference_source=true, geo=geo_probe,
-                                  frame_stream_path=out, frame_stream_group="probe/switched",
-                                  incident_energy=ref.incident_energy_J, incident_sx=ref.Sx_inc,
-                                  nan_guard=NaNGuard([5000, 20000, 40000, 60000]),
-                                  log_every=1000, on_init=log_cuda_memory_after_init)
-    # Record the production run's switch fractions in the probe metadata, like the
-    # reference's final_switch_fraction_from_shot_1.
-    sf, csf = HDF5.h5open(source_h5, "r") do f
-        g = f["shot_1"]
-        (haskey(g, "final_switch_fraction") ? read(g["final_switch_fraction"]) : NaN,
-         haskey(g, "final_core_switch_fraction") ? read(g["final_core_switch_fraction"]) : NaN)
+    ref = init = sw = nothing
+    ref_state = init_state = sw_state = nothing
+    try
+        ref, ref_state = run_probe_shot(cfg, dev_bare, model; label="reference", is_reference=true,
+                                steps=steps_probe, frame_target=0, use_reference_source=true,
+                                geo=geo_bare,
+                                nan_guard=NaNGuard([5000, 20000, 40000, 60000]),
+                                log_every=1000, on_init=log_cuda_memory_after_init)
+        MagnetoPhotonic.free_state!(ref_state); ref_state = nothing
+        init, init_state = run_probe_shot(cfg, dev, model; label="initial", is_reference=false,
+                                 steps=steps_probe, frame_target=903,
+                                 use_reference_source=true, geo=geo_probe,
+                                 frame_stream_path=out, frame_stream_group="probe/initial",
+                                 incident_energy=ref.incident_energy_J, incident_sx=ref.Sx_inc,
+                                 incident_jones_kerr=ref.jones_kerr,
+                                 nan_guard=NaNGuard([5000, 20000, 40000, 60000]),
+                                 log_every=1000, on_init=log_cuda_memory_after_init)
+        MagnetoPhotonic.free_state!(init_state); init_state = nothing
+        sw, sw_state = run_probe_shot(cfg, dev, model; label="switched", is_reference=false,
+                                      mag_source_h5=source_h5, steps=steps_probe, frame_target=903,
+                                      use_reference_source=true, geo=geo_probe,
+                                      frame_stream_path=out, frame_stream_group="probe/switched",
+                                      incident_energy=ref.incident_energy_J, incident_sx=ref.Sx_inc,
+                                      incident_jones_kerr=ref.jones_kerr,
+                                      nan_guard=NaNGuard([5000, 20000, 40000, 60000]),
+                                      log_every=1000, on_init=log_cuda_memory_after_init)
+        # Record the production run's switch fractions in the probe metadata, like the
+        # reference's final_switch_fraction_from_shot_1.
+        sf, csf = HDF5.h5open(source_h5, "r") do f
+            g = f["shot_1"]
+            (haskey(g, "final_switch_fraction") ? read(g["final_switch_fraction"]) : NaN,
+             haskey(g, "final_core_switch_fraction") ? read(g["final_core_switch_fraction"]) : NaN)
+        end
+        write_goldstd_h5(out, (reference=ref, initial=init, switched=sw); state=sw_state,
+                         metadata=production_metadata(source_h5=source_h5, output_h5=out, steps_probe=steps_probe,
+                                                      extras=(final_switch_fraction=sf,
+                                                              final_core_switch_fraction=csf)),
+                         overwrite=false)
+        @info "GOLDSTD probe complete" output=public_path_label(out) steps_probe=steps_probe contrast=probe_contrast(init, sw)
+    finally
+        # The switched state is needed through write_goldstd_h5, but not afterwards.
+        # Keeping this final ~5 GiB state alive was the reason an idle REPL retained
+        # 4.8 GiB of dedicated VRAM after a completed P5 run.
+        for state in (ref_state, init_state, sw_state)
+            state === nothing || MagnetoPhotonic.free_state!(state)
+        end
+        ref_state = init_state = sw_state = nothing
+        ref = init = sw = nothing
+        geo_probe = geo_bare = nothing
+        dev = dev_bare = nothing
+        GC.gc(true)
+        MagnetoPhotonic.reclaim_device_memory!(MagnetoPhotonic.CUDABackend())
+        log_cuda_memory_after_cleanup("probe")
     end
-    write_goldstd_h5(out, (reference=ref, initial=init, switched=sw); state=sw_state,
-                     metadata=production_metadata(source_h5=source_h5, output_h5=out, steps_probe=steps_probe,
-                                                  extras=(final_switch_fraction=sf,
-                                                          final_core_switch_fraction=csf)),
-                     overwrite=false)
-    @info "GOLDSTD probe complete" output=out steps_probe=steps_probe contrast=probe_contrast(init, sw)
 end
 
 # GPU regression probe for the f32 ADE blow-up: run the production config for a short
@@ -732,23 +886,36 @@ function run_spotcheck()
     dev = production_device(; model=model)
     cfg = tier_config("production"; backend_device=:cuda)
     duration = parse(Float64, get(ENV, "SPOT_DURATION_FS", "250")) * 1e-15
-    res = run_pump_relax(cfg, dev, model; pump_until=duration, relax_steps=0,
-        pump_every=100, relax_every=1, equilibrate=true, log_every=1000,
-        diag_poles=reference_pump_poles(package_dt(cfg)),
-        geo=reference_geometry(cfg, PUMP_LAMBDA),
-        nan_guard=NaNGuard(5000), on_init=log_cuda_memory_after_init,
-        pump_source_fn=state -> reference_mode_source(state; amplitude=E_AMPLITUDE,
-            lambda=PUMP_LAMBDA, sigma=PUMP_SIGMA, y_center=PUMP_ARM_Y))
-    te = res.pump_data.Te_avg
-    mt = res.pump_data.mag_time
-    for i in 1:max(1, length(te) ÷ 20):length(te)
-        println("t=", round(mt[i] * 1e15, digits=1), " fs  Te_avg=", te[i])
+    res = nothing
+    try
+        res = run_pump_relax(cfg, dev, model; pump_until=duration, relax_steps=0,
+            pump_every=100, relax_every=1, equilibrate=true, log_every=1000,
+            diag_poles=reference_pump_poles(package_dt(cfg)),
+            geo=reference_geometry(cfg, PUMP_LAMBDA),
+            nan_guard=NaNGuard(5000), on_init=log_cuda_memory_after_init,
+            pump_source_fn=state -> reference_mode_source(state; amplitude=E_AMPLITUDE,
+                lambda=PUMP_LAMBDA, sigma=PUMP_SIGMA, y_center=PUMP_ARM_Y))
+        te = res.pump_data.Te_avg
+        mt = res.pump_data.mag_time
+        for i in 1:max(1, length(te) ÷ 20):length(te)
+            println("t=", round(mt[i] * 1e15, digits=1), " fs  Te_avg=", te[i])
+        end
+        println("final: t=", round(mt[end] * 1e15, digits=1), " fs  Te_avg=", te[end],
+                "  Te_max_over_run=", maximum(te))
+        println("U_abs mean=", isempty(res.U_abs) ? NaN : sum(res.U_abs) / length(res.U_abs),
+                "  U_abs max=", isempty(res.U_abs) ? NaN : maximum(res.U_abs))
+        println("initial m: m_TM_x=", res.initial_m_TM_x, "  m_RE_x=", res.initial_m_RE_x)
+    finally
+        if res !== nothing
+            state = res.state
+            res = nothing
+            MagnetoPhotonic.free_state!(state)
+            state = nothing
+        end
+        GC.gc(true)
+        MagnetoPhotonic.reclaim_device_memory!(MagnetoPhotonic.CUDABackend())
+        log_cuda_memory_after_cleanup("spotcheck")
     end
-    println("final: t=", round(mt[end] * 1e15, digits=1), " fs  Te_avg=", te[end],
-            "  Te_max_over_run=", maximum(te))
-    println("U_abs mean=", isempty(res.U_abs) ? NaN : sum(res.U_abs) / length(res.U_abs),
-            "  U_abs max=", isempty(res.U_abs) ? NaN : maximum(res.U_abs))
-    println("initial m: m_TM_x=", res.initial_m_TM_x, "  m_RE_x=", res.initial_m_RE_x)
 end
 
 # GPU probe PERFORMANCE test: ONE 532 nm readout shot for a bounded step count
@@ -769,11 +936,21 @@ function run_probespeed()
     geo_probe = reference_geometry(cfg, PROBE_LAMBDA)
     steps = parse(Int, get(ENV, "PROBE_SPEED_STEPS", "6000"))
     @info "probe perf test: bounded readout, profiled, NO HDF5" steps=steps
-    shot, st = run_probe_shot(cfg, dev, model; label="speedtest", is_reference=false,
-        steps=steps, frame_target=0, use_reference_source=true, geo=geo_probe,
-        nan_guard=NaNGuard(5000), log_every=1000, on_init=log_cuda_memory_after_init)
-    @info "probe perf test complete" steps=steps T=shot.T R=shot.R A=shot.A
-    MagnetoPhotonic.free_state!(st)
+    st = nothing
+    try
+        shot, st = run_probe_shot(cfg, dev, model; label="speedtest", is_reference=false,
+            steps=steps, frame_target=0, use_reference_source=true, geo=geo_probe,
+            nan_guard=NaNGuard(5000), log_every=1000, on_init=log_cuda_memory_after_init)
+        @info "probe perf test complete" steps=steps T=shot.T R=shot.R A=shot.A
+    finally
+        if st !== nothing
+            MagnetoPhotonic.free_state!(st)
+            st = nothing
+        end
+        GC.gc(true)
+        MagnetoPhotonic.reclaim_device_memory!(MagnetoPhotonic.CUDABackend())
+        log_cuda_memory_after_cleanup("probespeed")
+    end
 end
 
 function _equilibrium_moments(model::MagnetoOpticModel)
@@ -808,8 +985,8 @@ function _initialize_consistency_h5(out::AbstractString, source_h5::AbstractStri
     HDF5.h5open(out, "w") do f
         g = HDF5.create_group(f, "probe")
         g["readout_scope"] = "phase3_only_from_existing_h5_frozen_initial_and_relaxed_switched_states"
-        g["source_h5"] = String(source_h5)
-        g["output_h5"] = String(out)
+        g["source_h5"] = public_path_label(source_h5)
+        g["output_h5"] = public_path_label(out)
         g["tra_method"] = "gold_standard: bare-waveguide reference normalization run + full-run net-flux T/R/A (no time gating)"
         g["probe_run_mode"] = "no_phase1_or_phase2_rerun"
         g["geometry_note"] = "probe geometry reuses the reference pump grid/occupancy at 532 nm"
@@ -850,6 +1027,16 @@ function _write_consistency_summary!(out::AbstractString, metrics, qeff_plus::Re
         g["qeff_plus_M"] = Float64(qeff_plus)
         g["theta_faraday_deg_plus_zero_minus"] = metrics.theta_faraday_deg_plus_zero_minus
         g["pedestal_avg_vs_zeroM"] = metrics.pedestal_avg_vs_zeroM
+        # Reflected-Kerr decomposition. The raw triple is dominated by the geometric
+        # pedestal (the M=0 shot), so the pure MOKE part is what must be odd in M;
+        # its residual is the numerical oddness error.
+        g["theta_kerr_reflected_deg_plus_zero_minus"] =
+            metrics.theta_kerr_reflected_deg_plus_zero_minus
+        g["kerr_geometric_pedestal_theta_chi_deg"] =
+            metrics.kerr_geometric_pedestal_theta_chi_deg
+        g["moke_pure_theta_plus_minus_deg"] = metrics.moke_pure_theta_plus_minus_deg
+        g["moke_pure_chi_plus_minus_deg"] = metrics.moke_pure_chi_plus_minus_deg
+        g["moke_theta_oddness_residual_deg"] = metrics.moke_theta_oddness_residual_deg
         g["note"] = note
         g["conservative_tolerance"] = metrics.tolerance
         g["conservative"] = Int8(metrics.conservative)
@@ -870,18 +1057,26 @@ function run_consistency()
     cfg = tier_config("probe"; backend_device=:cuda)
     dt = package_dt(cfg)
     steps_probe = max(1, round(Int, PROBE_DURATION_S / dt))
+    # CONSIST_DEBUG_STEPS truncates every shot for a fast plumbing smoke (the readout
+    # is then physically meaningless, but the HDF5 layout and the reflected-Kerr chain
+    # are exercised end to end). Four full shots are ~6 h on the 3050.
+    debug_steps = parse(Int, get(ENV, "CONSIST_DEBUG_STEPS", "0"))
+    if debug_steps > 0
+        steps_probe = min(steps_probe, debug_steps)
+        @warn "CONSIST_DEBUG_STEPS set: shots truncated, readout is NOT physical" steps_probe
+    end
     source_h5 = get(ENV, "MAG_SOURCE_H5",
                     outpath("raw_v6_full_production_empirical_Hsw0_0T_Escale_1p27.h5"))
     isfile(source_h5) ||
-        error("frozen-magnetization source not found: $source_h5\n" *
+        error("frozen-magnetization source not found: $(public_path_label(source_h5))\n" *
               "Run the `production` tier first, or set MAG_SOURCE_H5 to a package production HDF5.")
     seed = _consistency_seed(source_h5, model)
     m_TM0, m_RE0 = seed.m_TM0, seed.m_RE0
     @assert isfinite(m_TM0) && isfinite(m_RE0)
-    out = outpath("raw_v6_MOCONSIST_Hsw0_0T_Escale_1p27.h5")
-    isfile(out) && rm(out)
+    out = approved_output_path(get(ENV, "CONSIST_OUT_H5", outpath("raw_v6_MOCONSIST_Hsw0_0T_Escale_1p27.h5")))
+    remove_existing_output(out)
     _initialize_consistency_h5(out, source_h5, model, cfg, dt, seed)
-    @info "consistency: +M/0/-M uniform sweep (T+R+A must be even in M)" dt=dt steps_probe=steps_probe m_TM0=m_TM0 m_RE0=m_RE0 out=out
+    @info "consistency: +M/0/-M uniform sweep (T+R+A must be even in M)" dt=dt steps_probe=steps_probe m_TM0=m_TM0 m_RE0=m_RE0 out=public_path_label(out)
     geo_probe = reference_geometry(cfg, PROBE_LAMBDA)
     geo_bare = reference_geometry(cfg, PROBE_LAMBDA; bare=true)
 
@@ -900,21 +1095,30 @@ function run_consistency()
         nan_guard=guard(), log_every=1000, on_init=log_cuda_memory_after_init)
     append_probe_shot_h5!(out, "reference", ref; state=rs)
     MagnetoPhotonic.free_state!(rs); rs = nothing
+    # incident_jones_kerr chains the bare-waveguide Jones vector into every magnetized
+    # shot: the true (reflected-beam) Kerr angle is the reference-subtracted pre-plane
+    # polarization, and without it theta_kerr_reflected_deg is NaN and the +M/0/-M
+    # pedestal decomposition cannot be formed. run_probe() has always chained it; this
+    # path did not, which is why the earlier consistency outputs carried only the
+    # incident-contaminated legacy theta_kerr_deg.
     pm, ps = run_probe_shot(cfg, dev, model; label="plus_M", is_reference=false,
         steps=steps_probe, frame_target=0, use_reference_source=true, geo=geo_probe,
         incident_energy=ref.incident_energy_J, incident_sx=ref.Sx_inc,
+        incident_jones_kerr=ref.jones_kerr,
         on_init=set_uniform(m_TM0, m_RE0), nan_guard=guard(), log_every=1000)
     append_probe_shot_h5!(out, "plus_M", pm; state=ps)
     MagnetoPhotonic.free_state!(ps); ps = nothing
     zm, zs = run_probe_shot(cfg, dev, model; label="zero_M", is_reference=false,
         steps=steps_probe, frame_target=0, use_reference_source=true, geo=geo_probe,
         incident_energy=ref.incident_energy_J, incident_sx=ref.Sx_inc,
+        incident_jones_kerr=ref.jones_kerr,
         on_init=set_uniform(0.0, 0.0), nan_guard=guard(), log_every=1000)
     append_probe_shot_h5!(out, "zero_M", zm; state=zs)
     MagnetoPhotonic.free_state!(zs); zs = nothing
     mm, ms = run_probe_shot(cfg, dev, model; label="minus_M", is_reference=false,
         steps=steps_probe, frame_target=0, use_reference_source=true, geo=geo_probe,
         incident_energy=ref.incident_energy_J, incident_sx=ref.Sx_inc,
+        incident_jones_kerr=ref.jones_kerr,
         on_init=set_uniform(-m_TM0, -m_RE0), nan_guard=guard(), log_every=1000)
     append_probe_shot_h5!(out, "minus_M", mm; state=ms)
     MagnetoPhotonic.free_state!(ms); ms = nothing
@@ -938,30 +1142,43 @@ function run_consistency()
     println("  Pedestal: (theta_F(+M)+theta_F(-M))/2 = ",
             round(metrics.pedestal_avg_vs_zeroM[1], digits=4),
             "  vs  theta_F(0) = ", round(metrics.pedestal_avg_vs_zeroM[2], digits=4))
+    tk = metrics.theta_kerr_reflected_deg_plus_zero_minus
+    mk = metrics.moke_pure_theta_plus_minus_deg
+    println("  Kerr theta_K,refl (deg): +M=", round(tk[1], digits=4),
+            " , 0=", round(tk[2], digits=4), " , -M=", round(tk[3], digits=4),
+            "   (raw; geometric pedestal dominates)")
+    println("  Pure MOKE (pedestal-subtracted): +M=", round(mk[1], digits=4),
+            " , -M=", round(mk[2], digits=4),
+            "  oddness residual=", round(metrics.moke_theta_oddness_residual_deg, digits=4))
     if metrics.conservative
         println("  VERDICT: spread <= 0.005 -> MO update is effectively conservative; residual deficit is real lateral scattering.")
     else
         println("  VERDICT: spread > 0.005 -> MO update is NON-energy-conserving (state-dependent spurious work).")
     end
     verdict = _write_consistency_summary!(out, metrics, qeff_plus)
-    @info "consistency complete" output=out spread=metrics.TRA_spread_plus_zero_minus even_viol=metrics.even_in_M_violation_plus_minus conservative=metrics.conservative verdict=verdict
+    @info "consistency complete" output=public_path_label(out) spread=metrics.TRA_spread_plus_zero_minus even_viol=metrics.even_in_M_violation_plus_minus conservative=metrics.conservative verdict=verdict
     return (; output=out, metrics, qeff_plus)
 end
 
-if TIER == "smoke"
-    run_smoke()
-elseif TIER == "calibrate"
-    run_calibrate()
-elseif TIER == "production"
-    run_production()
-elseif TIER == "probe"
-    run_probe()
-elseif TIER == "spotcheck"
-    run_spotcheck()
-elseif TIER == "probespeed"
-    run_probespeed()
-elseif TIER == "consistency"
-    run_consistency()
-else
-    error("unknown tier $TIER; expected smoke, calibrate, production, probe, consistency, spotcheck, or probespeed")
+# Only dispatch a tier when this file is run directly as a script. When it is `include`d
+# (examples/replicate_validation.jl reuses the reference-config helpers, run_pump_relax,
+# and run_probe_shot for the P1–P5 AOS campaign), every helper is defined but no tier runs.
+if abspath(PROGRAM_FILE) == @__FILE__
+    if TIER == "smoke"
+        run_smoke()
+    elseif TIER == "calibrate"
+        run_calibrate()
+    elseif TIER == "production"
+        run_production()
+    elseif TIER == "probe"
+        run_probe()
+    elseif TIER == "spotcheck"
+        run_spotcheck()
+    elseif TIER == "probespeed"
+        run_probespeed()
+    elseif TIER == "consistency"
+        run_consistency()
+    else
+        error("unknown tier $TIER; expected smoke, calibrate, production, probe, consistency, spotcheck, or probespeed")
+    end
 end

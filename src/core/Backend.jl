@@ -38,6 +38,12 @@ function fill_backend(b::AbstractBackend, value, dims::Integer...)
     return A
 end
 
+seed_rng!(::CPUBackend, seed::Integer) = (Random.seed!(Int(seed)); nothing)
+seed_rng!(b::AbstractBackend, seed::Integer) = error("seed_rng!($b) " * _BACKEND_EXT_MSG)
+
+randn_noise!(::CPUBackend, A::AbstractArray) = (Random.randn!(A); A)
+randn_noise!(b::AbstractBackend, A) = error("randn_noise!($b) " * _BACKEND_EXT_MSG)
+
 adapt_backend(::CPUBackend, x) = x
 adapt_backend(b::AbstractBackend, x) = error("adapt_backend($b) " * _BACKEND_EXT_MSG)
 

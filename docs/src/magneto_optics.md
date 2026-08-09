@@ -71,6 +71,57 @@ The returned named tuple includes the initial/final magnetization (`m_TM_x0`, `m
 `m_RE_x0`, `m_RE_x`), the final temperatures (`Te`), the pump-phase energies, and the
 `switched_fraction`.
 
+## Switching models, stochastic dynamics, and the branch latch
+
+Version 0.2 adds the validated July-campaign AOS controls as opt-in flags. Defaults preserve
+the v0.1 behavior:
+
+```julia
+res = run_pump_probe_sim(config;
+    model = MagnetoOpticModel(),
+    switching_model = :forced,          # :forced | :physical | :physical_calibrated
+    initial_magnetization = :equilibrium, # :equilibrium | :zero | :up | :down
+    stochastic_noise = false,
+    noise_seed = 1,
+)
+```
+
+The three switching models are:
+
+- `:forced`: the historical validation-matched TM-first / RE-delayed switching channel.
+- `:physical`: a pure hot exchange-scattering path using angular-momentum-conserving Mentink-style exchange.
+- `:physical_calibrated`: the physical demagnetization rates plus hot exchange decoupling and a runtime branch latch. The latch is written per material cell when FeCo/TM is quenched while the slower Gd/RE reservoir still carries memory of the incoming branch.
+
+`stochastic_noise=true` adds Langevin thermal fields with the fluctuation-dissipation amplitude
+
+```text
+sigma_H = sqrt(2 alpha k_B T / (gamma Ms V_cell dt))
+```
+
+per sublattice and per component, clamped to `THERMAL_FIELD_CLAMP_T = 250 T`. The noise buffer is
+refreshed only before a 4TM+LLB multiphysics advance, so ordinary Maxwell steps are unchanged when
+noise is off.
+
+`initial_magnetization=:zero` starts from a demagnetized state. When `stochastic_noise=true`, it
+also receives a tiny local reduced-moment seed (`zero_thermal_seed_scale`, default `1e-3`);
+without noise it is exactly zero. The state-relative diagnostics report
+`branch_occupancy` for M=0 starts and a true `switched_fraction` for from-up or from-down starts.
+
+## True Kerr and MO decomposition
+
+`ProbeReadout` still reports `theta_kerr_deg` as the legacy pre-plane total-field Kerr angle. For
+a true reflected-beam Kerr angle, run or provide an incident reference and chain its Jones vector:
+
+```julia
+ref = probe_shot(reference_readout; is_reference=true)
+shot = probe_shot(sample_readout; incident_jones_kerr=ref.jones_kerr)
+shot.theta_kerr_reflected_deg
+shot.ellipticity_kerr_reflected_deg
+```
+
+For `+M`, `0`, and `-M` shots, `mo_consistency_metrics(plus, zero, minus)` also returns the
+geometric reflected-Kerr pedestal from the zero-M shot and the pure odd-in-M MOKE residuals.
+
 ## The asymmetric sublattice reversal (0-D)
 
 To see the *order* of the reversal cheaply, `examples/aos_switching_0d.jl` drives a single

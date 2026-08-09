@@ -48,10 +48,11 @@ ENV["SPOT_DURATION_FS"] = string((STEPS - 0.5) * _REF_DT_FS)
 get!(ENV, "PACKAGE_VALIDATION_DIR",
      abspath(joinpath(@__DIR__, "..", "..", "PackageValidation_PerfTest")))
 
-@info "perf test: production pump, NO HDF5 / NO frames" steps = STEPS profiling = get(ENV, "PROBE_PROFILE_KERNELS", "0") outdir = ENV["PACKAGE_VALIDATION_DIR"]
+@info "perf test: production pump, NO HDF5 / NO frames" steps=STEPS profiling=get(ENV, "PROBE_PROFILE_KERNELS", "0") outdir=basename(normpath(ENV["PACKAGE_VALIDATION_DIR"]))
 
 # replicate_production.jl reads its tier from ARGS[1] at include time; `spotcheck`
 # is the bounded pump-only path (relax_steps=0, no writers).
 empty!(ARGS)
 push!(ARGS, "spotcheck")
 include(joinpath(@__DIR__, "replicate_production.jl"))
+run_spotcheck()

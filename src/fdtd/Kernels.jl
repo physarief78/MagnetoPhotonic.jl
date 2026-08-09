@@ -363,7 +363,9 @@ end
                                       m_TM_x, m_TM_y, m_TM_z, m_RE_x, m_RE_y, m_RE_z,
                                       window_sum, gd, tm_lut, re_lut,
                                       T_min, inv_dT, lut_N, dt, subcycles, brillouin_iters,
-                                      ::Val{HAS_PABS}, ::Val{CT}) where {HAS_PABS,CT}
+                                      switching_model::Val{SM}, stochastic_noise::Val{SN},
+                                      noise, V_cell_all, calib_latch,
+                                      ::Val{HAS_PABS}, ::Val{CT}) where {HAS_PABS,CT,SM,SN}
     n = @index(Global)
     @inbounds begin
     # The stiff 4TM+LLB ODE always integrates in Float64 (matching the reference),
@@ -392,7 +394,8 @@ end
     for _ in 1:subcycles
         (mtx, mty, mtz, mrx, mry, mrz, dm_TM_x, dm_RE_x, Hani_TM_x, Hani_RE_x) =
             llb_step(mtx, mty, mtz, mrx, mry, mrz, te, tsT, tsR, gd,
-                     tm_lut, re_lut, T_min, inv_dT, lut_N, sub_dt, brillouin_iters)
+                     tm_lut, re_lut, T_min, inv_dT, lut_N, sub_dt, brillouin_iters,
+                     switching_model, stochastic_noise, noise, V_cell_all, calib_latch, n)
         Q_spin_TM = gd.Ms_TM * Hani_TM_x * (dm_TM_x / sub_dt)
         Q_spin_RE = gd.Ms_RE * Hani_RE_x * (dm_RE_x / sub_dt)
         te, tl, tsT, tsR = update_4tm(te, tl, tsT, tsR, pabs, Q_spin_TM, Q_spin_RE, gd, sub_dt)
@@ -649,6 +652,9 @@ function _ka_multiphysics_step!(backend::AbstractBackend, thermal::ThermalState,
                                 fields, region, model::MagnetoOpticModel, lut, dt::Real;
                                 subcycles::Integer=1, absorption=nothing,
                                 brillouin_iters::Integer=2,
+                                switching_model=Val(SWITCHING_MODEL_FORCED),
+                                stochastic_noise=Val(STOCHASTIC_NOISE_OFF),
+                                noise=nothing, V_cell_all=nothing, calib_latch=nothing,
                                 compute_T::Type=default_compute_type(backend), _ignored...)
     N = length(region.material_cells)
     N > 0 || return thermal
@@ -661,6 +667,7 @@ function _ka_multiphysics_step!(backend::AbstractBackend, thermal::ThermalState,
            mag.m_TM_x, mag.m_TM_y, mag.m_TM_z, mag.m_RE_x, mag.m_RE_y, mag.m_RE_z,
            window, gd, tm_lut, re_lut, compute_T(T_min), compute_T(inv_dT), Int32(lut_N),
            compute_T(dt), Int32(subcycles), Int32(brillouin_iters),
+           switching_model, stochastic_noise, noise, V_cell_all, calib_latch,
            Val(has_pabs), Val(compute_T); ndrange=N)
     return thermal
 end

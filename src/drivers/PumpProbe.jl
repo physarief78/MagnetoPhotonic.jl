@@ -28,10 +28,16 @@ end
 
 function run_pump_probe_sim(config::SimConfig=SimConfig(); model::AbstractPhysicsModel=MagnetoOpticModel(),
                             pump_steps::Integer=config.steps, relax_steps::Integer=0,
-                            relax_dt::Real=1e-15, relax_subcycles::Integer=4,
+                            relax_dt::Real=1e-15,
+                            relax_subcycles::Integer=config.model.multiphysics_subcycle,
                             thermal_kick::Real=0.0,
                             n_pml::Integer=8, enable_magneto_optic::Bool=true,
-                            scene=nothing, h5_filename=nothing)
+                            scene=nothing, h5_filename=nothing,
+                            switching_model::Symbol=:forced,
+                            initial_magnetization::Symbol=:equilibrium,
+                            stochastic_noise::Bool=false,
+                            noise_seed::Integer=1,
+                            zero_thermal_seed_scale::Real=1e-3)
     p = FDTDParams(config.source.lambda0)
     b = backend(config)
     CT = compute_type(config)
@@ -53,7 +59,12 @@ function run_pump_probe_sim(config::SimConfig=SimConfig(); model::AbstractPhysic
                    multiphysics_every=config.model.multiphysics_subcycle,
                    subcycles=config.model.multiphysics_subcycle,
                    brillouin_iters=config.model.brillouin_iters,
-                   absorption_model=config.model.absorption_model)
+                   absorption_model=config.model.absorption_model,
+                   switching_model=switching_model,
+                   initial_magnetization=initial_magnetization,
+                   stochastic_noise=stochastic_noise,
+                   noise_seed=noise_seed,
+                   zero_thermal_seed_scale=zero_thermal_seed_scale)
 
     has_mag = st.mag !== nothing
     m_TM_x0 = has_mag ? copy(to_host(st.mag.m_TM_x)) : Float64[]
@@ -81,27 +92,37 @@ function run_pump_probe_sim(config::SimConfig=SimConfig(); model::AbstractPhysic
 
     # Phase 2: relax (no EM)
     for _ in 1:relax_steps
-        relax_step!(st, relax_dt)
+        relax_step!(st, relax_dt; subcycles=relax_subcycles)
     end
 
-    # Switching diagnostics: fraction of material cells whose FeCo x-component flipped.
-    switched_fraction = 0.0
-    if has_mag && !isempty(m_TM_x0)
-        m_TM_x_now = to_host(st.mag.m_TM_x)
-        flips = 0
-        for n in eachindex(m_TM_x0)
-            (sign(m_TM_x_now[n]) != sign(m_TM_x0[n]) && abs(m_TM_x_now[n]) > 0.1) && (flips += 1)
-        end
-        switched_fraction = flips / length(m_TM_x0)
-    end
+    m_TM_x_now = has_mag ? copy(to_host(st.mag.m_TM_x)) : Float64[]
+    m_RE_x_now = has_mag ? copy(to_host(st.mag.m_RE_x)) : Float64[]
+    diag = has_mag ? switching_diagnostics(m_TM_x_now, m_RE_x_now, m_TM_x0, m_RE_x0;
+                                           initial_magnetization=initial_magnetization) :
+           switching_diagnostics(Float64[], Float64[], Float64[], Float64[])
+    latch_host = st.calib_latch === nothing ? Float64[] : copy(to_host(st.calib_latch))
+    latch_n = length(latch_host)
+    latch_decided_fraction = latch_n == 0 ? NaN :
+                              count(!=(CALIB_LATCH_UNSET), latch_host) / latch_n
+    latch_pos_fraction = latch_n == 0 ? NaN : count(>(0.0), latch_host) / latch_n
 
     result = (state=st, grid=grid, geo=geo, model=model, energies=energies, Te_peak=Te_peak,
               n_material=geo.n_material,
               m_TM_x0=m_TM_x0, m_RE_x0=m_RE_x0,
-              m_TM_x=has_mag ? copy(to_host(st.mag.m_TM_x)) : Float64[],
-              m_RE_x=has_mag ? copy(to_host(st.mag.m_RE_x)) : Float64[],
+              m_TM_x=m_TM_x_now,
+              m_RE_x=m_RE_x_now,
               Te=st.thermal === nothing ? Float64[] : copy(to_host(st.thermal.Te)),
-              switched_fraction=switched_fraction)
+              switched_fraction=diag.switched_fraction,
+              branch_occupancy=diag.branch_occupancy,
+              tm_reversed_fraction=diag.tm_reversed_fraction,
+              re_reversed_fraction=diag.re_reversed_fraction,
+              switch_reference=diag.switch_reference,
+              latch_decided_fraction=latch_decided_fraction,
+              latch_tm_plus_fraction=latch_pos_fraction,
+              switching_model=String(switching_model),
+              initial_magnetization=String(initial_magnetization),
+              stochastic_noise=stochastic_noise,
+              noise_seed=Int(noise_seed))
     h5_filename === nothing || save_state(String(h5_filename), result)
     return result
 end

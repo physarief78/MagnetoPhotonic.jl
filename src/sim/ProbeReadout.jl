@@ -370,6 +370,7 @@ end
 
 function probe_shot(m::ProbeReadout; state_label::AbstractString="probe",
                     is_reference::Bool=false, incident_energy=nothing, incident_sx=nothing,
+                    incident_jones_kerr=nothing,
                     normalization_method::AbstractString="gold_standard_bare_waveguide_reference_netflux",
                     dt::Real=NaN, steps_probe::Integer=0, absorbed_energy=nothing)
     nb = length(m.omega_bins)
@@ -423,6 +424,20 @@ function probe_shot(m::ProbeReadout; state_label::AbstractString="probe",
     end
     far = probe_jones_angles_deg(jEy_far, jEz_far)
     ker = probe_jones_angles_deg(jEy_kerr, jEz_kerr)
+    if incident_jones_kerr === nothing
+        jEy_kerr_refl = ComplexF64(NaN, NaN)
+        jEz_kerr_refl = ComplexF64(NaN, NaN)
+        kerr_refl_mode_amp = NaN
+    else
+        jEy_ref = ComplexF64(incident_jones_kerr[1])
+        jEz_ref = ComplexF64(incident_jones_kerr[2])
+        jEy_kerr_refl = jEy_kerr - jEy_ref
+        jEz_kerr_refl = jEz_kerr - jEz_ref
+        ref_norm = abs2(jEy_ref) + abs2(jEz_ref)
+        kerr_refl_mode_amp = sqrt((abs2(jEy_kerr_refl) + abs2(jEz_kerr_refl)) /
+                                   max(ref_norm, 1.0e-300))
+    end
+    ker_refl = probe_jones_angles_deg(jEy_kerr_refl, jEz_kerr_refl)
 
     input_stats = _trace_moments(m.t_trace, m.Ez_pre)
     trans_stats = _trace_moments(m.t_trace, m.Ez_post)
@@ -431,10 +446,18 @@ function probe_shot(m::ProbeReadout; state_label::AbstractString="probe",
         T_omega=Tomega, R_omega=Romega,
         theta_faraday_deg=far.rotation_deg, theta_kerr_deg=ker.rotation_deg,
         ellipticity_faraday_deg=far.ellipticity_deg, ellipticity_kerr_deg=ker.ellipticity_deg,
+        theta_kerr_reflected_deg=ker_refl.rotation_deg,
+        ellipticity_kerr_reflected_deg=ker_refl.ellipticity_deg,
+        kerr_reflected_mode_amplitude_ratio=kerr_refl_mode_amp,
+        jones_kerr=(jEy_kerr, jEz_kerr),
+        jones_kerr_reflected=(jEy_kerr_refl, jEz_kerr_refl),
         jones_faraday_Ey_re_im=[real(jEy_far), imag(jEy_far)],
         jones_faraday_Ez_re_im=[real(jEz_far), imag(jEz_far)],
         jones_kerr_Ey_re_im=[real(jEy_kerr), imag(jEy_kerr)],
         jones_kerr_Ez_re_im=[real(jEz_kerr), imag(jEz_kerr)],
+        jones_kerr_reflected_Ey_re_im=[real(jEy_kerr_refl), imag(jEy_kerr_refl)],
+        jones_kerr_reflected_Ez_re_im=[real(jEz_kerr_refl), imag(jEz_kerr_refl)],
+        kerr_reflected_note="reference-subtracted reflected-beam polarization; theta_kerr_deg is the legacy pre-plane incident-contaminated readout",
         Sx_incident_re=real.(Sx_inc), Sx_incident_im=imag.(Sx_inc),
         Sx_pre_net_re=real.(Sx_pre), Sx_pre_net_im=imag.(Sx_pre),
         Sx_post_net_re=real.(Sx_post), Sx_post_net_im=imag.(Sx_post),
@@ -491,6 +514,23 @@ function mo_consistency_metrics(plus_M, zero_M, minus_M; tolerance::Real=5.0e-3)
                     minus_M.theta_faraday_deg]
     all(isfinite, theta) || error("MO consistency Faraday angles must be finite")
     pedestal = 0.5 * (theta[1] + theta[3])
+    has_refl = all(s -> hasproperty(s, :theta_kerr_reflected_deg) &&
+                        hasproperty(s, :ellipticity_kerr_reflected_deg),
+                   (plus_M, zero_M, minus_M))
+    if has_refl
+        theta_geo = Float64(zero_M.theta_kerr_reflected_deg)
+        chi_geo = Float64(zero_M.ellipticity_kerr_reflected_deg)
+        theta_kerr = Float64[plus_M.theta_kerr_reflected_deg, theta_geo,
+                             minus_M.theta_kerr_reflected_deg]
+        moke_plus = theta_kerr[1] - theta_geo
+        moke_minus = theta_kerr[3] - theta_geo
+        moke_chi_plus = Float64(plus_M.ellipticity_kerr_reflected_deg) - chi_geo
+        moke_chi_minus = Float64(minus_M.ellipticity_kerr_reflected_deg) - chi_geo
+        moke_oddness = 0.5 * (moke_plus + moke_minus)
+    else
+        theta_geo = chi_geo = moke_plus = moke_minus = moke_chi_plus = moke_chi_minus = moke_oddness = NaN
+        theta_kerr = fill(NaN, 3)
+    end
     tol = Float64(tolerance)
     return (;
         TRA_plus_M=plus,
@@ -500,6 +540,11 @@ function mo_consistency_metrics(plus_M, zero_M, minus_M; tolerance::Real=5.0e-3)
         TRA_spread_plus_zero_minus=spread,
         theta_faraday_deg_plus_zero_minus=theta,
         pedestal_avg_vs_zeroM=Float64[pedestal, theta[2]],
+        theta_kerr_reflected_deg_plus_zero_minus=theta_kerr,
+        kerr_geometric_pedestal_theta_chi_deg=Float64[theta_geo, chi_geo],
+        moke_pure_theta_plus_minus_deg=Float64[moke_plus, moke_minus],
+        moke_pure_chi_plus_minus_deg=Float64[moke_chi_plus, moke_chi_minus],
+        moke_theta_oddness_residual_deg=moke_oddness,
         tolerance=tol,
         conservative=spread <= tol,
     )
@@ -513,8 +558,10 @@ function probe_contrast(initial, switched)
         delta_A=initial.A - switched.A,
         delta_theta_faraday_deg=initial.theta_faraday_deg - switched.theta_faraday_deg,
         delta_theta_kerr_deg=initial.theta_kerr_deg - switched.theta_kerr_deg,
+        delta_theta_kerr_reflected_deg=initial.theta_kerr_reflected_deg - switched.theta_kerr_reflected_deg,
         delta_ellipticity_faraday_deg=initial.ellipticity_faraday_deg - switched.ellipticity_faraday_deg,
         delta_ellipticity_kerr_deg=initial.ellipticity_kerr_deg - switched.ellipticity_kerr_deg,
+        delta_ellipticity_kerr_reflected_deg=initial.ellipticity_kerr_reflected_deg - switched.ellipticity_kerr_reflected_deg,
         delta_group_delay_fs=initial.group_delay_fs - switched.group_delay_fs,
         delta_pulse_broadening_fs=initial.pulse_broadening_fs - switched.pulse_broadening_fs,
         initial_T_R_A=[initial.T, initial.R, initial.A],

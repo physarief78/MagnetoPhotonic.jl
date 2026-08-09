@@ -39,6 +39,12 @@ mutable struct FDTDState
     mag::Union{Nothing,MagnetizationState}
     absorption::Union{Nothing,AbsorptionState}
     lut::Any
+    calib_latch::Any
+    noise::Any
+    V_cell::Any
+    switching_model_val::Any
+    stochastic_noise_val::Any
+    noise_seed::Int
     multiphysics_every::Int
     subcycles::Int
     brillouin_iters::Int
@@ -71,7 +77,12 @@ function FDTDState(grid::Grid3D, geo;
                    brillouin_iters::Int=2,
                    enable_multiphysics::Bool=true,
                    absorption_model::Symbol=:cycle_average,
-                   seed_tilt::Real=1e-4)
+                   seed_tilt::Real=1e-4,
+                   switching_model::Symbol=:forced,
+                   initial_magnetization::Symbol=:equilibrium,
+                   stochastic_noise::Bool=false,
+                   noise_seed::Integer=1,
+                   zero_thermal_seed_scale::Real=1e-3)
     b = backend isa AbstractBackend ? backend : MagnetoPhotonic.backend(backend)
     CT = resolve_compute_type(compute_precision, b)
     model = convert_compute_model(CT, model)
@@ -100,6 +111,10 @@ function FDTDState(grid::Grid3D, geo;
 
     Nmat = hasproperty(geo, :n_material) ? geo.n_material : 0
     has_model = (model isa MagnetoOpticModel) && Nmat > 0
+    switching_model_int = switching_model_id(switching_model)
+    stochastic_noise_int = stochastic_noise ? STOCHASTIC_NOISE_ON : STOCHASTIC_NOISE_OFF
+    noise_seed_int = Int(noise_seed)
+    noise_seed_int >= 0 || throw(ArgumentError("noise_seed must be non-negative"))
 
     dpoles = adapt_backend(b, DLPole{CT}[])
     ade_x = ade_y = ade_z = nothing
@@ -110,6 +125,9 @@ function FDTDState(grid::Grid3D, geo;
     mag = nothing
     absorption = nothing
     lut = nothing
+    calib_latch = nothing
+    noise = nothing
+    V_cell = nothing
 
     cells_host = Int.(hasproperty(geo, :material_cells) ? geo.material_cells : Int[])
     fill_host = Float64.(hasproperty(geo, :material_fill) ? geo.material_fill : Float64[])
@@ -168,10 +186,23 @@ function FDTDState(grid::Grid3D, geo;
             ade_z = allocate_ade_state(length(idx_z_host), dpoles; T=CT, backend=b)
         end
         thermal = ThermalState(Nmat, model; T=CT, backend=b)
-        mag = MagnetizationState(Nmat, model; seed_tilt=seed_tilt, T=CT, backend=b)
+        mag = MagnetizationState(Nmat, model; seed_tilt=seed_tilt,
+                                 initial_magnetization=initial_magnetization,
+                                 stochastic_noise=stochastic_noise,
+                                 zero_thermal_seed_scale=zero_thermal_seed_scale,
+                                 rng=Random.MersenneTwister(noise_seed_int),
+                                 T=CT, backend=b)
         absorption = AbsorptionState(Nmat; backend=b)
         tm_lut, re_lut, T_min, inv_dT, lut_N = build_m_eq_lut(gd)
         lut = (adapt_backend(b, CT.(tm_lut)), adapt_backend(b, CT.(re_lut)), CT(T_min), CT(inv_dT), lut_N)
+        if switching_model_int == SWITCHING_MODEL_PHYSICAL_CALIBRATED
+            calib_latch = fill_backend(b, 0.0, Nmat)
+        end
+        if stochastic_noise
+            seed_rng!(b, noise_seed_int)
+            V_cell = adapt_backend(b, Float64.(region.cell_volumes))
+            noise = zeros_backend(b, Float64, Nmat, 6)
+        end
         if enable_magneto_optic
             mpoles_host = mo_poles === nothing ? build_probe_mo_poles(dtf, params.eps0, gd) : mo_poles
             mpoles = adapt_backend(b, collect(DLPole{CT}, mpoles_host))
@@ -188,7 +219,10 @@ function FDTDState(grid::Grid3D, geo;
                      inv_d_dual_x, inv_d_dual_y, inv_d_dual_z,
                      0, source, cpml, region, model,
                      dpoles, ade_x, ade_y, ade_z, mpoles, mo, mo_pos,
-                     thermal, mag, absorption, lut, multiphysics_every, subs, brillouin_iters,
+                     thermal, mag, absorption, lut,
+                     calib_latch, noise, V_cell,
+                     Val(switching_model_int), Val(stochastic_noise_int), noise_seed_int,
+                     multiphysics_every, subs, brillouin_iters,
                      enable_multiphysics, absorption_model, 0.0, 0)
 end
 
@@ -370,13 +404,27 @@ end
 
 # Run the 4TM+LLB over the EM steps accumulated since the last consume; dt_mp is
 # sized from the actual window so a final partial window integrates correctly.
+_noise_enabled(::Val{SN}) where {SN} = SN == STOCHASTIC_NOISE_ON
+
+function _refresh_llb_noise!(state::FDTDState)
+    if _noise_enabled(state.stochastic_noise_val) && state.noise !== nothing
+        randn_noise!(state.backend, state.noise)
+    end
+    return state
+end
+
 function _consume_multiphysics_window!(state::FDTDState)
     window = state.n - state.last_mp_n
     window > 0 || return state
     dt_mp = state.dt * window
+    _refresh_llb_noise!(state)
     multiphysics_step!(state.thermal, state.mag, state.fields, state.region, state.model, state.lut, dt_mp;
                        subcycles=state.subcycles, absorption=state.absorption,
                        brillouin_iters=state.brillouin_iters,
+                       switching_model=state.switching_model_val,
+                       stochastic_noise=state.stochastic_noise_val,
+                       noise=state.noise, V_cell_all=state.V_cell,
+                       calib_latch=state.calib_latch,
                        backend=state.backend, compute_T=state.compute_T)
     state.last_mp_n = state.n
     return state
@@ -491,6 +539,10 @@ end
 # free_device! is a no-op on host arrays, so this is safe to call on mixed containers.
 function _free_struct_arrays!(s)
     s === nothing && return nothing
+    if s isa AbstractArray
+        free_device!(s)
+        return nothing
+    end
     if s isa Tuple
         for v in s
             v isa AbstractArray && free_device!(v)
@@ -519,8 +571,12 @@ at PCIe speed (measured: pool reserved 9.4 GiB on a 6 GiB card, 3.9 GiB in share
 memory, multi-x slowdown of the following phase).
 """
 function free_state!(state::FDTDState)
+    # No kernel may still be using an array when CUDA.unsafe_free! is called.
+    # This is normally already true after result extraction, but making it part of
+    # the ownership boundary keeps cleanup safe on early/error exits too.
+    synchronize(state.backend)
     _free_struct_arrays!(state.fields)
-    for a in (state.inv_eps_x, state.inv_eps_y, state.inv_eps_z,
+    for a in (state.inv_eps_x, state.inv_eps_y, state.inv_eps_z, state.epsr,
               state.inv_d_cell_x, state.inv_d_cell_y, state.inv_d_cell_z,
               state.inv_d_dual_x, state.inv_d_dual_y, state.inv_d_dual_z,
               state.diag_poles, state.mo_poles, state.mo_pos)
@@ -533,23 +589,30 @@ function free_state!(state::FDTDState)
         _free_struct_arrays!(state.cpml.z)
     end
     for s in (state.ade_x, state.ade_y, state.ade_z, state.mo,
-              state.thermal, state.mag, state.absorption, state.region, state.lut)
+              state.thermal, state.mag, state.absorption, state.region, state.lut,
+              state.calib_latch, state.noise, state.V_cell)
         _free_struct_arrays!(s)
     end
     state.source isa ModeSource && _free_struct_arrays!(state.source)
     state.source = nothing
-    # Drop any remaining unrooted garbage, then return freed pool pages to the OS so
-    # WDDM residency pressure actually goes down before the next init_state.
-    GC.gc(false)
+    # Drop monitor/writer scratch that became unreachable with the completed phase,
+    # then return freed pool pages to the driver. A full collection is intentional at
+    # this end-of-state boundary; it is never called from the step hot path.
+    GC.gc(true)
     reclaim_device_memory!(state.backend)
     return nothing
 end
 
 function relax_step!(state::FDTDState, dt::Real; subcycles::Integer=state.subcycles)
     (state.thermal !== nothing && state.mag !== nothing) || return state
+    _refresh_llb_noise!(state)
     multiphysics_step!(state.thermal, state.mag, state.fields, state.region, state.model, state.lut, dt;
                        subcycles=subcycles, absorption=nothing,
                        brillouin_iters=state.brillouin_iters,
+                       switching_model=state.switching_model_val,
+                       stochastic_noise=state.stochastic_noise_val,
+                       noise=state.noise, V_cell_all=state.V_cell,
+                       calib_latch=state.calib_latch,
                        backend=state.backend, compute_T=state.compute_T)
     return state
 end

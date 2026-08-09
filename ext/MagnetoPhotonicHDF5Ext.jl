@@ -117,6 +117,12 @@ _get(nt, key::Symbol, default=nothing) = nt === nothing ? default :
     nt isa AbstractDict ? get(nt, key, default) :
     hasproperty(nt, key) ? getproperty(nt, key) : default
 
+function _public_path_label(path)
+    path === nothing && return ""
+    value = String(path)
+    return isempty(value) ? "" : basename(normpath(value))
+end
+
 _vec(nt, key::Symbol, n::Integer; fill_value=NaN) = begin
     v = _get(nt, key, nothing)
     v === nothing ? fill(Float64(fill_value), n) : Float64.(MagnetoPhotonic.to_host(v))
@@ -397,8 +403,8 @@ function _write_probe_metadata_only!(h5, state; metadata=NamedTuple())
     _put!(h5, "probe/final_switch_fraction_from_shot_1", _get(metadata, :final_switch_fraction, NaN))
     _put!(h5, "probe/geometry_note", "60um NOT-gate Y-branch waveguide with active GdFeCo film")
     _put!(h5, "probe/mo_coupling", "off-diagonal magneto-optic ADE coupling from frozen sublattice magnetization")
-    _put!(h5, "probe/output_h5", _get(metadata, :output_h5, ""))
-    _put!(h5, "probe/source_h5", _get(metadata, :source_h5, ""))
+    _put!(h5, "probe/output_h5", _public_path_label(_get(metadata, :output_h5, "")))
+    _put!(h5, "probe/source_h5", _public_path_label(_get(metadata, :source_h5, "")))
     _put!(h5, "probe/probe_run_mode", "gold_standard_probe_only")
     _put!(h5, "probe/probe_tau_note", "probe_tau is the Gaussian envelope tau used by the reference probe")
     _put!(h5, "probe/probe_tau_s", _get(metadata, :probe_tau_s, 24e-15))
@@ -445,7 +451,7 @@ function MagnetoPhotonic.write_production_h5(path::AbstractString, state;
         _put!(h5, "phase2_resume_finalization/elapsed_s", _get(metadata, :phase2_elapsed_s, NaN))
         _put!(h5, "phase2_resume_finalization/final_core_switch_fraction", _get(shot_active, :final_core_switch_fraction, NaN))
         _put!(h5, "phase2_resume_finalization/final_switch_fraction", _get(shot_active, :final_switch_fraction, NaN))
-        _put!(h5, "phase2_resume_finalization/source_h5", _get(metadata, :source_h5, ""))
+        _put!(h5, "phase2_resume_finalization/source_h5", _public_path_label(_get(metadata, :source_h5, "")))
         _put!(h5, "phase2_resume_finalization/status", "complete")
         _put!(h5, "phase2_resume_finalization/steps_relax", _get(metadata, :steps_relax, 0))
     end
@@ -461,6 +467,8 @@ function _write_probe_shot!(h5, group::AbstractString, shot; state=nothing, writ
                 :probe_frame_count, :probe_frame_skip, :probe_frame_target,
                 :probe_tau_fs, :probe_trace_stride, :pulse_broadening_fs,
                 :reflected_energy_J, :steps_probe, :theta_faraday_deg, :theta_kerr_deg,
+                :theta_kerr_reflected_deg, :ellipticity_kerr_reflected_deg,
+                :kerr_reflected_mode_amplitude_ratio,
                 :throughput_loss, :transmitted_energy_J, :transmitted_pulse_rms_fs,
                 :x_post_um, :x_pre_um)
         _put!(h5, "$group/$(String(key))", _get(shot, key, NaN))
@@ -472,6 +480,7 @@ function _write_probe_shot!(h5, group::AbstractString, shot; state=nothing, writ
                 :Sx_post_net_im, :Sx_post_net_re, :Sx_pre_net_im, :Sx_pre_net_re,
                 :jones_faraday_Ey_re_im, :jones_faraday_Ez_re_im,
                 :jones_kerr_Ey_re_im, :jones_kerr_Ez_re_im,
+                :jones_kerr_reflected_Ey_re_im, :jones_kerr_reflected_Ez_re_im,
                 :omega_bins_rad_s, :Ey_trace_post, :Ey_trace_pre,
                 :Ez_trace_post, :Ez_trace_pre, :trace_time_s)
         _put!(h5, "$group/$(String(key))", _get(shot, key, Float64[]))
@@ -542,9 +551,11 @@ function MagnetoPhotonic.write_goldstd_h5(path::AbstractString, shots; state=not
         _write_probe_shot!(h5, "probe/initial", initial; state=state, write_movies=true, eps_slice_z=slice_z)
         _write_probe_shot!(h5, "probe/switched", switched; state=state, write_movies=true, eps_slice_z=slice_z)
         for key in (:delta_A, :delta_R, :delta_T, :delta_ellipticity_faraday_deg,
-                    :delta_ellipticity_kerr_deg, :delta_group_delay_fs,
+                    :delta_ellipticity_kerr_deg, :delta_ellipticity_kerr_reflected_deg,
+                    :delta_group_delay_fs,
                     :delta_pulse_broadening_fs, :delta_theta_faraday_deg,
-                    :delta_theta_kerr_deg, :initial_T_R_A, :initial_T_plus_R_plus_A,
+                    :delta_theta_kerr_deg, :delta_theta_kerr_reflected_deg,
+                    :initial_T_R_A, :initial_T_plus_R_plus_A,
                     :switched_T_R_A, :switched_T_plus_R_plus_A)
             _put!(h5, "probe/contrast/$(String(key))", _get(contrast, key, NaN))
         end
