@@ -10,6 +10,7 @@ simulating **all-optical magnetization switching** in integrated photonic device
 ![License: GPL v3](https://img.shields.io/badge/license-GPL--3.0-blue.svg)
 ![Tests](https://img.shields.io/badge/tests-passing-brightgreen.svg)
 ![Backends](https://img.shields.io/badge/backends-CPU%20%7C%20CUDA-blue.svg)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.21866443.svg)](https://doi.org/10.5281/zenodo.21866443)
 
 > `MagnetoPhotonic` is an umbrella package for magneto-photonic solvers. It ships an
 > **FDTD** solver today; a **Discontinuous Galerkin Time-Domain (DGTD)** solver is planned.
@@ -316,7 +317,21 @@ or externally exchanged artifacts.
 
 ## Citing
 
-If you use MagnetoPhotonic.jl in academic work, please cite the thesis it originates from:
+For results produced with the archived v0.2.0 release, cite the version-specific
+software record:
+
+```bibtex
+@software{Mulyana2026MagnetoPhotonicSoftware,
+  author  = {Muhammad Arief Mulyana},
+  title   = {MagnetoPhotonic.jl},
+  version = {0.2.0},
+  year    = {2026},
+  doi     = {10.5281/zenodo.21866443},
+  url     = {https://doi.org/10.5281/zenodo.21866443}
+}
+```
+
+Please also cite the thesis from which the software originates:
 
 ```bibtex
 @thesis{Mulyana2026MagnetoPhotonic,

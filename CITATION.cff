@@ -10,7 +10,7 @@ authors:
 license: GPL-3.0-only
 repository-code: "https://github.com/physarief78/MagnetoPhotonic.jl"
 url: "https://github.com/physarief78/MagnetoPhotonic.jl"
-# doi: "10.5281/zenodo.XXXXXXX"  # Uncomment and replace after Zenodo mints the DOI.
+doi: "10.5281/zenodo.21866443"
 preferred-citation:
   type: thesis
   authors:

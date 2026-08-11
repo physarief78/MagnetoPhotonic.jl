@@ -10,6 +10,10 @@ deps/deps.jl
 
 # Generated example / study outputs (regenerable)
 /examples/outputs/
+/PaperData/
+/results/
+/outputs/
+/ReleaseArtifacts/
 *.mp4
 *.h5
 *.hdf5
@@ -17,6 +21,15 @@ deps/deps.jl
 *.npz
 *.log
 *.out
+
+# Owner-only operational notes and local workspace state
+/RELEASE_CHECKLIST.md
+/private/
+/notes/
+/scratch/
+/tmp/
+/.codex/
+/.agents/
 
 # Secrets and host-local credentials
 .env
@@ -28,7 +41,12 @@ deps/deps.jl
 *.pfx
 *.jks
 *.keystore
+*.kdbx
 .netrc
+.npmrc
+.pypirc
+.aws/
+.ssh/
 credentials*
 secrets*
 
