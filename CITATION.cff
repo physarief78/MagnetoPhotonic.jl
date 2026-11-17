@@ -1,5 +1,5 @@
 cff-version: 1.2.0
-message: "If you use MagnetoPhotonic.jl, please cite the software and the thesis below."
+message: "If you use MagnetoPhotonic.jl, please cite the software and the research paper below."
 title: MagnetoPhotonic.jl
 type: software
 version: 0.2.0
@@ -12,14 +12,18 @@ repository-code: "https://github.com/physarief78/MagnetoPhotonic.jl"
 url: "https://github.com/physarief78/MagnetoPhotonic.jl"
 doi: "10.5281/zenodo.21866443"
 preferred-citation:
-  type: thesis
+  type: article
   authors:
     - family-names: Mulyana
       given-names: Muhammad Arief
+    - family-names: Adiperdana
+      given-names: Budi
+    - family-names: Bahtiar
+      given-names: Ayi
   title: >-
-    Feasibility of a Magneto-Optical All-Photon NOT Gate via
-    Helicity-Independent All-Optical Switching: A First-Principles
-    Multiphysics FDTD Study
-  institution:
-    name: Universitas Padjadjaran
+    Multiphysics simulation of all-optical switching and sequential
+    magneto-optic readout in an integrated Si₃N₄/GdFeCo waveguide
+  journal: arXiv
   year: 2026
+  doi: "10.48550/arXiv.2608.22969"
+  url: "https://arxiv.org/abs/2608.22969"

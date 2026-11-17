@@ -22,11 +22,12 @@ simulating **all-optical magnetization switching** in integrated photonic device
 
 ## Philosophy & origin
 
-This package grew out of an undergraduate physics thesis at **Universitas Padjadjaran (UNPAD)** —
-*“a first-principles feasibility assessment of a compact all-photon NOT gate that writes a bit
-through thermally-driven helicity-independent all-optical switching (AO-HIS) in a GdFeCo film and
-reads it through a guided magneto-optical probe, on a fabrication-light silicon-nitride
-(Si₃N₄) platform.”*
+This package grew out of an undergraduate physics thesis at **Universitas Padjadjaran (UNPAD)**
+and underpins the study
+*[Multiphysics simulation of all-optical switching and sequential magneto-optic readout in an integrated Si₃N₄/GdFeCo waveguide](https://arxiv.org/abs/2608.22969)*
+by Muhammad Arief Mulyana, Budi Adiperdana, and Ayi Bahtiar. The study models a guided pump pulse
+that writes a magnetic state through all-optical switching in a GdFeCo film, followed by a
+separate magneto-optical probe that reads the relaxed state on a silicon-nitride (Si₃N₄) platform.
 
 That study could not be done with an off-the-shelf electromagnetic solver. Established FDTD
 packages (Meep, commercial tools) treat magneto-optics as a **static** input — you fix a
@@ -331,16 +332,19 @@ software record:
 }
 ```
 
-Please also cite the thesis from which the software originates:
+Please also cite the related [research paper](https://arxiv.org/abs/2608.22969):
 
 ```bibtex
-@thesis{Mulyana2026MagnetoPhotonic,
-  author = {Muhammad Arief Mulyana},
-  title  = {Feasibility of a Magneto-Optical All-Photon NOT Gate via
-            Helicity-Independent All-Optical Switching: A First-Principles
-            Multiphysics FDTD Study},
-  school = {Universitas Padjadjaran},
-  year   = {2026}
+@misc{Mulyana2026MagnetoPhotonic,
+  author        = {Muhammad Arief Mulyana and Budi Adiperdana and Ayi Bahtiar},
+  title         = {Multiphysics simulation of all-optical switching and sequential
+                   magneto-optic readout in an integrated {Si$_3$N$_4$/GdFeCo} waveguide},
+  year          = {2026},
+  eprint        = {2608.22969},
+  archivePrefix = {arXiv},
+  primaryClass  = {physics.optics},
+  doi           = {10.48550/arXiv.2608.22969},
+  url           = {https://arxiv.org/abs/2608.22969}
 }
 ```
 
