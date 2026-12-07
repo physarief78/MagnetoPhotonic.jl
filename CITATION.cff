@@ -7,20 +7,31 @@ date-released: 2026-12-07
 authors:
   - family-names: Mulyana
     given-names: Muhammad Arief
+    orcid: "https://orcid.org/0009-0004-6211-3876"
 license: GPL-3.0-only
 repository-code: "https://github.com/physarief78/MagnetoPhotonic.jl"
 url: "https://github.com/physarief78/MagnetoPhotonic.jl"
-# Concept DOI (all versions). After Zenodo archives v0.3.0, replace it with the v0.3.0 version DOI.
-doi: "10.5281/zenodo.21866442"
+# Version DOI of v0.3.0. The concept DOI 10.5281/zenodo.21866442 covers all versions.
+doi: "10.5281/zenodo.24913992"
+identifiers:
+  - type: doi
+    value: "10.5281/zenodo.24913992"
+    description: Version DOI of v0.3.0
+  - type: doi
+    value: "10.5281/zenodo.21866442"
+    description: Concept DOI (all versions)
 preferred-citation:
   type: article
   authors:
     - family-names: Mulyana
       given-names: Muhammad Arief
+      orcid: "https://orcid.org/0009-0004-6211-3876"
     - family-names: Adiperdana
       given-names: Budi
+      orcid: "https://orcid.org/0000-0001-8393-6282"
     - family-names: Bahtiar
       given-names: Ayi
+      orcid: "https://orcid.org/0000-0002-0275-7846"
   title: >-
     Multiphysics simulation of all-optical switching and sequential
     magneto-optic readout in an integrated Si₃N₄/GdFeCo waveguide

@@ -358,7 +358,8 @@ or externally exchanged artifacts.
 
 Cite the software record of the release you used. The concept DOI
 [10.5281/zenodo.21866442](https://doi.org/10.5281/zenodo.21866442) covers all versions and
-resolves to the latest; the Zenodo record lists the DOI of each version.
+resolves to the latest; the Zenodo record lists the DOI of each version. The revised manuscript
+uses v0.3.0, version DOI [10.5281/zenodo.24913992](https://doi.org/10.5281/zenodo.24913992).
 
 ```bibtex
 @software{Mulyana2026MagnetoPhotonicSoftware,
@@ -366,8 +367,8 @@ resolves to the latest; the Zenodo record lists the DOI of each version.
   title   = {MagnetoPhotonic.jl},
   version = {0.3.0},
   year    = {2026},
-  doi     = {10.5281/zenodo.21866442},
-  url     = {https://doi.org/10.5281/zenodo.21866442}
+  doi     = {10.5281/zenodo.24913992},
+  url     = {https://doi.org/10.5281/zenodo.24913992}
 }
 ```
 
