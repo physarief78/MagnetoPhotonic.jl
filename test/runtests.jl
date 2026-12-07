@@ -380,7 +380,9 @@ end
     @test reldiff(ref, prun(:cpu, :f32)) < 1e-2         # Float32 within tolerance
 
     if has_gpu()                                         # skipped on CPU-only hosts
-        @test reldiff(ref, prun(:cuda, :f64)) < 1e-10   # GPU Float64 == CPU Float64
+        # The native @cuda E update takes dt as Float32, as the production CUDA reference
+        # does, so GPU Float64 differs from CPU Float64 by about 2e-7.
+        @test reldiff(ref, prun(:cuda, :f64)) < 1e-6
         @test reldiff(ref, prun(:cuda, :f32)) < 1e-2    # GPU Float32 within tolerance
     end
 end
@@ -878,4 +880,145 @@ end
     @test st.source[3][1] == 5 + 2                   # source x-index uses the x-PML width
     for _ in 1:10; step!(st); end
     @test all(isfinite, to_host(st.fields.Ez))
+end
+
+@testset "Batched plane copies and the 3-D flux monitor" begin
+    MP = MagnetoPhotonic
+    rng = MersenneTwister(7)
+    cpu = CPUBackend()
+    arrays = (randn(rng, 5, 4, 3), randn(rng, 5, 4, 3), randn(rng, 5, 4, 3))
+    for (axis, n) in ((:x, 5), (:y, 4), (:z, 3))
+        src = [1, 3, 2, 3, 1]
+        pos = [1, n, 2, n - 1, n]
+        g = MP.PlaneGather(cpu, arrays[1], axis, src, pos)
+        P = MP.gather_planes!(g, arrays)
+        @test size(P, 3) == length(src)
+        @test all(P[:, :, q] == MP.plane_to_host(arrays[src[q]], axis, pos[q]) for q in eachindex(src))
+        @test MP.gather_planes!(g, arrays) === P
+        @test MP.gather_matches(g, arrays[1], axis, src, pos)
+        @test !MP.gather_matches(g, arrays[1], axis, src, reverse(pos))
+    end
+    @test_throws ArgumentError MP.PlaneGather(cpu, arrays[1], :w, [1], [1])
+    @test_throws BoundsError MP.PlaneGather(cpu, arrays[1], :z, [1], [4])
+    @test_throws ArgumentError MP.gather_planes!(MP.PlaneGather(cpu, arrays[1], :x, [3], [1]), arrays[1:2])
+
+    # The monitor gives the same flux, bit for bit, as one plane_to_host copy per component.
+    p = FDTDParams()
+    s3 = Simulation(; cell=(5e-7, 4e-7, 3e-7), dx=1e-7, dimension=3,
+                    sources=AbstractEMSource[], boundary=PEC(), params=p)
+    for c in (:Ex, :Ey, :Ez, :Hx, :Hy, :Hz)
+        A = getproperty(s3.fields, c)
+        A .= randn(rng, size(A))
+    end
+    function flux_per_plane(sim, axis, position)
+        f, gr, w = sim.fields, sim.grid, MP._cell_width
+        idx = MP._plane_index(gr, axis, position)
+        P(c) = MP.plane_to_host(getproperty(f, c), axis, idx)
+        flux = 0.0
+        if axis === :x
+            Ey, Hz, Ez, Hy = P(:Ey), P(:Hz), P(:Ez), P(:Hy)
+            for j in eachindex(gr.y.centers), k in eachindex(gr.z.centers)
+                area = w(gr.y, j) * w(gr.z, k)
+                flux += (Float64(Ey[j, k]) * Float64(Hz[j, k]) - Float64(Ez[j, k]) * Float64(Hy[j, k])) * area
+            end
+        elseif axis === :y
+            Ez, Hx, Ex, Hz = P(:Ez), P(:Hx), P(:Ex), P(:Hz)
+            for i in eachindex(gr.x.centers), k in eachindex(gr.z.centers)
+                area = w(gr.x, i) * w(gr.z, k)
+                flux += (Float64(Ez[i, k]) * Float64(Hx[i, k]) - Float64(Ex[i, k]) * Float64(Hz[i, k])) * area
+            end
+        else
+            Ex, Hy, Ey, Hx = P(:Ex), P(:Hy), P(:Ey), P(:Hx)
+            for i in eachindex(gr.x.centers), j in eachindex(gr.y.centers)
+                area = w(gr.x, i) * w(gr.y, j)
+                flux += (Float64(Ex[i, j]) * Float64(Hy[i, j]) - Float64(Ey[i, j]) * Float64(Hx[i, j])) * area
+            end
+        end
+        return flux
+    end
+    for (axis, position) in ((:x, 2.5e-7), (:y, 1.5e-7), (:z, 1.5e-7))
+        m = FluxMonitor(axis, position)
+        record!(m, s3)
+        g1 = m.gather
+        record!(m, s3)
+        @test g1 isa MP.PlaneGather
+        @test m.gather === g1
+        @test m.flux[1] != 0
+        @test m.flux[1] == m.flux[2] == flux_per_plane(s3, axis, position)
+        @test MP._instant_flux(s3, axis, position) == m.flux[1]
+    end
+end
+
+@testset "v0.3.0 model options" begin
+    MP = MagnetoPhotonic
+    gd = gdfeco_parameters()
+    # tau_sub and the latch thresholds default to the v0.2.0 constants, and a Float32
+    # compute copy keeps them in Float64, as v0.2.0 did
+    @test gd.tau_sub === 2.0e-12
+    @test gd.latch_enabled === 1.0
+    @test (gd.latch_hot_w_min, gd.latch_tm_quench_max, gd.latch_tm_to_re_ratio, gd.latch_re_memory_min) ===
+          (MP.CALIB_LATCH_HOT_W_MIN, MP.CALIB_LATCH_TM_QUENCH_MAX, MP.CALIB_LATCH_TM_TO_RE_RATIO,
+           MP.CALIB_LATCH_RE_MEMORY_MIN)
+    gd32 = MP.convert_compute_params(Float32, gd)
+    @test gd32.Gel isa Float32
+    @test gd32.tau_sub === 2.0e-12
+    @test gd32.latch_tm_to_re_ratio === 0.35
+    @test gdfeco_parameters(; latch_enabled=false).latch_enabled === 0.0
+    @test_throws ArgumentError gdfeco_parameters(; tau_sub=0.0)
+
+    # replay: the calibrated latch switches a single cell from +M, latch_enabled=false removes it
+    p, W = gaussian_pabs(6e8, 66.6e-15; dt_window=8e-15)
+    on = replay_cells(gd, p, 8e-15; ncells=1, nwindows=W, relax_steps=3000, threaded=false)
+    off = replay_cells(gdfeco_parameters(; latch_enabled=false), p, 8e-15; ncells=1, nwindows=W,
+                       relax_steps=3000, threaded=false)
+    @test on.latch[1] == -1.0 && on.m_TM_x[1] < -0.9
+    @test off.latch[1] == 0.0 && off.m_TM_x[1] > 0.9
+    @test_throws ArgumentError replay_cells(gd, zeros(1, 4), 8e-15; noise_refresh=:never)
+
+    # measured optics: the 800 nm permittivity and the 300 K Voigt coupling q = 0.0179
+    gk = gdfeco_parameters(; GDFECO_OPTICS_KHORSAND2012...)
+    @test isapprox(gk.eps_real_pump, 2.66^2 - 3.604^2; rtol=1e-12)
+    @test isapprox(gk.eps_imag_pump, 2 * 2.66 * 3.604; rtol=1e-12)
+    @test isapprox(optical_coupling(MagnetoOpticModel(gk), 0.990, -0.968), 0.0179; atol=1e-5)
+
+    # :dissipation heating: kappa = gamma/(eps0 S) per pole, and a non-passive pole warns
+    fp = FDTDParams()
+    dt = 1e-17
+    pole = MP.create_pole(2.0e15, 1.0e14, 3.0e30, dt, fp.eps0)
+    @test isapprox(pole_dissipation_kappa(pole, dt), 1.0e14 / (fp.eps0 * 3.0e30); rtol=1e-9)
+    gain = MP.create_pole(2.0e15, 1.0e14, -3.0e30, dt, fp.eps0)
+    @test_logs (:warn, r"non-passive") MP._dissipation_kappas([pole, gain], dt)
+
+    # film raster: the default fills whole Ey/Ez layers (12 nm for an 8 nm film on 4 nm
+    # cells), film_x_subpixel=true gives the design thickness
+    ax = uniform_axis(0.0, 40e-9, 4e-9)
+    grid = MP.Grid3D(ax, uniform_axis(0.0, 8e-9, 4e-9), uniform_axis(0.0, 8e-9, 4e-9))
+    xfs, xfe = ax.edges[5], ax.edges[7]
+    fx_x, fx_yz, dual = MP._film_x_fractions(grid, xfs, xfe, false)
+    @test sum(fx_yz .* dual) ≈ 12e-9
+    fx_x, fx_yz, dual = MP._film_x_fractions(grid, xfs, xfe, true)
+    @test sum(fx_yz .* dual) ≈ 8e-9
+    @test sum(fx_x .* diff(ax.edges)) ≈ 8e-9
+
+    # init_state: mo_scheme defaults to :joint and accepts :joint or :v020; the absorbed-power
+    # history is off by default
+    cfg = SimConfig(
+        grid   = GridConfig(xlim=(0.0, 1.6e-6), ylim=(-0.4e-6, 0.4e-6), zlim=(-0.4e-6, 0.4e-6),
+                            dx=0.1e-6, courant=0.3),
+        source = SourceConfig(component=:Ez, amplitude=1e2, tau=15e-15, t0=45e-15),
+        device = DeviceConfig(wg_width=0.3e-6, wg_height=0.3e-6, film_thickness=0.2e-6,
+                              x_film_start=0.8e-6, x_film_end=1.0e-6),
+        pml    = PMLConfig(cells=4), steps=8,
+        backend = BackendConfig(device=:cpu, compute_precision=:f64),
+    )
+    st = init_state(cfg)
+    @test st.mo_scheme === :joint
+    @test st.pabs_history === nothing
+    @test init_state(cfg; mo_scheme=:v020).mo_scheme === :v020
+    @test_throws ArgumentError init_state(cfg; mo_scheme=:other)
+    sh = init_state(cfg; record_pabs_history=true)
+    run_phase!(sh, Pump(steps=8), cfg; phase_index=1)
+    P, dur = pabs_history_matrix(sh.pabs_history)
+    @test size(P, 2) == length(dur) > 0
+    @test all(isfinite, P) && all(>(0), dur)
 end

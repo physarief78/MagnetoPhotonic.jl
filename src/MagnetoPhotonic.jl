@@ -37,6 +37,7 @@ include("fdtd/Maxwell.jl")
 
 include("physics/Thermal.jl")
 include("physics/Magnetization.jl")
+include("physics/Replay.jl")
 include("physics/Coupling.jl")
 include("physics/Polarimetry.jl")
 
@@ -45,6 +46,7 @@ include("fdtd/Kernels.jl")
 # Solver depends on both the fdtd kernels and the physics state types.
 include("fdtd/Solver.jl")
 
+include("sim/PlaneGather.jl")
 include("sim/Monitors.jl")
 include("sim/SwitchingDiagnostics.jl")
 include("sim/ProbeReadout.jl")
@@ -90,6 +92,7 @@ export ADEState, allocate_ade_state, patch_E_dispersive!
 export MagnetoOpticADEState, allocate_mo_ade_state, patch_E_mo_gyration!
 export update_H!, update_E!, update_H_1d!, update_E_1d!, update_H_2d!, update_E_2d!
 export FDTDState, step!, relax_step!, run!, flush_multiphysics!, free_state!
+export PabsHistory, pabs_history_matrix, pole_dissipation_kappa
 export freeze_multiphysics!, enable_multiphysics!, reset_ade_states!, configure_probe_mode!
 export magnetization_snapshot, apply_magnetization!
 export Simulation, PointMonitor, FieldMonitor, FluxMonitor, DFTMonitor
@@ -100,10 +103,11 @@ export ProbeReadout, probe_shot, probe_contrast, mo_consistency_metrics, film_ac
 export record!, monitor_data
 export Phase, Pump, Relax, Probe, Result, init_state, run_phase!, run_experiment
 export AbstractPhysicsModel, NullModel, FerrimagnetParameters, GdFeCoParameters, MagnetoOpticModel
-export ferrimagnet, gdfeco_parameters
+export ferrimagnet, gdfeco_parameters, GDFECO_OPTICS_KHORSAND2012
 export optical_coupling, absorbed_power_density
 export ThermalState, AbsorptionState, thermal_step!, update_4tm, update_Te_energy
 export MagnetizationState, llb_step, lookup_m_eq_lut, hot_weight
+export ReplayResult, replay_cells, gaussian_pabs, initial_magnetization_vectors, REPLAY_TRACE_QUANTITIES
 export brillouin, order_cap, build_m_eq_lut, cayley_rotate
 export switching_model_id, initial_magnetization_id, hot_electron_drive
 export exchange_scatter_angular_momentum, thermal_field_sigma

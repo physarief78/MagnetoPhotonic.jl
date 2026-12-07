@@ -32,6 +32,8 @@ function capture_frames(state::FDTDState, steps::Integer; every::Integer=10, pla
 end
 
 # Rendering an animation to disk requires a Makie backend (load CairoMakie or GLMakie).
-function render_field_video(frames::AbstractVector{<:AbstractMatrix}, filename::AbstractString; kwargs...)
+# The fallback is untyped so the extension's typed method is more specific and is ADDED.
+# A method with the same signature would overwrite this one, which Julia rejects during
+# extension precompilation (the same rule as the backend hooks in core/Backend.jl).
+render_field_video(frames, filename; kwargs...) =
     error("render_field_video requires a Makie backend — `using CairoMakie` (or GLMakie) to load the extension.")
-end

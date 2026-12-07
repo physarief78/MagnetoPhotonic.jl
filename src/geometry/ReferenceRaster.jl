@@ -45,10 +45,44 @@ function not_gate_reference_polygons(; wg_width::Real=0.40)
     ]
 end
 
+# `film_x_subpixel=false` reproduces the reference raster: an E node belongs to the film
+# when its x position lies in [x_film_start, x_film_end], with full fill. On the reference
+# mesh (4 nm cells, faces on grid edges) that gives three full Ey/Ez layers, i.e. a 12 nm
+# effective film for an 8 nm design. `film_x_subpixel=true` gives each node the overlap of
+# its own x extent with the film (Ex: the primal cell; Ey/Ez: the dual cell between
+# neighbouring centres) and fills the rest of the waveguide fraction with core, so the
+# rasterised film thickness equals the design thickness. The volume of a cell whose film
+# is represented by an Ey/Ez node is then the dual-cell volume.
+function _film_x_fractions(grid::Grid3D, xfs::Float64, xfe::Float64, subpixel::Bool)
+    Nx = length(grid.x.centers)
+    ex, c = grid.x.edges, grid.x.centers
+    # rounding of the mesh edges leaves overlaps of order 1e-16 at faces that touch the film
+    function overlap(lo, hi)
+        f = max(0.0, min(hi, xfe) - max(lo, xfs)) / (hi - lo)
+        return f < 1e-9 ? 0.0 : (f > 1 - 1e-9 ? 1.0 : f)
+    end
+    fx_x = zeros(Float64, Nx)
+    fx_yz = zeros(Float64, Nx)
+    dual = zeros(Float64, Nx)
+    for i in 1:Nx
+        lo_d = i > 1 ? c[i - 1] : ex[1]
+        hi_d = c[i]
+        dual[i] = hi_d - lo_d
+        if subpixel
+            fx_x[i] = overlap(ex[i], ex[i + 1])
+            fx_yz[i] = overlap(lo_d, hi_d)
+        else
+            fx_x[i] = (xfs <= c[i] <= xfe) ? 1.0 : 0.0
+            fx_yz[i] = (xfs <= ex[i] <= xfe) ? 1.0 : 0.0
+        end
+    end
+    return fx_x, fx_yz, dual
+end
+
 function not_gate_reference_geometry(grid::Grid3D, p::FDTDParams;
         wg_width::Real=0.40, wg_height::Real=0.40,
         x_film_start::Real=40.0e-6, x_film_end::Real=40.008e-6,
-        film_disabled::Bool=false, sub_n::Integer=8)
+        film_disabled::Bool=false, sub_n::Integer=8, film_x_subpixel::Bool=false)
     polys = not_gate_reference_polygons(wg_width=wg_width)
     bboxes = [get_bbox(poly) for poly in polys]
     Nx = length(grid.x.centers)
@@ -61,6 +95,7 @@ function not_gate_reference_geometry(grid::Grid3D, p::FDTDParams;
         # band out of the domain so every waveguide cell is continuous core.
         xfs, xfe = -2.0e-6, -1.0e-6
     end
+    fx_x, fx_yz, dual_dx = _film_x_fractions(grid, xfs, xfe, film_x_subpixel)
 
     # --- 2-D staggered waveguide fills (polygon test in µm) ---
     fill_x_2d = zeros(Float64, Nx, Ny)
@@ -133,14 +168,13 @@ function not_gate_reference_geometry(grid::Grid3D, p::FDTDParams;
                 fill_wg_y = fill_y_2d[i, j] * fill_z_Exy_cell
                 fill_wg_z = fill_z_2d[i, j] * fill_z_Ez_cell
 
-                x_Ex, x_Ey, x_Ez = grid.x.centers[i], grid.x.edges[i], grid.x.edges[i]
-                in_disp_x = (xfs <= x_Ex <= xfe)
-                in_disp_y = (xfs <= x_Ey <= xfe)
-                in_disp_z = (xfs <= x_Ez <= xfe)
-
-                f_val_x = in_disp_x ? fill_wg_x : 0.0; f_si_x = in_disp_x ? 0.0 : fill_wg_x
-                f_val_y = in_disp_y ? fill_wg_y : 0.0; f_si_y = in_disp_y ? 0.0 : fill_wg_y
-                f_val_z = in_disp_z ? fill_wg_z : 0.0; f_si_z = in_disp_z ? 0.0 : fill_wg_z
+                # Film fraction along x of each staggered node (0 or 1 for the reference
+                # raster); the rest of the node's waveguide fraction stays core.
+                fxx = fx_x[i]
+                fxyz = fx_yz[i]
+                f_val_x = fxx * fill_wg_x; f_si_x = (1.0 - fxx) * fill_wg_x
+                f_val_y = fxyz * fill_wg_y; f_si_y = (1.0 - fxyz) * fill_wg_y
+                f_val_z = fxyz * fill_wg_z; f_si_z = (1.0 - fxyz) * fill_wg_z
 
                 e_x = f_si_x * er_si + fill_sub_Exy_cell * er_ox + (1.0 - f_si_x - fill_sub_Exy_cell) * er_vac
                 e_y = f_si_y * er_si + fill_sub_Exy_cell * er_ox + (1.0 - f_si_y - fill_sub_Exy_cell) * er_vac
@@ -163,7 +197,8 @@ function not_gate_reference_geometry(grid::Grid3D, p::FDTDParams;
                     push!(act_idx_z_th[k], lin_idx[i, j, k]); push!(act_f_z_th[k], f_val_z); push!(act_inv_z_th[k], inv_e_z)
                 end
                 if f_val_x > 0.0 || f_val_y > 0.0 || f_val_z > 0.0
-                    dx_local = grid.x.edges[i + 1] - grid.x.edges[i]
+                    dx_local = (film_x_subpixel && (f_val_z > 0.0 || f_val_y > 0.0)) ? dual_dx[i] :
+                               grid.x.edges[i + 1] - grid.x.edges[i]
                     dy_local = grid.y.edges[j + 1] - grid.y.edges[j]
                     act_vol_th[k][lin_idx[i, j, k]] = dx_local * dy_local * dz_cell
                 end

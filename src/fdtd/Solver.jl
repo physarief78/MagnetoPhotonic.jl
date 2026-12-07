@@ -56,6 +56,39 @@ mutable struct FDTDState
     # EM step index of the last multiphysics consume, so the next window's dt_mp
     # is sized correctly (handles the final partial window of a pump phase).
     last_mp_n::Int
+    # :joint (default) solves the diagonal and gyrotropic pole updates of a node together;
+    # :v020 keeps the v0.2.0 sequential kernel for reproducing the earlier numbers.
+    mo_scheme::Symbol
+    # Per-pole dissipation coefficients gamma/(eps0 S), used by absorption_model = :dissipation.
+    diss_kappa::Any
+    # Optional per-window record of the absorbed power density, for offline replay.
+    pabs_history::Any
+end
+
+"""
+    PabsHistory
+
+Host-side record of the absorbed power density that each multiphysics window passed to
+the 4TM: `energy[k]` is the per-cell integral of p_abs dt over window k (J m^-3) and
+`duration[k]` its length (s), so p(n, k) = energy[k][n] / duration[k].
+"""
+mutable struct PabsHistory
+    energy::Vector{Vector{Float64}}
+    duration::Vector{Float64}
+    t_end::Vector{Float64}
+end
+PabsHistory() = PabsHistory(Vector{Float64}[], Float64[], Float64[])
+
+"""Absorbed power density matrix (cells x windows, W m^-3) and the window lengths (s)."""
+function pabs_history_matrix(h::PabsHistory)
+    W = length(h.duration)
+    W == 0 && return zeros(0, 0), Float64[]
+    N = length(h.energy[1])
+    P = Matrix{Float64}(undef, N, W)
+    for w in 1:W
+        P[:, w] .= h.energy[w] ./ h.duration[w]
+    end
+    return P, copy(h.duration)
 end
 
 function FDTDState(grid::Grid3D, geo;
@@ -82,7 +115,13 @@ function FDTDState(grid::Grid3D, geo;
                    initial_magnetization::Symbol=:equilibrium,
                    stochastic_noise::Bool=false,
                    noise_seed::Integer=1,
-                   zero_thermal_seed_scale::Real=1e-3)
+                   zero_thermal_seed_scale::Real=1e-3,
+                   mo_scheme::Symbol=:joint,
+                   record_pabs_history::Bool=false)
+    mo_scheme in (:joint, :v020) ||
+        throw(ArgumentError("mo_scheme must be :joint or :v020, got $(repr(mo_scheme))"))
+    absorption_model in (:cycle_average, :ade_work, :dissipation) ||
+        throw(ArgumentError("absorption_model must be :cycle_average, :ade_work or :dissipation"))
     b = backend isa AbstractBackend ? backend : MagnetoPhotonic.backend(backend)
     CT = resolve_compute_type(compute_precision, b)
     model = convert_compute_model(CT, model)
@@ -160,6 +199,17 @@ function FDTDState(grid::Grid3D, geo;
     mo_idx_host = idx_z_host
     mo_f_host = f_z_host
     mo_pos_host = active_axis_position_map(mo_idx_host, cells_host)
+    # Ey-list position of each MO node (same linear index), for the joint MO update.
+    ypos_host = active_axis_position_map(mo_idx_host, idx_y_host)
+    # Representative film fill of each material cell (Ez node, else Ey, else Ex). The
+    # :dissipation heating is per unit film volume, and the film volume of a cell is
+    # f_rep * V_cell, so the deposited energy is conserved.
+    f_rep_host = Float64[pos_z_host[n] > 0 ? f_z_host[pos_z_host[n]] :
+                         pos_y_host[n] > 0 ? f_y_host[pos_y_host[n]] :
+                         pos_x_host[n] > 0 ? f_x_host[pos_x_host[n]] : 0.0
+                         for n in eachindex(cells_host)]
+    cell_volumes_host = hasproperty(geo, :V_cell_all) ? Float64.(geo.V_cell_all) :
+                        _cell_volumes_from_grid(grid, cells_host)
 
     region = (;
         material_cells=adapt_backend(b, cells_host),
@@ -172,14 +222,18 @@ function FDTDState(grid::Grid3D, geo;
         pos_x=adapt_backend(b, pos_x_host), pos_y=adapt_backend(b, pos_y_host), pos_z=adapt_backend(b, pos_z_host),
         mo_idx=adapt_backend(b, mo_idx_host), mo_fill=adapt_backend(b, CT.(mo_f_host)),
         n_mo=length(mo_idx_host),
-        cell_volumes=hasproperty(geo, :V_cell_all) ? Float64.(geo.V_cell_all) :
-                     _cell_volumes_from_grid(grid, cells_host),
+        ypos=adapt_backend(b, ypos_host),
+        f_rep=adapt_backend(b, f_rep_host),
+        cell_volumes=cell_volumes_host,
+        film_volumes=f_rep_host .* cell_volumes_host,
     )
 
+    diss_kappa = adapt_backend(b, Float64[])
     if has_model
         gd = model.params
         if enable_dispersion
             dpoles_host = diag_poles === nothing ? build_pump_poles(dtf, params.eps0, gd) : diag_poles
+            diss_kappa = adapt_backend(b, _dissipation_kappas(dpoles_host, dtf))
             dpoles = adapt_backend(b, collect(DLPole{CT}, dpoles_host))
             ade_x = allocate_ade_state(length(idx_x_host), dpoles; T=CT, backend=b)
             ade_y = allocate_ade_state(length(idx_y_host), dpoles; T=CT, backend=b)
@@ -223,7 +277,17 @@ function FDTDState(grid::Grid3D, geo;
                      calib_latch, noise, V_cell,
                      Val(switching_model_int), Val(stochastic_noise_int), noise_seed_int,
                      multiphysics_every, subs, brillouin_iters,
-                     enable_multiphysics, absorption_model, 0.0, 0)
+                     enable_multiphysics, absorption_model, 0.0, 0,
+                     mo_scheme, diss_kappa,
+                     (record_pabs_history && has_model) ? PabsHistory() : nothing)
+end
+
+# kappa = gamma/(eps0 S) per pole. A pole with negative strength (a non-passive fit) gives a
+# negative kappa, i.e. local gain; warn once so the heating model is not used blindly.
+function _dissipation_kappas(poles, dt::Real)
+    k = Float64[pole_dissipation_kappa(p, dt) for p in poles]
+    any(<(0.0), k) && @warn "pole set contains non-passive poles (kappa < 0); :dissipation heating can go negative" kappa = k
+    return k
 end
 
 # --- step! per-kernel profiling (diagnostic; enabled per phase by run_phase!) -------
@@ -367,12 +431,21 @@ function _step_typed!(state::FDTDState, backend, ::Type{CT},
         # MO gyration on the Ez active list (the reference's act_idx_mo = act_idx_z),
         # with the map from MO position to the all-list position of the m arrays.
         # The staggered volumes already carry the full 1/(eps0*eps_r) screening factor.
-        patch_E_mo_gyration!(state.fields.Ey, state.fields.Ez, state.mo,
-                             region.mo_idx, region.mo_fill, mo_pos,
-                             inv_eps_y, inv_eps_z,
-                             state.mag.m_TM_x, state.mag.m_RE_x, mo_poles,
-                             gd.Q_voigt_TM, gd.Q_voigt_RE, state.dt;
-                             backend=backend, compute_T=CT)
+        if state.mo_scheme === :joint && state.ade_y !== nothing && state.ade_z !== nothing
+            _ka_patch_E_mo_joint!(backend, state.fields.Ey, state.fields.Ez, state.mo,
+                                  region.mo_idx, region.mo_fill, mo_pos, region.ypos,
+                                  state.ade_y, region.ade_f_y, region.ade_inv_y, inv_eps_y,
+                                  state.ade_z, region.ade_inv_z,
+                                  state.mag.m_TM_x, state.mag.m_RE_x, mo_poles, diag_poles,
+                                  gd.Q_voigt_TM, gd.Q_voigt_RE, state.dt, CT)
+        else
+            patch_E_mo_gyration!(state.fields.Ey, state.fields.Ez, state.mo,
+                                 region.mo_idx, region.mo_fill, mo_pos,
+                                 inv_eps_y, inv_eps_z,
+                                 state.mag.m_TM_x, state.mag.m_RE_x, mo_poles,
+                                 gd.Q_voigt_TM, gd.Q_voigt_RE, state.dt;
+                                 backend=backend, compute_T=CT)
+        end
     end
     prof && _prof_tick!(state, :MO)
 
@@ -384,10 +457,15 @@ function _step_typed!(state::FDTDState, backend, ::Type{CT},
     # also runs with multiphysics FROZEN — the reference's probe loop accumulates
     # U_abs_probe every step, which supplies the physical film absorption for A.
     if state.absorption !== nothing
-        accumulate_absorption!(state.absorption, state.fields, region, model, state.dt;
-                               absorption_model=state.absorption_model, eps0=state.params.eps0,
-                               backend=backend,
-                               ade_x=state.ade_x, ade_y=state.ade_y, ade_z=state.ade_z)
+        if state.absorption_model === :dissipation && state.ade_x !== nothing
+            _ka_pabs_dissipation!(backend, state.absorption, region, state.ade_x, state.ade_y,
+                                  state.ade_z, state.diss_kappa, region.f_rep, state.dt)
+        else
+            accumulate_absorption!(state.absorption, state.fields, region, model, state.dt;
+                                   absorption_model=state.absorption_model, eps0=state.params.eps0,
+                                   backend=backend,
+                                   ade_x=state.ade_x, ade_y=state.ade_y, ade_z=state.ade_z)
+        end
     end
     prof && _prof_tick!(state, :pabs)
     if state.multiphysics_enabled && state.thermal !== nothing && state.mag !== nothing &&
@@ -418,6 +496,13 @@ function _consume_multiphysics_window!(state::FDTDState)
     window > 0 || return state
     dt_mp = state.dt * window
     _refresh_llb_noise!(state)
+    h = state.pabs_history
+    if h !== nothing && state.absorption !== nothing
+        # multiphysics_step! resets window_sum, so copy it first.
+        push!(h.energy, Float64.(to_host(state.absorption.window_sum)))
+        push!(h.duration, dt_mp)
+        push!(h.t_end, state.t)
+    end
     multiphysics_step!(state.thermal, state.mag, state.fields, state.region, state.model, state.lut, dt_mp;
                        subcycles=state.subcycles, absorption=state.absorption,
                        brillouin_iters=state.brillouin_iters,
@@ -471,6 +556,7 @@ function configure_probe_mode!(state::FDTDState; lambda0::Real=532e-9,
     if state.ade_x !== nothing
         dpoles = build_probe_poles(state.dt, p.eps0, gd)
         state.diag_poles = adapt_backend(state.backend, collect(DLPole{state.compute_T}, dpoles))
+        state.diss_kappa = adapt_backend(state.backend, _dissipation_kappas(dpoles, state.dt))
     end
     if enable_magneto_optic
         mpoles = build_probe_mo_poles(state.dt, p.eps0, gd)
@@ -579,7 +665,7 @@ function free_state!(state::FDTDState)
     for a in (state.inv_eps_x, state.inv_eps_y, state.inv_eps_z, state.epsr,
               state.inv_d_cell_x, state.inv_d_cell_y, state.inv_d_cell_z,
               state.inv_d_dual_x, state.inv_d_dual_y, state.inv_d_dual_z,
-              state.diag_poles, state.mo_poles, state.mo_pos)
+              state.diag_poles, state.mo_poles, state.mo_pos, state.diss_kappa)
         a isa AbstractArray && free_device!(a)
     end
     if state.cpml !== nothing

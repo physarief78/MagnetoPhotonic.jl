@@ -68,6 +68,11 @@ The v0.2 AOS campaign features are flag-gated. With the defaults
 configuration. Stochastic runs add a single `(N_material, 6)` noise buffer and refresh it only
 before multiphysics windows.
 
+The v0.3 additions are opt-in as well: `absorption_model = :dissipation`, `film_x_subpixel =
+true` in the reference raster, `record_pabs_history = true` with `replay_cells`, and the
+`GDFECO_OPTICS_KHORSAND2012` parameter overrides. With their defaults, the production pump and
+probe run at the v0.2.0 speed.
+
 !!! note "Measuring fairly on a laptop GPU"
     A consumer card boost-clocks when cool and throttles under sustained load, so **absolute**
     s/1000-step numbers are only comparable **back-to-back from the same thermal state**. Use the
@@ -92,6 +97,11 @@ production solver:
 The lone per-cell disagreement is a single boundary cell sitting exactly at the switching-fluence
 threshold — a floating-point-order effect, not a numerical instability. Second-order spatial
 accuracy is independently confirmed by the convergence study (`L2 ∝ Δx²`).
+
+The Faraday row uses `mo_scheme = :v020`, the magneto-optic update of the reference solver.
+Since v0.3.0 the default `mo_scheme = :joint` corrects that update, which changes the probe
+angles. The pump rows do not depend on it, because the pump runs with the magneto-optic
+coupling off.
 
 ## What it does *not* do (yet)
 

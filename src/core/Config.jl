@@ -56,7 +56,7 @@ end
 
 Base.@kwdef struct ModelConfig
     multiphysics_subcycle::Int = 1
-    absorption_model::Symbol = :cycle_average   # :cycle_average | :ade_work
+    absorption_model::Symbol = :cycle_average   # :cycle_average | :ade_work | :dissipation
     brillouin_iters::Int = 2
     Hsw0::Float64 = 0.0
     pump_E_scale::Float64 = 1.0

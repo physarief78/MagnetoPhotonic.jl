@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: ['1.12']
+        version: ['1.12', '1']   # lowest supported Julia and the latest 1.x release
         os: [ubuntu-latest]
     steps:
       - uses: actions/checkout@v4

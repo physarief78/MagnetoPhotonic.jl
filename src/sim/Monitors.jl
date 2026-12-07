@@ -22,9 +22,10 @@ mutable struct FluxMonitor <: AbstractMonitor
     position::Any
     t::Vector{Float64}
     flux::Vector{Float64}
+    gather::Any    # PlaneGather of the 3-D records, kept between records (or nothing)
 end
 
-FluxMonitor(axis::Symbol, position) = FluxMonitor(axis, position, Float64[], Float64[])
+FluxMonitor(axis::Symbol, position) = FluxMonitor(axis, position, Float64[], Float64[], nothing)
 
 mutable struct DFTMonitor <: AbstractMonitor
     component::Symbol
@@ -301,48 +302,78 @@ function record!(m::FluxMonitor, sim)
         push!(m.flux, flux)
     else
         idx = _plane_index(sim.grid, m.axis, m.position)
-        flux = 0.0
-        if m.axis === :x
-            Ey = plane_to_host(fields.Ey, :x, idx)
-            Hz = plane_to_host(fields.Hz, :x, idx)
-            Ez = plane_to_host(fields.Ez, :x, idx)
-            Hy = plane_to_host(fields.Hy, :x, idx)
-            for j in eachindex(sim.grid.y.centers), k in eachindex(sim.grid.z.centers)
-                area = _cell_width(sim.grid.y, j) * _cell_width(sim.grid.z, k)
-                flux += (Float64(Ey[j, k]) * Float64(Hz[j, k]) -
-                         Float64(Ez[j, k]) * Float64(Hy[j, k])) * area
-            end
-        elseif m.axis === :y
-            Ez = plane_to_host(fields.Ez, :y, idx)
-            Hx = plane_to_host(fields.Hx, :y, idx)
-            Ex = plane_to_host(fields.Ex, :y, idx)
-            Hz = plane_to_host(fields.Hz, :y, idx)
-            for i in eachindex(sim.grid.x.centers), k in eachindex(sim.grid.z.centers)
-                area = _cell_width(sim.grid.x, i) * _cell_width(sim.grid.z, k)
-                flux += (Float64(Ez[i, k]) * Float64(Hx[i, k]) -
-                         Float64(Ex[i, k]) * Float64(Hz[i, k])) * area
-            end
-        elseif m.axis === :z
-            Ex = plane_to_host(fields.Ex, :z, idx)
-            Hy = plane_to_host(fields.Hy, :z, idx)
-            Ey = plane_to_host(fields.Ey, :z, idx)
-            Hx = plane_to_host(fields.Hx, :z, idx)
-            for i in eachindex(sim.grid.x.centers), j in eachindex(sim.grid.y.centers)
-                area = _cell_width(sim.grid.x, i) * _cell_width(sim.grid.y, j)
-                flux += (Float64(Ex[i, j]) * Float64(Hy[i, j]) -
-                         Float64(Ey[i, j]) * Float64(Hx[i, j])) * area
-            end
-        else
-            throw(ArgumentError("3-D flux axis must be :x, :y or :z"))
-        end
-        push!(m.flux, flux)
+        m.axis in (:x, :y, :z) || throw(ArgumentError("3-D flux axis must be :x, :y or :z"))
+        P = _flux_planes!(m, sim, _flux_arrays(fields, m.axis), idx)
+        push!(m.flux, _plane_flux_3d(P, sim.grid, m.axis))
     end
+    return m
+end
+
+# Components (a, b, c, d) of the normal Poynting flux a*b - c*d through a plane normal to `axis`.
+_flux_arrays(f, axis::Symbol) = axis === :x ? (f.Ey, f.Hz, f.Ez, f.Hy) :
+                                axis === :y ? (f.Ez, f.Hx, f.Ex, f.Hz) : (f.Ex, f.Hy, f.Ey, f.Hx)
+
+# Backend that owns the monitored arrays: the host for `Array`s, the state's backend for device
+# arrays of an Experiment view, and `nothing` when neither applies.
+_monitor_backend(sim, A::Array) = CPUBackend()
+_monitor_backend(sim, A) = hasproperty(sim, :state) && hasproperty(sim.state, :backend) ?
+                           sim.state.backend : nothing
+
+# The four flux planes at index `idx`, as slices [:, :, 1:4] of one host array. The monitor keeps
+# its PlaneGather between records, so a record costs one kernel and one transfer on a GPU.
+function _flux_planes!(m::FluxMonitor, sim, arrays::Tuple, idx::Integer)
+    A = first(arrays)
+    pos = (idx, idx, idx, idx)
+    g = m.gather
+    if !(g isa PlaneGather && gather_matches(g, A, m.axis, (1, 2, 3, 4), pos))
+        backend = _monitor_backend(sim, A)
+        if backend === nothing
+            planes = map(B -> plane_to_host(B, m.axis, idx), arrays)
+            return cat(planes...; dims=3)
+        end
+        g isa PlaneGather && release!(g)
+        g = PlaneGather(backend, A, m.axis, (1, 2, 3, 4), pos)
+        m.gather = g
+    end
+    return gather_planes!(g, arrays)
+end
+
+# Same loops, products and summation order as the one-copy-per-plane version, so the flux is
+# unchanged to the last bit.
+function _plane_flux_3d(P::AbstractArray{<:Any,3}, grid, axis::Symbol)
+    flux = 0.0
+    if axis === :x
+        for j in eachindex(grid.y.centers), k in eachindex(grid.z.centers)
+            area = _cell_width(grid.y, j) * _cell_width(grid.z, k)
+            flux += (Float64(P[j, k, 1]) * Float64(P[j, k, 2]) -
+                     Float64(P[j, k, 3]) * Float64(P[j, k, 4])) * area
+        end
+    elseif axis === :y
+        for i in eachindex(grid.x.centers), k in eachindex(grid.z.centers)
+            area = _cell_width(grid.x, i) * _cell_width(grid.z, k)
+            flux += (Float64(P[i, k, 1]) * Float64(P[i, k, 2]) -
+                     Float64(P[i, k, 3]) * Float64(P[i, k, 4])) * area
+        end
+    else
+        for i in eachindex(grid.x.centers), j in eachindex(grid.y.centers)
+            area = _cell_width(grid.x, i) * _cell_width(grid.y, j)
+            flux += (Float64(P[i, j, 1]) * Float64(P[i, j, 2]) -
+                     Float64(P[i, j, 3]) * Float64(P[i, j, 4])) * area
+        end
+    end
+    return flux
+end
+
+function _release_gather!(m::FluxMonitor)
+    m.gather isa PlaneGather && release!(m.gather)
+    m.gather = nothing
     return m
 end
 
 function _instant_flux(sim, axis::Symbol, position)
     tmp = FluxMonitor(axis, position)
     record!(tmp, sim)
+    _release_gather!(tmp)
     return isempty(tmp.flux) ? 0.0 : tmp.flux[end]
 end
 
@@ -413,9 +444,23 @@ function _absorbed_power_value(sim)
         fillv = to_host(st.region.material_fill)
         fields = to_host(st.fields)
         total = 0.0
-        # Match the heating model actually used by the run: :ade_work uses the local
-        # E·J_ADE work, :cycle_average uses ½ω ε0 ε'' |E|².
-        if st.absorption_model === :ade_work && st.ade_x !== nothing && st.ade_y !== nothing && st.ade_z !== nothing
+        # Match the heating model actually used by the run: :dissipation uses the pole loss
+        # kappa J^2 / f (cell average), :ade_work the local E·J_ADE work, :cycle_average
+        # ½ω ε0 ε'' |E|².
+        if st.absorption_model === :dissipation && st.ade_x !== nothing
+            kappa = Float64.(to_host(st.diss_kappa))
+            for (ade, pos, fl) in ((st.ade_x, st.region.pos_x, st.region.ade_f_x),
+                                   (st.ade_y, st.region.pos_y, st.region.ade_f_y),
+                                   (st.ade_z, st.region.pos_z, st.region.ade_f_z))
+                J = to_host(ade.J); ps = Int.(to_host(pos)); f = Float64.(to_host(fl))
+                @inbounds for n in eachindex(cells)
+                    ps[n] > 0 || continue
+                    for p in eachindex(kappa)
+                        total += kappa[p] * Float64(J[ps[n], p])^2 / f[ps[n]]
+                    end
+                end
+            end
+        elseif st.absorption_model === :ade_work && st.ade_x !== nothing && st.ade_y !== nothing && st.ade_z !== nothing
             Jx = to_host(st.ade_x.J); Jy = to_host(st.ade_y.J); Jz = to_host(st.ade_z.J)
             px = Int.(to_host(st.region.pos_x)); py = Int.(to_host(st.region.pos_y)); pz = Int.(to_host(st.region.pos_z))
             npoles = size(Jx, 2)

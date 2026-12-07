@@ -31,9 +31,8 @@ end
 # Advance the four baths one step. Q_spin_TM/RE are the magnetic-work power
 # densities fed back from the LLB step (zero when magnetization is frozen).
 @inline function update_4tm(te, tl, ts_TM, ts_RE, pabs, Q_spin_TM, Q_spin_RE, gd::FerrimagnetParameters, dt::Real)
-    tau_th = 2.0e-12
     te_new = update_Te_energy(te, tl, ts_TM, ts_RE, pabs, gd, dt)
-    tl_new = tl + Float64(dt) * (gd.Gel * (te - tl) * gd.inv_Cl) - Float64(dt) * (tl - gd.T0) / tau_th
+    tl_new = tl + Float64(dt) * (gd.Gel * (te - tl) * gd.inv_Cl) - Float64(dt) * (tl - gd.T0) / gd.tau_sub
     ts_TM_new = ts_TM + Float64(dt) * (gd.Ges_TM * (te - ts_TM) - Q_spin_TM) * gd.inv_Cs_TM
     ts_RE_new = ts_RE + Float64(dt) * (gd.Ges_RE * (te - ts_RE) - Q_spin_RE) * gd.inv_Cs_RE
     return te_new, tl_new, max(1.0, ts_TM_new), max(1.0, ts_RE_new)

@@ -198,7 +198,9 @@ function init_state(cfg::SimConfig; model::AbstractPhysicsModel=MagnetoOpticMode
                     initial_magnetization::Symbol=:equilibrium,
                     stochastic_noise::Bool=false,
                     noise_seed::Integer=1,
-                    zero_thermal_seed_scale::Real=1e-3)
+                    zero_thermal_seed_scale::Real=1e-3,
+                    mo_scheme::Symbol=:joint,
+                    record_pabs_history::Bool=false)
     p = FDTDParams(cfg.source.lambda0)
     b = backend(cfg)
     CT = compute_type(cfg)
@@ -232,7 +234,9 @@ function init_state(cfg::SimConfig; model::AbstractPhysicsModel=MagnetoOpticMode
                      initial_magnetization=initial_magnetization,
                      stochastic_noise=stochastic_noise,
                      noise_seed=noise_seed,
-                     zero_thermal_seed_scale=zero_thermal_seed_scale)
+                     zero_thermal_seed_scale=zero_thermal_seed_scale,
+                     mo_scheme=mo_scheme,
+                     record_pabs_history=record_pabs_history)
 end
 
 function _monitor_view(state::FDTDState)

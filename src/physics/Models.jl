@@ -100,6 +100,16 @@ struct FerrimagnetParameters{T<:AbstractFloat}
     alphaT_hot::T
     alphaR_hot::T
     seed_tilt::T
+    # Lattice cooling time to the substrate (v0.2.0 hard-coded 2 ps).
+    # These six fields stay Float64 at every compute precision, as the v0.2.0 Float64
+    # constants did, so Float32 runs keep the v0.2.0 arithmetic.
+    tau_sub::Float64
+    # Calibrated-latch thresholds (v0.2.0 module constants) and an on/off switch.
+    latch_hot_w_min::Float64
+    latch_tm_quench_max::Float64
+    latch_tm_to_re_ratio::Float64
+    latch_re_memory_min::Float64
+    latch_enabled::Float64
 end
 
 const GdFeCoParameters = FerrimagnetParameters
@@ -173,7 +183,14 @@ function FerrimagnetParameters{T}(;
     ferri_RE_scale=nothing,
     re_exchange_lag=nothing,
     seed_tilt::Real=1e-4,
+    tau_sub::Real=2.0e-12,
+    latch_hot_w_min::Real=0.5,
+    latch_tm_quench_max::Real=0.25,
+    latch_tm_to_re_ratio::Real=0.35,
+    latch_re_memory_min::Real=0.30,
+    latch_enabled::Bool=true,
 ) where {T<:AbstractFloat}
+    tau_sub > 0 || throw(ArgumentError("tau_sub must be positive"))
     Ges_TM_v = Ges_TM === nothing ? Float64(Cs_TM) / Float64(tau_TM_demag) : Float64(Ges_TM)
     Ges_RE_v = Ges_RE === nothing ? Float64(Cs_RE) / Float64(tau_RE_demag) : Float64(Ges_RE)
     K_TM_v = K_TM === nothing ? 0.5 * Float64(K_total) : Float64(K_TM)
@@ -221,8 +238,11 @@ function FerrimagnetParameters{T}(;
         2 * K_TM_v / Float64(Ms_TM), 2 * K_RE_v / Float64(Ms_RE),
         1 / Float64(tau_TM_demag), 1 / Float64(tau_RE_demag), Float64(mu_RE) / Float64(mu_TM),
         HK_T, HK_R, HAF_T, HAF_R, alpha0_TM, alpha0_RE, seed_tilt,
+        tau_sub, latch_hot_w_min, latch_tm_quench_max, latch_tm_to_re_ratio,
+        latch_re_memory_min, latch_enabled ? 1.0 : 0.0,
     )
-    return FerrimagnetParameters{T}(map(T, vals)...)
+    # the default constructor converts each value to its field type (T, or Float64)
+    return FerrimagnetParameters{T}(vals...)
 end
 
 FerrimagnetParameters(; kwargs...) = FerrimagnetParameters{Float64}(; kwargs...)
@@ -234,6 +254,22 @@ end
 
 gdfeco_parameters(; overrides...) = ferrimagnet(:gdfeco; overrides...)
 
+"""
+    GDFECO_OPTICS_KHORSAND2012
+
+Measured GdFeCo optical constants as `gdfeco_parameters` overrides. Source: Khorsand et al.,
+Phys. Rev. Lett. 108, 127205 (2012), Table I, Gd26Fe65Co9, 20 nm film.
+n(800 nm) = 2.66 + 3.604i (eps = -5.913 + 19.173i); n(532 nm) = 1.792 + 2.650i, linear
+interpolation between the 500 and 600 nm rows (eps = -3.811 + 9.498i); the magneto-optic
+index change dn(532 nm) = 0.0291 + 0.0494i gives the Voigt magnitude |Re(dn/n)| = 0.0179.
+The package keeps a real q, so the imaginary part of dn/n (0.0011) is dropped. The two
+sublattice weights keep the v0.2.0 ratio and are scaled so that q at the 300 K equilibrium
+(m_TM_x = 0.990, m_RE_x = -0.968) equals 0.0179.
+"""
+const GDFECO_OPTICS_KHORSAND2012 = (n_pump=2.66, k_pump=3.604, n_probe=1.792, k_probe=2.650,
+                                    Q_voigt_TM=0.020 * 0.017899 / 0.013991,
+                                    Q_voigt_RE=0.006 * 0.017899 / 0.013991)
+
 struct MagnetoOpticModel{P<:FerrimagnetParameters} <: AbstractPhysicsModel
     params::P
 end
@@ -244,8 +280,8 @@ function MagnetoOpticModel(; preset::Symbol=:gdfeco, params=nothing, overrides..
 end
 
 function convert_compute_params(::Type{T}, gd::FerrimagnetParameters) where {T<:AbstractFloat}
-    vals = ntuple(i -> T(getfield(gd, i)), fieldcount(typeof(gd)))
-    return FerrimagnetParameters{T}(vals...)
+    vals = ntuple(i -> getfield(gd, i), fieldcount(typeof(gd)))
+    return FerrimagnetParameters{T}(vals...)   # converts each field to its declared type
 end
 
 convert_compute_model(::Type{T}, model::MagnetoOpticModel) where {T<:AbstractFloat} =

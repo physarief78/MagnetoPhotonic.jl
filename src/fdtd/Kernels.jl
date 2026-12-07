@@ -304,6 +304,136 @@ end
     end  # @inbounds
 end
 
+# Joint diagonal + gyrotropic update (mo_scheme = :joint, the default since the slab
+# benchmark of December 2026). mo_gyration_kernel! leaves the diagonal pole state driven by
+# the field before the magneto-optic correction, so the diagonal polarization also responds
+# to the off-diagonal field and the effective eps_yz grows by about eps_film/eps_background
+# (10-30x for GdFeCo). Here both pole sets use the trapezoidal (Tustin) rule and the final
+# (Ey, Ez) solve a 2x2 system:
+#   a_y Ey + b_y Ez = a_y Ey_diag - ie_y psi_My,   a_z Ez - b_z Ey = a_z Ez_diag + ie_z psi_Mz,
+# with a = 1 + ie f sum(C3_diag) and b = ie f q sum(C3_MO). The diagonal patch has already run,
+# so a*E_diag equals the Yee field minus the diagonal pole history. The diagonal states of the
+# same cell are then shifted to the final field. For a laterally uniform 8 nm slab this
+# reproduces the transfer-matrix Faraday and Kerr angles to 1e-4 deg (examples/slab_benchmark.jl).
+@kernel function mo_joint_kernel!(Ey, Ez, Py_from_z, Jy_from_z, Pz_from_y, Jz_from_y,
+                                  E_old_y, E_old_z, active_idx, fill, material_pos, ypos,
+                                  Pd_y, Jd_y, Eod_y, f_y, inv_y_list, inv_eps_y_grid,
+                                  Pd_z, Jd_z, Eod_z, inv_z_list,
+                                  m_TM_x, m_RE_x, mpoles, nm, dpoles, nd,
+                                  Q_voigt_TM, Q_voigt_RE, inv_alpha, ::Val{CT}) where {CT}
+    n = @index(Global)
+    @inbounds begin
+    idx = active_idx[n]
+    mpos = material_pos[n]
+    if mpos > 0
+        fz = CT(fill[n])
+        qeff = CT(Q_voigt_TM) * CT(m_TM_x[mpos]) + CT(Q_voigt_RE) * CT(m_RE_x[mpos])
+        ie_z = CT(inv_z_list[n])
+        yp = ypos[n]
+        fy = yp > 0 ? CT(f_y[yp]) : zero(CT)
+        ie_y = yp > 0 ? CT(inv_y_list[yp]) : CT(inv_eps_y_grid[idx])
+        sumC3d = zero(CT)
+        for p in 1:nd
+            sumC3d += CT(dpoles[p].C3)
+        end
+        az = one(CT) + ie_z * fz * sumC3d
+        ay = one(CT) + ie_y * fy * sumC3d
+        Eyo = CT(E_old_y[n])
+        Ezo = CT(E_old_z[n])
+        spy = zero(CT)
+        spz = zero(CT)
+        BM = zero(CT)
+        for p in 1:nm
+            pole = mpoles[p]
+            beta = CT(pole.C3) * fz * qeff
+            BM += beta
+            spy += muladd(CT(pole.C1), CT(Py_from_z[n, p]), muladd(CT(pole.C2), CT(Jy_from_z[n, p]), beta * Ezo))
+            spz += muladd(CT(pole.C1), CT(Pz_from_y[n, p]), muladd(CT(pole.C2), CT(Jz_from_y[n, p]), beta * Eyo))
+        end
+        by = ie_y * BM
+        bz = ie_z * BM
+        Eyd = CT(Ey[idx])
+        Ezd = CT(Ez[idx])
+        Ry = ay * Eyd - ie_y * spy
+        Rz = az * Ezd + ie_z * spz
+        det = ay * az + by * bz
+        Eyf = (az * Ry - by * Rz) / det
+        Ezf = (ay * Rz + bz * Ry) / det
+        if isfinite(Eyf) && isfinite(Ezf)
+            Ey[idx] = Eyf
+            Ez[idx] = Ezf
+            for p in 1:nd
+                c3 = CT(dpoles[p].C3)
+                dPz = c3 * fz * (Ezf - Ezd)
+                Pd_z[n, p] = CT(Pd_z[n, p]) + dPz
+                Jd_z[n, p] = CT(Jd_z[n, p]) + dPz * CT(inv_alpha)
+                if yp > 0
+                    dPy = c3 * fy * (Eyf - Eyd)
+                    Pd_y[yp, p] = CT(Pd_y[yp, p]) + dPy
+                    Jd_y[yp, p] = CT(Jd_y[yp, p]) + dPy * CT(inv_alpha)
+                end
+            end
+            Eod_z[n] = Ezf
+            if yp > 0
+                Eod_y[yp] = Eyf
+            end
+            for p in 1:nm
+                pole = mpoles[p]
+                beta = CT(pole.C3) * fz * qeff
+                Po = CT(Py_from_z[n, p]); Jo = CT(Jy_from_z[n, p])
+                Pn = muladd(CT(pole.C1), Po, muladd(CT(pole.C2), Jo, beta * Ezo)) + beta * Ezf
+                Py_from_z[n, p] = Pn
+                Jy_from_z[n, p] = (Pn - Po) * CT(inv_alpha) - Jo
+                Po = CT(Pz_from_y[n, p]); Jo = CT(Jz_from_y[n, p])
+                Pn = muladd(CT(pole.C1), Po, muladd(CT(pole.C2), Jo, beta * Eyo)) + beta * Eyf
+                Pz_from_y[n, p] = Pn
+                Jz_from_y[n, p] = (Pn - Po) * CT(inv_alpha) - Jo
+            end
+            E_old_y[n] = Eyf
+            E_old_z[n] = Ezf
+        end
+    end
+    end  # @inbounds
+end
+
+# Passive dissipation (absorption_model = :dissipation). For a Lorentz/Drude pole advanced by
+# the trapezoidal rule, E.J = d/dt[(J^2 + w0^2 P^2)/(2 eps0 S)] + gamma J^2/(eps0 S): only the
+# second term is lost. kappa_p = gamma_p/(eps0 S_p) = (alpha(1 + C1) - C2)/(2 C3) follows from
+# the pole coefficients. A per-cell current carries the fill f (strength f S), so a component
+# contributes kappa J^2/f to the cell-average loss. Dividing the sum by the cell's
+# representative fill f_rep gives the heating per unit film volume; with thermal volume
+# V f_rep the deposited energy is conserved.
+@kernel function pabs_dissipation_kernel!(U_abs, window_sum, peak, pos_x, pos_y, pos_z,
+                                          Jx, Jy, Jz, f_x, f_y, f_z, kappa, npoles, f_rep, dt)
+    n = @index(Global)
+    @inbounds begin
+    d = 0.0
+    px = pos_x[n]
+    py = pos_y[n]
+    pz = pos_z[n]
+    for p in 1:npoles
+        k = Float64(kappa[p])
+        if px > 0
+            j = Float64(Jx[px, p]); d += k * j * j / Float64(f_x[px])
+        end
+        if py > 0
+            j = Float64(Jy[py, p]); d += k * j * j / Float64(f_y[py])
+        end
+        if pz > 0
+            j = Float64(Jz[pz, p]); d += k * j * j / Float64(f_z[pz])
+        end
+    end
+    fr = Float64(f_rep[n])
+    pabs = fr > 0.0 ? d / fr : 0.0
+    pdt = pabs * Float64(dt)
+    U_abs[n] += pdt
+    window_sum[n] += pdt
+    if pabs > peak[n]
+        peak[n] = pabs
+    end
+    end  # @inbounds
+end
+
 # Per-EM-step absorbed-power accumulation (mirrors the reference's
 # kernel_em_pabs_accumulate!): pabs is the positive local E·J_ADE work for
 # :ade_work (the per-cell ADE J already carries the fill factor through
@@ -619,6 +749,39 @@ function _ka_patch_E_mo_gyration!(backend::AbstractBackend, Ey, Ez, state::Magne
            m_TM_x, m_RE_x, poles, Int32(length(poles)), CT(Q_voigt_TM), CT(Q_voigt_RE),
            CT(2) / CT(dt), Val(CT); ndrange=N)
     return Ey, Ez
+end
+
+function _ka_patch_E_mo_joint!(backend::AbstractBackend, Ey, Ez, state::MagnetoOpticADEState,
+                               active_idx, fill, material_pos, ypos, ade_y::ADEState, f_y, inv_y_list,
+                               inv_eps_y_grid, ade_z::ADEState, inv_z_list, m_TM_x, m_RE_x,
+                               mpoles::AbstractVector, dpoles::AbstractVector,
+                               Q_voigt_TM::Real, Q_voigt_RE::Real, dt::Real, ::Type{CT}) where {CT}
+    N = length(active_idx)
+    (N > 0 && length(mpoles) > 0) || return Ey, Ez
+    kernel = _ka_kernel_cached(mo_joint_kernel!, backend, _workgroup(backend, _WG_1D))
+    kernel(Ey, Ez, state.Py_from_z, state.Jy_from_z, state.Pz_from_y, state.Jz_from_y,
+           state.E_old_y, state.E_old_z, active_idx, fill, material_pos, ypos,
+           ade_y.P, ade_y.J, ade_y.E_old, f_y, inv_y_list, inv_eps_y_grid,
+           ade_z.P, ade_z.J, ade_z.E_old, inv_z_list,
+           m_TM_x, m_RE_x, mpoles, Int32(length(mpoles)), dpoles, Int32(length(dpoles)),
+           CT(Q_voigt_TM), CT(Q_voigt_RE), CT(2) / CT(dt), Val(CT); ndrange=N)
+    return Ey, Ez
+end
+
+"""Per-pole dissipation coefficient kappa = gamma/(eps0 S) from the trapezoidal coefficients."""
+pole_dissipation_kappa(p::DLPole, dt::Real) =
+    (0.5 * Float64(dt) * (1 + Float64(p.C1)) - Float64(p.C2)) / (2 * Float64(p.C3))
+
+function _ka_pabs_dissipation!(backend::AbstractBackend, absorption::AbsorptionState, region,
+                               ade_x::ADEState, ade_y::ADEState, ade_z::ADEState, kappa, f_rep, dt::Real)
+    N = length(region.material_cells)
+    N > 0 || return absorption
+    kernel = _ka_kernel_cached(pabs_dissipation_kernel!, backend, _workgroup(backend, _WG_1D))
+    kernel(absorption.U_abs, absorption.window_sum, absorption.peak,
+           region.pos_x, region.pos_y, region.pos_z, ade_x.J, ade_y.J, ade_z.J,
+           region.ade_f_x, region.ade_f_y, region.ade_f_z, kappa, Int32(length(kappa)), f_rep,
+           Float64(dt); ndrange=N)
+    return absorption
 end
 
 # Per-EM-step launcher for the absorbed-power accumulators (every Maxwell step,

@@ -29,7 +29,7 @@ magnetization switching** in integrated photonic devices.
   dependent gyration, driving deterministic all-optical switching.
 - **GPU-native**: every kernel runs on CPU or CUDA via KernelAbstractions, with a hand-tuned
   native `@cuda` Maxwell path validated against a production reference to ~0.1 %.
-- **CPU test suite passing** on Julia 1.12.
+- **CPU test suite passing** on Julia 1.12 and 1.13.
 
 ## Contents
 

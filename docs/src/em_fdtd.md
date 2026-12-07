@@ -231,13 +231,16 @@ reference:
 ```text
 Backend / precision parity — final pump-phase fields (32x8x8 cells, 80 steps):
 
-  cpu / Float64    max|Ez|=8.395062e-02   (reference)
-  cpu / Float32    max|Ez|=8.395062e-02   relΔEz=6.66e-07  relΔm=1.13e-08
-  cuda / Float32   max|Ez|=8.395062e-02   relΔEz=7.10e-07  relΔm=1.13e-08
-  cuda / Float64   max|Ez|=8.395062e-02   relΔEz=0.00e+00  relΔm=0.00e+00
+  cpu / Float64    max|Ez|=1.204949e-01   (reference)
+  cpu / Float32    max|Ez|=1.204949e-01   relΔEz=1.85e-07  relΔm=1.13e-08
+  cuda / Float32   max|Ez|=1.204949e-01   relΔEz=2.47e-07  relΔm=1.13e-08
+  cuda / Float64   max|Ez|=1.204949e-01   relΔEz=1.85e-07  relΔm=0.00e+00
 ```
 
-GPU/Float64 is **bit-identical** to CPU/Float64; the Float32 paths agree to ~1e-6 (round-off).
+On CUDA, a Float64 run with a CPML uses the native `@cuda` Maxwell kernels. Their E update
+takes the time step as Float32, as the production CUDA reference does, so the GPU/Float64
+fields differ from CPU/Float64 by about 2e-7; the magnetization of this short run is
+identical. The Float32 paths agree to about 2e-7 (round-off).
 The `cuda/*` rows appear automatically when a CUDA device is present (run with `using CUDA`);
 on a CPU-only host they are skipped. The same check runs in the test suite
 (`@testset "Backend / precision parity"`), with the GPU assertions guarded by `has_gpu()`.

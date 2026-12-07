@@ -2,15 +2,16 @@ cff-version: 1.2.0
 message: "If you use MagnetoPhotonic.jl, please cite the software and the research paper below."
 title: MagnetoPhotonic.jl
 type: software
-version: 0.2.0
-date-released: 2026-08-10
+version: 0.3.0
+date-released: 2026-12-07
 authors:
   - family-names: Mulyana
     given-names: Muhammad Arief
 license: GPL-3.0-only
 repository-code: "https://github.com/physarief78/MagnetoPhotonic.jl"
 url: "https://github.com/physarief78/MagnetoPhotonic.jl"
-doi: "10.5281/zenodo.21866443"
+# Concept DOI (all versions). After Zenodo archives v0.3.0, replace it with the v0.3.0 version DOI.
+doi: "10.5281/zenodo.21866442"
 preferred-citation:
   type: article
   authors:

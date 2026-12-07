@@ -1,5 +1,122 @@
 # Changelog
 
+## v0.3.0 - 2026-12-07
+
+- Fixed (changes results): the magneto-optic probe update. In v0.2.0 the diagonal pole state
+  of a film node was advanced before the gyrotropic correction, so the diagonal poles responded
+  to the off-diagonal field. On an 8 nm slab this made the Faraday rotation about 25 times too
+  large and gave the Kerr rotation the wrong sign, and the error grew with mesh refinement. The
+  new `mo_scheme = :joint` (default of `init_state`) advances the diagonal and gyrotropic poles
+  of a node together and matches a transfer-matrix solution to 1e-3 deg on 4 nm cells and
+  1e-4 deg on 1 nm cells. `mo_scheme = :v020` keeps the old kernel for reproducing v0.2.0 numbers.
+- Fixed (changes results of the v0.2.0 production example): `examples/replicate_production.jl`
+  projected the probe readout onto the analytic source profile centred on the probe input arm
+  (y = -0.75 um), which lies 0.75 um beside the output guide at the monitor planes. Its Faraday and
+  Kerr angles therefore sampled light outside the core. The energy fractions use full-plane fluxes
+  and were not affected. `examples/revision_campaign.jl` centres the readout profile on the output
+  guide and stores the centre-bin plane fields of every readout, so the projection can be repeated
+  offline. `replicate_production.jl` keeps the arm-centred profile. Its probe now runs with the
+  default `mo_scheme = :joint`, so its Faraday and Kerr angles differ from the v0.2.0 numbers;
+  passing `mo_scheme = :v020` to its probe `init_state` reproduces them.
+  Monitors without their own `mode` take the source profile, so a monitor in another guide than
+  the source needs its own `mode`.
+- Added `absorption_model = :dissipation`: heating from the pole dissipation
+  sum_p gamma_p |dP_p/dt|^2 / (eps0 S_p). The v0.2.0 `:ade_work` heating integrated the positive
+  part of E.J, which also counts the reversible work of the oscillators. On an 8 nm slab the
+  dissipated fraction matches the transfer-matrix absorption to 8e-4 on 4 nm cells and 6e-5 on
+  1 nm cells. Non-passive pole fits (negative
+  strength) trigger a warning. The default stays `:cycle_average`.
+- Added `film_x_subpixel` to the reference raster. With `true`, each E node carries the overlap of
+  its own x extent with the film, so the rasterised film has the design thickness. The v0.2.0
+  raster (`false`, default) gives three full Ey/Ez layers, a 12 nm film for an 8 nm design on
+  4 nm cells.
+- Added `GDFECO_OPTICS_KHORSAND2012`: measured Gd26Fe65Co9 optical constants (Khorsand et al.,
+  PRL 108, 127205, 2012) at 800 and 532 nm and Voigt weights scaled to |Re(dn/n)| = 0.0179, as
+  `gdfeco_parameters` overrides.
+- `FerrimagnetParameters` gains `tau_sub` (lattice cooling to the substrate, previously a hard-coded
+  2 ps, still the default) and the calibrated-latch thresholds `latch_hot_w_min`,
+  `latch_tm_quench_max`, `latch_tm_to_re_ratio`, `latch_re_memory_min` and `latch_enabled`
+  (previously module constants, same default values). These fields stay Float64 at every
+  compute precision, as the constants did, so Float32 runs keep the v0.2.0 arithmetic.
+- Added offline replay of the thermal-magnetic evolution (`src/physics/Replay.jl`):
+  `record_pabs_history = true` stores the window-averaged absorbed power of every cell during a
+  pump, and `replay_cells` reruns the four-temperature and LLB dynamics from it for any pump
+  energy, initial state, seed or parameter variant. A replay of the 15.2 ps in-run cool-down
+  reproduces the sublattice magnetization to 1.2e-6. With `trace_every_window` and
+  `trace_every_relax`, it also records time traces of the quantities in
+  `REPLAY_TRACE_QUANTITIES`, which include the FeCo and Gd spin temperatures.
+- Examples for the December 2026 revision: `revision_campaign.jl` (pumps, replays and probes),
+  `revision_analysis.jl`, `single_cell_studies.jl`, `slab_benchmark.jl`, `probe_refinement.jl`,
+  `replay_traces.jl`, `replay_window.jl`, `zero_start_extra.jl` and `written_seeds.jl` (the
+  written maps with other noise seeds). `revision_analysis.jl` re-projects the stored plane
+  fields with weights that are even in y, which keep the fundamental modes of the multimode
+  guide at 532 nm, and gives each detector signal an uncertainty from the monitor planes, the
+  readout window, the projection weight and the mesh.
+- Compat: CUDA.jl 6 and KernelAbstractions 0.10 are now allowed, alongside CUDA.jl 5 and
+  KernelAbstractions 0.9, so the package installs with the current GPU stack on Julia 1.13.
+  CUDA.jl 6.5 and later require KernelAbstractions 0.10. The `julia = "1.12"` entry is
+  unchanged; it already admits every 1.x release from 1.12 on.
+- KernelAbstractions 0.10 runs CPU kernels on PoCL instead of Julia tasks. On Julia 1.13.3 the
+  test suite passes with KernelAbstractions 0.9.45 + CUDA.jl 6.4.2 and with 0.10.6 + 6.5.1.
+  A coupled 3-D pump run gives bit-identical fields on the two stacks, on the CPU and on the
+  GPU, and the production-mesh GPU pump runs at the same speed on both (about 85 s per
+  1000 steps on an RTX 3050). A fresh install on Julia 1.13.3 without CUDA.jl resolves
+  KernelAbstractions 0.10.9, and the test suite passes there too.
+- Performance: a 3-D `FluxMonitor` record copies its four field planes with one kernel and one
+  transfer into buffers that it keeps between records (`PlaneGather`, `src/sim/PlaneGather.jl`).
+  Each record used to allocate four temporary device arrays and four host arrays. The fluxes are
+  unchanged bit for bit.
+- Performance: `examples/revision_campaign.jl` sums its energy-budget plane fluxes on the device
+  and copies two numbers per plane per record. Its first version copied 30 planes (4.6 MB) to the
+  host every 4 steps, which slowed the revision pump from about 87 to 107-110 s per 1000 steps.
+  The device sums agree with the host sums to 1e-14 of each plane's peak flux.
+- Speed against v0.2.0, measured back to back on the production mesh (4099 x 190 x 100,
+  Float64) on an RTX 3050 at its 70 W limit, with CUDA.jl 6.4.2 and Julia 1.13.3, as the mean
+  over steps 1001-4000: the production pump takes 86.6 s per 1000 steps (v0.2.0: 86.7), and the
+  revision pump with the absorbed-power history and the flux budget 86.8. The production probe
+  takes 86.8 s (v0.2.0: 86.9), and the revision probe with two readout plane pairs 87.2, of which
+  the second pair adds 0.3 s. Over a run of tens of thousands of steps the card heats, and both versions
+  settle about 3 s per 1000 steps slower.
+- CI tests Julia 1.12 and the latest 1.x release. The documentation builds with the latest
+  release.
+- Fixed: the CairoMakie extension failed to precompile, because its `render_field_video` method
+  had the same signature as the core fallback and so overwrote it, which Julia (since 1.10)
+  rejects during precompilation. The core fallback is now untyped, so the extension adds a
+  more specific method instead.
+- Documentation correction: the v0.2.0 notes quote an FDT sigma of about 2.81 T. That is the
+  FeCo amplitude for a 4 x 6.8 x 20 nm cell at a 0.5 fs step, neither of which the production
+  run uses. For the production film cells (uniformly 4 x 20 x 20 nm) at 300 K, the 1 fs
+  relaxation step gives about 1.2 T for FeCo and 1.6 T for Gd. The pump-stage magnetic step
+  (8 x 1.12e-17 s) gives about 3.9 T and 5.5 T. The Gd value is larger by sqrt(Ms_TM/Ms_RE) =
+  sqrt(2). No code changed.
+- Documented parameter sources for the `:gdfeco` preset. `tau_TM_demag = 100 fs` and
+  `tau_RE_demag = 430 fs` are the Fe (100 +/- 25 fs) and Gd (430 +/- 100 fs) XMCD decay
+  constants measured by Radu et al., Nature 472, 205 (2011), on Gd25Fe65.6Co9.4 at 83 K.
+  The electron-spin couplings `Ges = Cs / tau` are chosen so that the sublattices follow these
+  measured decay times. `mu_TM = 1.92 muB`, `mu_RE = 7.63 muB`, `alpha0 = 0.05`, and
+  `|J_TMRE| = 4.77e-21 J` are the atomistic-model values given in the same paper.
+- Fixed (documentation and test): the CPU/GPU parity section of the EM-FDTD page showed a
+  table older than v0.2.0 (max|Ez| = 8.395062e-02, where v0.2.0 gives 1.204949e-01) and called
+  GPU Float64 bit-identical to CPU Float64. On CUDA, a Float64 run with a CPML uses the native
+  `@cuda` Maxwell kernels. Their E update takes the time step as Float32, as the production
+  CUDA reference does, so GPU Float64 differs from CPU Float64 by about 2e-7. The page shows the
+  current table, and the GPU Float64 parity test allows 1e-6. Its 1e-10 bound failed on a GPU
+  since v0.2.0, unnoticed because the test runs only with CUDA loaded.
+- Documentation: the validation table of the capabilities page and the README compare the
+  Faraday contrast with the production CUDA reference. That comparison uses
+  `mo_scheme = :v020`, and both pages now say so.
+- Tests: a new testset covers the v0.3.0 options: the `tau_sub` and latch defaults and their
+  Float64 storage, the latch switch in `replay_cells`, the Khorsand optics, the pole
+  dissipation coefficient and the non-passive warning, the sub-cell film raster, the
+  `mo_scheme` keyword and the absorbed-power history.
+
+Defaults: the magneto-optic update (`mo_scheme = :joint`) is the one default that changes
+results. `absorption_model = :cycle_average`, `film_x_subpixel = false`, `tau_sub = 2 ps`, the
+latch thresholds, `switching_model = :forced`, `stochastic_noise = false` and
+`initial_magnetization = :equilibrium` keep their v0.2.0 values. With `mo_scheme = :v020`, the
+coupled pump of `examples/cpu_gpu_parity.jl` and a 2500-step heated variant give the v0.2.0
+fields, temperatures and magnetization bit for bit on the CPU, in Float64 and in Float32.
+
 ## v0.2.0 - 2026-08-10
 
 - Added runtime-selectable AOS switching models: `:forced`, `:physical`, and

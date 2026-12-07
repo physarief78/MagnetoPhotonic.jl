@@ -252,11 +252,12 @@ end
         if SM == SWITCHING_MODEL_PHYSICAL_CALIBRATED
             latched = calib_target_sign_TM[cell_n]
             if latched == CALIB_LATCH_UNSET &&
-               W_TM_scatter > CALIB_LATCH_HOT_W_MIN &&
+               gd.latch_enabled > 0.5 &&
+               W_TM_scatter > gd.latch_hot_w_min &&
                te_current > gd.T_Curie &&
-               mag_TM < CALIB_LATCH_TM_QUENCH_MAX &&
-               abs(mx_RE) > CALIB_LATCH_RE_MEMORY_MIN &&
-               mag_TM < CALIB_LATCH_TM_TO_RE_RATIO * abs(mx_RE)
+               mag_TM < gd.latch_tm_quench_max &&
+               abs(mx_RE) > gd.latch_re_memory_min &&
+               mag_TM < gd.latch_tm_to_re_ratio * abs(mx_RE)
                 latched = mx_RE >= 0.0 ? 1.0 : -1.0
                 calib_target_sign_TM[cell_n] = latched
             end

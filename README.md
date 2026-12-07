@@ -10,7 +10,7 @@ simulating **all-optical magnetization switching** in integrated photonic device
 ![License: GPL v3](https://img.shields.io/badge/license-GPL--3.0-blue.svg)
 ![Tests](https://img.shields.io/badge/tests-passing-brightgreen.svg)
 ![Backends](https://img.shields.io/badge/backends-CPU%20%7C%20CUDA-blue.svg)
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.21866443.svg)](https://doi.org/10.5281/zenodo.21866443)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.21866442.svg)](https://doi.org/10.5281/zenodo.21866442)
 
 > `MagnetoPhotonic` is an umbrella package for magneto-photonic solvers. It ships an
 > **FDTD** solver today; a **Discontinuous Galerkin Time-Domain (DGTD)** solver is planned.
@@ -87,7 +87,7 @@ and validated end-to-end against a CUDA production reference.
 
 **Where Meep is still ahead — honestly.** Meep is far more mature, with adjoint/inverse design,
 eigenmode decomposition, near-to-far transforms, cylindrical coordinates, large-scale MPI, and a
-big material library and community. MagnetoPhotonic.jl is a young (v0.2), focused, single-node
+big material library and community. MagnetoPhotonic.jl is a young (v0.3), focused, single-node
 solver specialized for **coupled magneto-optic switching**. Use Meep for general nanophotonics;
 use this when the magnetization must *evolve*.
 
@@ -179,7 +179,8 @@ switched fraction  = 1.0                    # complete, deterministic switch
 
 The full pump → relax → probe pipeline (Yee + CPML + ADE + magneto-optic gyration + 4TM + LLB)
 reproduces the production CUDA reference to ~0.1 % (switch fraction 0.7823 vs 0.7831, Faraday
-contrast 1.684° vs 1.690°). See the **[Magneto-Optic Switching tutorial](https://physarief78.github.io/MagnetoPhotonic.jl)**
+contrast 1.684° vs 1.690° with `mo_scheme = :v020`, the reference's magneto-optic update, which
+v0.3.0 corrects by default). See the **[Magneto-Optic Switching tutorial](https://physarief78.github.io/MagnetoPhotonic.jl)**
 for how to drive it.
 
 ---
@@ -245,8 +246,45 @@ test/          CPU test suite
 
 ## Reproducing the paper data
 
-The full validation campaign used for the manuscript is implemented in
-[`examples/replicate_validation.jl`](examples/replicate_validation.jl). Run one
+### Revised manuscript (v0.3.0)
+
+The revised manuscript (J. Phys. D resubmission, December 2026) uses v0.3.0 and the scripts
+below. The campaign sets its own physics in the script: the Khorsand et al. (2012) optics,
+`absorption_model = :dissipation`, the sub-cell film raster (an 8 nm film) and
+`tau_sub = 50 ps`. The package defaults stay at their v0.2.0 values, apart from the corrected
+magneto-optic update. The pump and probe tiers need the CUDA and HDF5 weak dependencies and a
+CUDA-capable GPU.
+
+```powershell
+git checkout v0.3.0
+julia --project=. -e "using Pkg; Pkg.instantiate()"
+julia -t 12 --project=. examples/revision_campaign.jl queue
+julia --project=. examples/revision_analysis.jl
+```
+
+`REV_DEBUG=1` runs every tier with short durations into `revision_2026_12/debug`, as a plumbing
+test. Products that already exist are not recomputed. The other scripts read the recorded pumps
+or run on their own:
+
+| Script | Output under `PAPER_DATA_DIR` | Purpose |
+|---|---|---|
+| `revision_campaign.jl` | `revision_2026_12/` | Ez and Ey pumps, offline replays, probe shots |
+| `revision_analysis.jl` | `revision_2026_12/revision_summary.md`, `revision_numbers.csv` | campaign summary and the numbers the manuscript quotes from it |
+| `single_cell_studies.jl` | `single_cell/` | thresholds, cooling, latch and noise studies of the switching model |
+| `slab_benchmark.jl` | `slab_benchmark/` | 8 nm slab against the transfer-matrix solution |
+| `probe_refinement.jl` | `revision_2026_12/probe_refinement.csv` | grid refinement of the 532 nm readout |
+| `replay_traces.jl` | `revision_2026_12/traces_ez_op.csv` | time traces at the operating point |
+| `replay_window.jl` | `revision_2026_12/replay_<c>_window.csv`, `.h5` | switching window below the pump scan |
+| `zero_start_extra.jl` | `revision_2026_12/replay_ez_zero_extra.h5` | sixteen further zero starts |
+| `written_seeds.jl` | `revision_2026_12/replay_ez_written_seeds.h5` | thermal-noise spread of the written maps |
+
+The revised figures are rendered from these products by the scripts in
+`../ManuscriptWriting/revision/figures/scripts`.
+
+### First version (v0.2.0)
+
+The validation campaign used for the first version of the manuscript (arXiv v1) is
+implemented in [`examples/replicate_validation.jl`](examples/replicate_validation.jl). Run one
 phase per Julia invocation from the repository root. Production phases require
 the CUDA and HDF5 weak dependencies and a CUDA-capable GPU; P5 is a multi-hour,
 full-resolution pump-relax-probe calculation.
@@ -318,19 +356,23 @@ or externally exchanged artifacts.
 
 ## Citing
 
-For results produced with the archived v0.2.0 release, cite the version-specific
-software record:
+Cite the software record of the release you used. The concept DOI
+[10.5281/zenodo.21866442](https://doi.org/10.5281/zenodo.21866442) covers all versions and
+resolves to the latest; the Zenodo record lists the DOI of each version.
 
 ```bibtex
 @software{Mulyana2026MagnetoPhotonicSoftware,
   author  = {Muhammad Arief Mulyana},
   title   = {MagnetoPhotonic.jl},
-  version = {0.2.0},
+  version = {0.3.0},
   year    = {2026},
-  doi     = {10.5281/zenodo.21866443},
-  url     = {https://doi.org/10.5281/zenodo.21866443}
+  doi     = {10.5281/zenodo.21866442},
+  url     = {https://doi.org/10.5281/zenodo.21866442}
 }
 ```
+
+Results of the first version of the paper were produced with v0.2.0, version DOI
+[10.5281/zenodo.21866443](https://doi.org/10.5281/zenodo.21866443).
 
 Please also cite the related [research paper](https://arxiv.org/abs/2608.22969):
 
