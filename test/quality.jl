@@ -42,9 +42,21 @@ function spheres_3d(n)
     return discretize(model, YeeFDTD(dx = 25e-9, courant = 0.95); backend = BACKEND, verbose = false)
 end
 
+"A glass sphere and a gold one in a periodic cell, CPML along z, with smoothed interfaces."
+function smoothed_3d()
+    scene = Scene(size = (0.5e-6, 0.5e-6, 1.5e-6)) do s
+        add!(s, Sphere(Medium("glass"; eps_inf = 2.25); center = (0.2e-6, 0.25e-6, 0.7e-6), radius = 0.12e-6))
+        add!(s, Sphere(gold_drude(); center = (0.35e-6, 0.25e-6, 0.95e-6), radius = 0.08e-6))
+    end
+    model = MaxwellModel(scene; terms = (LinearMaxwell(), DispersivePoles()),
+        sources = (PlaneWavePulse(wavelength = 800e-9, duration = 5e-15, position = 0.4e-6, axis = :z, polarization = :x),),
+        boundaries = (CPML(thickness = 0.25e-6), Periodic(:x, :y)))
+    return discretize(model, YeeFDTD(dx = 25e-9, courant = 0.95, subpixel = AnisotropicSubpixel()); backend = BACKEND, verbose = false)
+end
+
 @testset "7. no allocations, type stability, package quality" begin
-    # step! allocates nothing, on small and large grids, in 1D and 3D.
-    for ws in (slab_line(4e-6), slab_line(400e-6), coupled_line(), spheres_3d(1), spheres_3d(3))
+    # step! allocates nothing, on small and large grids, in 1D and 3D, with smoothing too.
+    for ws in (slab_line(4e-6), slab_line(400e-6), coupled_line(), spheres_3d(1), spheres_3d(3), smoothed_3d())
         for _ in 1:20
             step!(ws)
         end
@@ -52,7 +64,7 @@ end
     end
 
     # No runtime dispatch and no possible method errors inside step!.
-    for ws in (slab_line(4e-6), coupled_line(), spheres_3d(1))
+    for ws in (slab_line(4e-6), coupled_line(), spheres_3d(1), smoothed_3d())
         @test_opt target_modules = (MagnetoPhotonic,) step!(ws)
         @test_call target_modules = (MagnetoPhotonic,) step!(ws)
     end

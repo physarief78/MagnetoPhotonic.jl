@@ -34,7 +34,13 @@ end
 
 describe(s) = ""
 describe(s::DispersivePolesState) = " ($(length(s.site_index)) sites, $(length(s.entry_medium)) entries)"
-describe(s::CPMLState) = " (" * join(("$(AXIS_NAMES[l.axis]): $(length(l.e_index)) node slices" for l in s.layers), ", ") * ")"
+function describe(s::LinearMaxwellState)
+    layers = ["$(AXIS_NAMES[a]) $(size(st.coeff, 2))" for (a, st) in enumerate(s.stretch_E) if size(st.coeff, 2) > 0]
+    parts = String[]
+    isempty(layers) || push!(parts, "CPML node slices: " * join(layers, ", "))
+    isempty(s.D) || push!(parts, "E = ε̃∞⁻¹ D at $(length(s.D)) sites")
+    return isempty(parts) ? "" : " (" * join(parts, "; ") * ")"
+end
 
 function describe_monitor(name, m::FluxSpectrum)
     return "$name: FluxSpectrum of the $(m.field_domain) field through $(AXIS_NAMES[m.axis]) = " *
@@ -60,11 +66,15 @@ function preflight(io::IO, ws::YeeWorkspace{N}, settings::YeeFDTD) where {N}
     backend = nameof(typeof(ws.backend))
     println(io, "MagnetoPhotonic ", pkgversion(@__MODULE__), " · YeeFDTD $(N)D · ", backend, " · ", ws.precision)
     println(io, "  grid      ", join((describe_axis(u, g.axes[a], AXIS_NAMES[a]) for a in 1:N), "; "))
-    ε_min = minimum(m.eps_inf for m in r.media)
+    limit, reason = stability_limit(r, ws.material)
     println(io, "  time step Δt = ", format_time(si(u, g.dt, Time())), " (courant ", settings.courant,
-            "); stable while courant ≤ √(min ε∞) = ", @sprintf("%.4f", sqrt(ε_min)))
+            "); stable while courant ≤ ", @sprintf("%.4f", limit), " (", reason, ")")
     media = join(("$(m.name): ε∞ $(m.eps_inf), $(length(m.poles)) pole$(length(m.poles) == 1 ? "" : "s")" for m in r.media), "; ")
     println(io, "  media     ", media, "; ", length(r.mixed_site), " mixed E sites")
+    t = ws.material.tensor
+    settings.subpixel isa AnisotropicSubpixel && println(io, "  subpixel  anisotropic: ",
+        t === nothing ? "no site with off-diagonal ε̃∞⁻¹" :
+        "$(ntensor(t)) sites with off-diagonal ε̃∞⁻¹, $(t.diagonal_sites) interface sites with a diagonal one")
     for (label, entries) in (("H step", ws.schedule.H), ("E step", ws.schedule.E), ("end step", ws.schedule.End))
         names = [ws.term_names[findfirst(s -> s === state, ws.states)] * describe(state) for (state, _) in entries]
         println(io, "  ", rpad(label, 9), " ", isempty(names) ? "—" : join(names, ", "))
@@ -82,7 +92,8 @@ function preflight(io::IO, ws::YeeWorkspace{N}, settings::YeeFDTD) where {N}
     println(io, "  monitors  ", isempty(monitors) ? "—" :
             join((describe_monitor(k, monitors[k]) for k in labels), "\n            "))
     field_bytes = sizeof(ws.E) + sizeof(ws.H)
-    material_bytes = sizeof(ws.material.class) + sizeof(ws.material.inv_eps)
+    material_bytes = sizeof(ws.material.class) + sizeof(ws.material.inv_eps) +
+                     (ws.material.tensor === nothing ? 0 : array_bytes(ws.material.tensor))
     term_bytes = sum(array_bytes, ws.states; init = 0)
     monitor_bytes = sum(array_bytes, Tuple(ws.monitors); init = 0)
     println(io, "  memory    fields ", format_bytes(field_bytes), ", ε∞ classes ", format_bytes(material_bytes),

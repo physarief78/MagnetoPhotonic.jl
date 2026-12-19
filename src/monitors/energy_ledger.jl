@@ -89,6 +89,7 @@ end
 
 function instantiate_monitor(m::EnergyLedger, grid::YeeGrid, ctx)
     box = m.box === nothing ? whole_grid(grid) : balance_box(grid, m.box...)
+    check_tensor_box(ctx.material.tensor, box, grid, ctx.units)
     reporting = Int[]
     for (i, (term, state)) in enumerate(zip(ctx.terms, ctx.states))
         if reports_energy(term)

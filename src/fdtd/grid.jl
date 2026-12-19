@@ -1,5 +1,27 @@
 """
-    YeeFDTD(; dx, courant = 0.99)
+    VolumeAverage()
+
+Each E site holds the volume average ⟨ε∞⟩ of the media in its box: exact for E along a
+flat interface, first order for E across an interface and at curved ones. The default.
+"""
+struct VolumeAverage end
+
+"""
+    AnisotropicSubpixel()
+
+Anisotropic subpixel smoothing (Farjadpour et al. 2006, Kottke et al. 2008). Where an
+interface between two non-dispersive media crosses the box of an E site, ε∞⁻¹ there becomes
+the tensor ⟨ε⁻¹⟩ n nᵀ + ⟨ε⟩⁻¹ (I − n nᵀ), with n the normal of the interface: the component
+across the interface sees the harmonic mean, the components along it the arithmetic mean.
+Its off-diagonal parts couple each component to the four nearest sites of the others, in a
+symmetric way that keeps the exact energy of the Yee scheme. This keeps the scheme second
+order at curved and oblique interfaces. Sites holding a dispersive medium keep the volume
+average, as in Meep.
+"""
+struct AnisotropicSubpixel end
+
+"""
+    YeeFDTD(; dx, courant = 0.99, subpixel = VolumeAverage())
 
 Yee finite differences. `dx` sets the cells (m): one spacing for every axis, a tuple with
 one spacing per axis, or, for a graded axis, a vector of node positions from 0 to the
@@ -8,13 +30,16 @@ scene size in place of its spacing: `dx = (2e-9, 2e-9, z_nodes)`. The time step 
     Δt = courant / (c₀ √(Σₐ 1/Δₐ²)),    Δₐ the smallest cell along axis a,
 
 so `courant = 1` is the stability limit in vacuum; in 1D it also makes propagation in
-vacuum exact. Media with ε∞ < 1 need courant ≤ √(min ε∞).
+vacuum exact. Media with ε∞ < 1 need courant ≤ √(min ε∞). `subpixel` chooses how ε∞ is
+averaged where interfaces cross cells: [`VolumeAverage`](@ref) or [`AnisotropicSubpixel`](@ref).
 """
-struct YeeFDTD{D}
+struct YeeFDTD{D,S}
     dx::D
     courant::Float64
+    subpixel::S
 end
-YeeFDTD(; dx, courant = 0.99) = YeeFDTD(spacing_si(dx), Float64(courant))
+YeeFDTD(; dx, courant = 0.99, subpixel::Union{VolumeAverage,AnisotropicSubpixel} = VolumeAverage()) =
+    YeeFDTD(spacing_si(dx), Float64(courant), subpixel)
 
 spacing_si(dx::Tuple) = map(spacing_si, dx)
 spacing_si(nodes::AbstractVector) = Float64[to_si(x, Length()) for x in nodes]

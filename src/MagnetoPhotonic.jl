@@ -19,11 +19,12 @@ export Scene, Scene1D, Slab, Box, Sphere, Cylinder, add!
 export MaxwellModel, LinearMaxwell, DispersivePoles, PlaneWavePulse, PointDipole
 export CPML, Periodic, MurBoundary
 export FluxSpectrum, FieldTrace, EnergyLedger
-export YeeFDTD, discretize, step!, solve!, results, fields, set_initial_field!
+export YeeFDTD, VolumeAverage, AnisotropicSubpixel
+export discretize, step!, solve!, results, fields, set_initial_field!
 
 # The protocol for writing new terms and monitors.
 public AbstractTerm, validate_term, instantiate_term, apply_term!, term_energetics
-public acts_on, clock, provides, needs, provided, Lagged, EveryStep, Every
+public acts_on, runs_at, clock, provides, needs, provided, Lagged, EveryStep, Every
 public refresh_term!, reports_energy, changes_inside, box_weight
 public HStep, EStep, EndStep, StepInfo
 public AbstractMonitor, validate_monitor, instantiate_monitor, sample!, result
@@ -44,6 +45,7 @@ include("model.jl")
 include("fdtd/grid.jl")
 include("fdtd/balance_box.jl")
 include("fdtd/raster.jl")
+include("fdtd/subpixel.jl")
 include("fdtd/workspace.jl")
 include("terms/linear_maxwell.jl")
 include("terms/dispersive_poles.jl")

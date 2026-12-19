@@ -90,6 +90,14 @@ The phases in which the term runs: some of `HStep()`, `EStep()`, `EndStep()`.
 acts_on(::AbstractTerm) = (EStep(),)
 
 """
+    runs_at(state, phase) -> Bool
+
+Whether the instantiated term has work in a phase that its term lists in `acts_on`. The
+schedule leaves it out of the phases where it has none. True by default.
+"""
+runs_at(state, phase) = true
+
+"""
     clock(term)
 
 How often the term runs: `EveryStep()` or `Every(n)`.

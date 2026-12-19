@@ -52,6 +52,28 @@ Stop 1.1 (Yee FDTD in 1D, 2D and 3D):
 - `solve!` stops with the place, step and time of the first value that is not finite; it checks
   every 1024 steps.
 
+Stop 1.2 (Yee FDTD fast, smoothed interfaces):
+
+- `YeeFDTD(; subpixel)` sets how interfaces are put on the grid: `VolumeAverage()` (the
+  default, as in stop 1.1) or `AnisotropicSubpixel()`. The latter gives each interface site
+  between two non-dispersive media ε̃∞⁻¹ = ⟨ε⁻¹⟩ n nᵀ + ⟨ε⟩⁻¹ (I − n nᵀ) (Kottke, Farjadpour
+  and Johnson 2008). Its off-diagonal parts couple the site to the four nearest sites of each
+  other component, with symmetric weights, so the discrete energy stays exact; D is stored at
+  those sites only. Sites with poles keep the volume average. Curved shapes then use the
+  fraction cut off by the tangent plane instead of 8 samples per axis. On a row of ε = 12
+  rods, E along the rods converges as dx² and E in their plane as dx^1.5, with errors 13 to
+  120 times smaller than `VolumeAverage` at 160 cells per period.
+- `discretize` refuses a courant number above the limit of the smoothed interfaces,
+  1/√λmax of ε̃∞⁻¹, and the preflight prints the limit.
+- `CPML` no longer has kernels of its own: `LinearMaxwell` stretches the derivatives inside
+  its curl sweep, in every medium. A step on v0.2.0's production mesh (4099 × 190 × 100,
+  Float32 fields) went from 80.1 to 55.1 ms. Each axis takes at most one `CPML`.
+- New protocol function `runs_at(state, phase)`: a state can drop out of a phase in which
+  its term may act but has nothing to do. `LinearMaxwell` acts at the end step only when
+  interfaces are smoothed.
+- `PointDipole` divides by the ε∞ of its site's class, which is the same value as before
+  under `VolumeAverage`.
+
 ## v0.3.0 - 2026-12-07
 
 - Fixed (changes results): the magneto-optic probe update. In v0.2.0 the diagonal pole state

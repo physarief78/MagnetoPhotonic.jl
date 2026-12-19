@@ -19,10 +19,10 @@ function discretize(model::MaxwellModel{<:Scene{N}}, settings::YeeFDTD; backend 
     for m in model.monitors
         validate_monitor(m, model, grid)
     end
-    raster = rasterize(scene, grid)
-    check_stability(raster, settings)
+    raster = rasterize(scene, grid; normals = settings.subpixel isa AnisotropicSubpixel)
     T = field_type(precision)
-    material = YeeMaterial(raster, backend, T)
+    material = YeeMaterial(raster, grid, backend, T, settings.subpixel)
+    check_stability(raster, material, settings)
     order = execution_order(model)
 
     ordered = [terms[i] for i in order]
@@ -54,11 +54,30 @@ end
 
 "The (state, clock) pairs of the terms that run in `phase`, in execution order."
 phase_entries(phase, terms, states) =
-    Tuple((states[j], clock(terms[j])) for j in eachindex(terms) if phase in acts_on(terms[j]))
+    Tuple((states[j], clock(terms[j])) for j in eachindex(terms) if phase in acts_on(terms[j]) && runs_at(states[j], phase))
 
-function check_stability(r::Raster, settings::YeeFDTD)
+"""
+    stability_limit(raster, material) -> (courant, reason)
+
+The largest stable courant number: √(min ε∞) over the media, and with smoothed interfaces
+also 1/√λmax of ε̃∞⁻¹ ([`tensor_spectrum`](@ref)), which must be positive definite.
+"""
+function stability_limit(r::Raster, material::YeeMaterial)
     ε_min = minimum(m.eps_inf for m in r.media)
-    settings.courant ≤ sqrt(ε_min) || throw(ArgumentError(
-        "courant = $(settings.courant) is unstable where ε∞ = $ε_min; use courant ≤ $(sqrt(ε_min))"))
+    limit, reason = sqrt(ε_min), "where ε∞ = $ε_min"
+    t = material.tensor
+    if t !== nothing
+        λmin, λmax = tensor_spectrum(t)
+        λmin > 0 || throw(ArgumentError("the smoothed ε∞ is not positive definite (smallest eigenvalue of " *
+                                        "ε̃∞⁻¹: $λmin); use subpixel = VolumeAverage()"))
+        1 / sqrt(λmax) < limit && ((limit, reason) = (1 / sqrt(λmax), "at the smoothed interfaces"))
+    end
+    return limit, reason
+end
+
+function check_stability(r::Raster, material::YeeMaterial, settings::YeeFDTD)
+    limit, reason = stability_limit(r, material)
+    settings.courant ≤ limit || throw(ArgumentError(
+        "courant = $(settings.courant) is unstable $reason; use courant ≤ $(floor(limit; digits = 4))"))
     return nothing
 end

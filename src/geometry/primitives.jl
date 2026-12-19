@@ -131,32 +131,36 @@ is_boxlike(::Shape) = false
 is_boxlike(::Union{Slab,Box}) = true
 
 """
-    coverage(shape, lo, hi) -> fraction
+    coverage(shape, lo, hi; plane = false) -> fraction
 
 The fraction of the box [lo, hi] inside the shape: exact for slabs and boxes, and for
 spheres and cylinders exact when the box is fully inside or outside, otherwise sampled on
-a grid of `COVERAGE_SAMPLES` points per axis.
+a grid of `COVERAGE_SAMPLES` points per axis, or with `plane = true` cut off by the tangent
+plane at the surface point nearest to the centre of the box ([`plane_fraction`](@ref)),
+which is second-order accurate in the size of the box.
 """
-coverage(s::Slab, lo, hi) = overlap(s.from, s.to, lo[s.axis], hi[s.axis]) / (hi[s.axis] - lo[s.axis])
-coverage(b::Box, lo, hi) = prod(overlap(b.lo[a], b.hi[a], lo[a], hi[a]) / (hi[a] - lo[a]) for a in eachindex(lo))
+coverage(s::Slab, lo, hi; plane = false) = overlap(s.from, s.to, lo[s.axis], hi[s.axis]) / (hi[s.axis] - lo[s.axis])
+coverage(b::Box, lo, hi; plane = false) = prod(overlap(b.lo[a], b.hi[a], lo[a], hi[a]) / (hi[a] - lo[a]) for a in eachindex(lo))
 
-function coverage(s::Sphere, lo, hi)
+function coverage(s::Sphere, lo, hi; plane = false)
     c, R² = s.center, s.radius^2
     nearest = sum(abs2(max(lo[a] - c[a], 0.0, c[a] - hi[a])) for a in eachindex(c))
     nearest ≥ R² && return 0.0
     farthest = sum(max(abs2(lo[a] - c[a]), abs2(hi[a] - c[a])) for a in eachindex(c))
     farthest ≤ R² && return 1.0
     length(c) == 1 && return overlap(c[1] - s.radius, c[1] + s.radius, lo[1], hi[1]) / (hi[1] - lo[1])
-    return sampled_fraction(p -> is_inside(s, p), lo, hi)
+    plane || return sampled_fraction(p -> is_inside(s, p), lo, hi)
+    d, n = surface_normal(s, (lo .+ hi) ./ 2)
+    return plane_fraction(n, -d, (hi .- lo) ./ 2)
 end
 
-function coverage(c::Cylinder, lo, hi)
+function coverage(c::Cylinder, lo, hi; plane = false)
     a = c.axis
     along = overlap(c.center[a] - c.height / 2, c.center[a] + c.height / 2, lo[a], hi[a]) / (hi[a] - lo[a])
     along == 0 && return 0.0
     disk = Sphere{2}(c.medium, Tuple(c.center[b] for b in 1:3 if b != a), c.radius)
     lo2, hi2 = Tuple(lo[b] for b in 1:3 if b != a), Tuple(hi[b] for b in 1:3 if b != a)
-    return along * coverage(disk, lo2, hi2)
+    return along * coverage(disk, lo2, hi2; plane)
 end
 
 "Points per axis when a fraction is sampled."
@@ -170,6 +174,86 @@ function sampled_fraction(inside, lo::NTuple{N}, hi::NTuple{N}; samples = COVERA
         count += inside(p)
     end
     return count / samples^N
+end
+
+# ---------------------------------------------------------------------------------------
+# Distance to the surface and the fraction cut off by a plane, for the anisotropic subpixel
+# smoothing (`AnisotropicSubpixel`).
+
+"""
+    surface_normal(shape, p) -> (d, n)
+
+The signed distance `d` (m) from the point `p` (an N-tuple) to the surface of the shape,
+negative inside, and the outward unit normal `n` (an N-tuple) at the nearest point of the
+surface.
+"""
+function surface_normal(s::Slab, p::NTuple{N}) where {N}
+    a = s.axis
+    mid, half = (s.from + s.to) / 2, (s.to - s.from) / 2
+    side = p[a] ≥ mid ? 1.0 : -1.0
+    return abs(p[a] - mid) - half, ntuple(b -> b == a ? side : 0.0, N)
+end
+
+function surface_normal(b::Box{N}, p::NTuple{N}) where {N}
+    c, h = (b.lo .+ b.hi) ./ 2, (b.hi .- b.lo) ./ 2
+    side = map(x -> x ≥ 0 ? 1.0 : -1.0, p .- c)
+    q = abs.(p .- c) .- h
+    if any(>(0), q)                                # outside: towards the nearest point
+        v = max.(q, 0.0)
+        d = sqrt(sum(abs2, v))
+        return d, side .* v ./ d
+    end
+    a = argmax(q)                                  # inside: the nearest face
+    return q[a], ntuple(k -> k == a ? side[k] : 0.0, N)
+end
+
+function surface_normal(s::Sphere{N}, p::NTuple{N}) where {N}
+    r = p .- s.center
+    ρ = sqrt(sum(abs2, r))
+    ρ == 0 && return -s.radius, ntuple(k -> k == 1 ? 1.0 : 0.0, N)
+    return ρ - s.radius, r ./ ρ
+end
+
+function surface_normal(c::Cylinder, p::NTuple{3})
+    a = c.axis
+    r = ntuple(k -> k == a ? 0.0 : p[k] - c.center[k], 3)
+    ρ = sqrt(sum(abs2, r))
+    radial = ρ > 0 ? r ./ ρ : ntuple(k -> k == mod1(a + 1, 3) ? 1.0 : 0.0, 3)
+    along = ntuple(k -> k == a ? (p[a] ≥ c.center[a] ? 1.0 : -1.0) : 0.0, 3)
+    qr, qz = ρ - c.radius, abs(p[a] - c.center[a]) - c.height / 2
+    if qr > 0 || qz > 0
+        vr, vz = max(qr, 0.0), max(qz, 0.0)
+        d = hypot(vr, vz)
+        return d, (vr .* radial .+ vz .* along) ./ d
+    end
+    return qr ≥ qz ? (qr, radial) : (qz, along)
+end
+
+"""
+    plane_fraction(n, s, h) -> fraction
+
+The fraction of the box with half widths `h`, centred at the origin, on the side n·x ≤ s of
+a plane. With wₐ = |nₐ hₐ| it is the distribution function of Σ wₐ Uₐ for Uₐ uniform on
+[−1, 1]: the sum over the 2ᴹ sign choices σ of (Π σₐ) max(s + Σ σₐ wₐ, 0)ᴹ / (M! 2ᴹ Π wₐ).
+Components with wₐ below 10⁻⁵ of the largest barely tilt the plane and are left out.
+"""
+function plane_fraction(n::NTuple{N}, s, h::NTuple{N}) where {N}
+    w = map((nₐ, hₐ) -> abs(nₐ * hₐ), n, h)
+    big = maximum(w)
+    big == 0 && return s ≥ 0 ? 1.0 : 0.0
+    used = [x for x in w if x > 1e-5 * big]
+    M = length(used)
+    total = 0.0
+    for bits in 0:(2^M - 1)
+        sign, shift = 1.0, Float64(s)
+        for (k, wₖ) in enumerate(used)
+            σ = isodd(bits >> (k - 1)) ? -1.0 : 1.0
+            sign *= σ
+            shift += σ * wₖ
+        end
+        total += sign * max(shift, 0.0)^M
+    end
+    return clamp(total / (factorial(M) * 2^M * prod(used)), 0.0, 1.0)
 end
 
 # ---------------------------------------------------------------------------------------

@@ -72,7 +72,7 @@ function instantiate_term(d::PointDipole, grid::YeeGrid{N}, ctx) where {N}
     # A moment per unit length or area in 2D or 1D: one m less per absent axis.
     p = internal(u, d.moment, DipoleMoment()) * unit_scale(u, Length())^(3 - N)
     Tacc = accum_type(ctx.precision)
-    return PointDipoleState(site, p / V, V, 1 / site_eps_inf(ctx.raster, site),
+    return PointDipoleState(site, p / V, V, 1 / site_class_eps(ctx.material, site),
                             2π / internal(u, d.wavelength, Length()), internal(u, d.duration, Time()) / (2 * sqrt(log(2))),
                             internal(u, d.delay, Time()), device_zeros(backend, Tacc, 1), device_zeros(backend, Tacc, 1),
                             copy_site!(backend), add_at!(backend), dipole_injection!(backend))

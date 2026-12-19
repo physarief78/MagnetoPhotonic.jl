@@ -8,6 +8,10 @@ its box, holds several media with their volume fractions: exact for slabs and bo
 sampled for curved shapes. Media are numbered in the order of their names, so the raster
 does not depend on the order in which disjoint shapes were added.
 
+For the anisotropic smoothing a mixed site of two media also holds the normal of the
+interface and the fraction of the first medium (by id) on its side ([`interface_plane`](@ref));
+the normal is zero where the box holds more media or the interface has no clear direction.
+
 Sites are linear indices into the E arrays of size `(Nx, Ny, Nz, 3)`.
 """
 struct Raster
@@ -17,6 +21,8 @@ struct Raster
     mixed_first::Vector{Int}      # fractions of mixed site m: mixed_first[m]:mixed_first[m+1]-1
     mixed_id::Vector{UInt8}
     mixed_fill::Vector{Float64}
+    mixed_normal::Vector{NTuple{3,Float64}}   # interface normal of each mixed site (if asked)
+    mixed_plane_fill::Vector{Float64}         # fraction of its first medium (if asked)
 end
 
 "Fractions below this are rounding slivers where an interface meets a cell boundary."
@@ -33,9 +39,6 @@ function site_fills(r::Raster, s::Integer)
     m = searchsortedfirst(r.mixed_site, s)
     return [(r.mixed_id[e], r.mixed_fill[e]) for e in r.mixed_first[m]:r.mixed_first[m + 1]-1]
 end
-
-"Fraction-weighted ε∞ of site `s`: exact for E along an interface, first order across it."
-site_eps_inf(r::Raster, s::Integer) = sum(f * r.media[id].eps_inf for (id, f) in site_fills(r, s))
 
 "Bounds (m) of the averaging intervals of the sites along one axis."
 function site_intervals(ax::YeeAxis, at_half::Bool)
@@ -65,13 +68,14 @@ end
 full_index(J::CartesianIndex{N}) where {N} = (Tuple(J)..., ntuple(_ -> 1, 3 - N)...)
 
 """
-    rasterize(scene, grid) -> Raster
+    rasterize(scene, grid; normals = false) -> Raster
 
 Paint the scene onto the E sites, shape by shape in the order they were added. A shape
 that fully covers a site's box replaces what was there; one that covers part of it is
-kept in a list, and the fractions of those sites are worked out at the end.
+kept in a list, and the fractions of those sites are worked out at the end, with the
+interface normals when `normals` is true.
 """
-function rasterize(scene::Scene{N}, grid::YeeGrid{N}) where {N}
+function rasterize(scene::Scene{N}, grid::YeeGrid{N}; normals::Bool = false) where {N}
     sizes = ntuple(a -> scene.size[a], N)
     margin = maximum(maximum(ax.nodes_si[2:end] .- ax.nodes_si[1:end-1]) for ax in grid.axes[1:N])
     painted = reduce(vcat, (images(s, sizes, periodic_axes(grid)[1:N], margin) for s in scene.shapes); init = Shape[])
@@ -83,14 +87,15 @@ function rasterize(scene::Scene{N}, grid::YeeGrid{N}) where {N}
     partial = Dict{Int,Vector{Tuple{Int,Float64}}}()
     listed = falses(size(pure))
     sites = LinearIndices(pure)
+    boxes = [ntuple(a -> site_intervals(grid.axes[a], a == c), N) for c in 1:3]
     for c in 1:3
-        intervals = ntuple(a -> site_intervals(grid.axes[a], a == c), N)
+        intervals = boxes[c]
         for (k, shape) in enumerate(painted)
             ranges = shape_ranges(shape, intervals)
             for J in CartesianIndices(ranges)
                 lo = ntuple(a -> intervals[a][1][J[a]], N)
                 hi = ntuple(a -> intervals[a][2][J[a]], N)
-                f = coverage(shape, lo, hi)
+                f = coverage(shape, lo, hi; plane = normals)
                 f ≤ SLIVER && continue
                 s = sites[full_index(J)..., c]
                 if f ≥ 1 - SLIVER                     # covered: earlier shapes no longer matter
@@ -105,11 +110,22 @@ function rasterize(scene::Scene{N}, grid::YeeGrid{N}) where {N}
     end
 
     mixed_site, mixed_first, mixed_id, mixed_fill = Int[], Int[1], UInt8[], Float64[]
+    mixed_normal, mixed_plane_fill = NTuple{3,Float64}[], Float64[]
+    place = CartesianIndices(pure)
     for s in sort!(collect(keys(partial)))
-        fills = site_mixture(partial[s], pure[s], painted, id, grid, s, Val(N))
+        I = place[s]
+        lo = ntuple(a -> boxes[I[4]][a][1][I[a]], N)
+        hi = ntuple(a -> boxes[I[4]][a][2][I[a]], N)
+        list = partial[s]
+        fills = site_mixture(list, pure[s], painted, id, lo, hi)
         if length(fills) == 1
             pure[s] = first(fills)[1]
         else
+            if normals
+                n, f = interface_plane(list, pure[s], painted, id, fills, lo, hi)
+                push!(mixed_normal, n)
+                push!(mixed_plane_fill, f)
+            end
             pure[s] = 0
             push!(mixed_site, s)
             for (m, f) in fills
@@ -119,7 +135,7 @@ function rasterize(scene::Scene{N}, grid::YeeGrid{N}) where {N}
             push!(mixed_first, length(mixed_id) + 1)
         end
     end
-    return Raster(media, pure, mixed_site, mixed_first, mixed_id, mixed_fill)
+    return Raster(media, pure, mixed_site, mixed_first, mixed_id, mixed_fill, mixed_normal, mixed_plane_fill)
 end
 
 "All media of the scene ordered by name; two different media with one name are an error."
@@ -133,47 +149,94 @@ function media_by_name(scene::Scene)
 end
 
 """
-    site_mixture(list, base, shapes, id, grid, s, Val(N)) -> fills
+    site_mixture(list, base, shapes, id, lo, hi) -> fills
 
-The (medium id, fraction) pairs of a site that the shapes in `list` cover in part, over a
-base medium that fills the rest. One shape: its fraction is exact. Several: the box is cut
-at the faces of slabs and boxes (exact), or sampled when a curved shape is among them.
+The (medium id, fraction) pairs of the site box [lo, hi] that the shapes in `list`, as
+(shape, covered fraction) pairs, cover in part, over a base medium that fills the rest.
+One shape: its fraction is exact. Several: see [`box_mixture`](@ref).
 """
-function site_mixture(list, base, shapes, id, grid, s, ::Val{N}) where {N}
-    fills = Dict{UInt8,Float64}()
-    add!(m, f) = (fills[m] = get(fills, m, 0.0) + f)
-    if length(list) == 1
-        k, f = only(list)
-        add!(base, 1 - f)
-        add!(id[shapes[k].medium.name], f)
+function site_mixture(list, base, shapes, id, lo, hi)
+    length(list) == 1 || return box_mixture([shapes[k] for (k, _) in list], base, id, lo, hi)
+    k, f = only(list)
+    fills = [(UInt8(base), 1 - f), (id[shapes[k].medium.name], f)]
+    return normalized_fills(fills)
+end
+
+"""
+    box_mixture(here, base, id, lo, hi) -> fills
+
+The (medium id, fraction) pairs of the box [lo, hi] where the shapes `here`, in painting
+order, cover parts of a base medium: the box is cut at the faces of slabs and boxes
+(exact), or sampled when a curved shape is among them.
+"""
+function box_mixture(here, base, id, lo::NTuple{N}, hi::NTuple{N}) where {N}
+    fills = Tuple{UInt8,Float64}[]
+    top(p) = (j = findlast(sh -> is_inside(sh, p), here); j === nothing ? base : id[here[j].medium.name])
+    volume = prod(hi .- lo)
+    if all(is_boxlike, here)
+        cuts = ntuple(N) do a
+            faces = [x for sh in here for x in (bounds(sh, Val(N))[1][a], bounds(sh, Val(N))[2][a]) if lo[a] < x < hi[a]]
+            sort!(unique!([lo[a]; faces; hi[a]]))
+        end
+        for J in CartesianIndices(ntuple(a -> length(cuts[a]) - 1, N))
+            a0 = ntuple(a -> cuts[a][J[a]], N)
+            a1 = ntuple(a -> cuts[a][J[a] + 1], N)
+            push!(fills, (top((a0 .+ a1) ./ 2), prod(a1 .- a0) / volume))
+        end
     else
-        I = CartesianIndices((array_size(grid)..., 3))[s]
-        c = I[4]
-        lo = ntuple(a -> site_intervals(grid.axes[a], a == c)[1][I[a]], N)
-        hi = ntuple(a -> site_intervals(grid.axes[a], a == c)[2][I[a]], N)
-        here = [shapes[k] for (k, _) in list]
-        top(p) = (j = findlast(sh -> is_inside(sh, p), here); j === nothing ? base : id[here[j].medium.name])
-        volume = prod(hi .- lo)
-        if all(is_boxlike, here)
-            cuts = ntuple(N) do a
-                faces = [x for sh in here for x in (bounds(sh, Val(N))[1][a], bounds(sh, Val(N))[2][a]) if lo[a] < x < hi[a]]
-                sort!(unique!([lo[a]; faces; hi[a]]))
-            end
-            for J in CartesianIndices(ntuple(a -> length(cuts[a]) - 1, N))
-                a0 = ntuple(a -> cuts[a][J[a]], N)
-                a1 = ntuple(a -> cuts[a][J[a] + 1], N)
-                add!(top((a0 .+ a1) ./ 2), prod(a1 .- a0) / volume)
-            end
-        else
-            n = COVERAGE_SAMPLES
-            for J in CartesianIndices(ntuple(_ -> n, N))
-                add!(top(ntuple(a -> lo[a] + (J[a] - 0.5) / n * (hi[a] - lo[a]), N)), 1 / n^N)
-            end
+        n = COVERAGE_SAMPLES
+        for J in CartesianIndices(ntuple(_ -> n, N))
+            push!(fills, (top(ntuple(a -> lo[a] + (J[a] - 0.5) / n * (hi[a] - lo[a]), N)), 1 / n^N))
         end
     end
-    kept = sort!([(m, f) for (m, f) in fills if f > SLIVER])
+    return normalized_fills(fills)
+end
+
+"Merge (id, fraction) pairs by id, drop slivers, order by id and make the fractions sum to 1."
+function normalized_fills(pairs)
+    merged = Dict{UInt8,Float64}()
+    for (m, f) in pairs
+        merged[m] = get(merged, m, 0.0) + f
+    end
+    kept = sort!([(m, f) for (m, f) in merged if f > SLIVER])
     total = sum(last, kept)
     return [(m, f / total) for (m, f) in kept]
+end
+
+fraction_of(m, fills) = sum((f for (id, f) in fills if id == m); init = 0.0)
+pad3(v::NTuple{N}) where {N} = ntuple(k -> k ≤ N ? Float64(v[k]) : 0.0, 3)
+
+"""
+    interface_plane(list, base, shapes, id, fills, lo, hi) -> (normal, fraction)
+
+For a site box [lo, hi] that holds two media, the unit normal of the interface between
+them and the fraction of the first medium (by id). When one shape cuts the box, the normal
+comes from its distance function at the centre of the box, and the fraction is the one
+painted (exact for slabs and boxes, from the tangent plane for curved shapes, see
+[`coverage`](@ref)). When several shapes cut the box, the normal follows the change of the
+first medium's fraction across the box. The normal is zero when the box holds more than
+two media or that change vanishes.
+"""
+function interface_plane(list, base, shapes, id, fills, lo::NTuple{N}, hi::NTuple{N}) where {N}
+    none = ((0.0, 0.0, 0.0), 0.0)
+    length(fills) == 2 || return none
+    m₁ = fills[1][1]
+    centre = (lo .+ hi) ./ 2
+    if length(list) == 1                         # f is exact, or a tangent-plane fraction
+        k, f = only(list)
+        shape = shapes[k]
+        _, n = surface_normal(shape, centre)
+        return pad3(n), id[shape.medium.name] == m₁ ? f : 1 - f
+    end
+    here = [shapes[k] for (k, _) in list]
+    g = ntuple(N) do a
+        lower = box_mixture(here, base, id, lo, Base.setindex(hi, centre[a], a))
+        upper = box_mixture(here, base, id, Base.setindex(lo, centre[a], a), hi)
+        fraction_of(m₁, upper) - fraction_of(m₁, lower)
+    end
+    size = sqrt(sum(abs2, g))
+    size > 1e-9 || return none
+    return pad3(g ./ size), fills[1][2]
 end
 
 """
@@ -182,15 +245,18 @@ end
 The instantaneous permittivity on the grid, as the workspace holds it: the ε∞ class of
 every E site on the device, and 1/ε∞ of every class (field type, on the device) and ε∞
 (Float64, on the host). Classes 1 to the number of media are the pure media; the others
-are the distinct averages of mixed sites.
+are the distinct averages of mixed sites. With [`AnisotropicSubpixel`](@ref), `tensor` is
+the [`SubpixelTensor`](@ref) of the sites where ε̃∞⁻¹ couples components; otherwise `nothing`.
 """
-struct YeeMaterial{C,A}
+struct YeeMaterial{C,A,Te}
     class::C
     inv_eps::A
     eps_inf::Vector{Float64}
+    tensor::Te
 end
 
-function YeeMaterial(r::Raster, backend, ::Type{T}) where {T}
+"The volume average ⟨ε∞⟩ at every site: [`VolumeAverage`](@ref)."
+function YeeMaterial(r::Raster, grid::YeeGrid, backend, ::Type{T}, ::VolumeAverage) where {T}
     eps = [m.eps_inf for m in r.media]
     index = Dict{Float64,Int}()
     mixed_class = map(eachindex(r.mixed_site)) do m
@@ -205,5 +271,8 @@ function YeeMaterial(r::Raster, backend, ::Type{T}) where {T}
     for (m, s) in enumerate(r.mixed_site)
         class[s] = mixed_class[m]
     end
-    return YeeMaterial(to_device(backend, class), to_device(backend, T.(1 ./ eps)), eps)
+    return YeeMaterial(to_device(backend, class), to_device(backend, T.(1 ./ eps)), eps, nothing)
 end
+
+"ε∞ that the curl update uses at the E site `s` (its class, read from the device)."
+site_class_eps(m::YeeMaterial, s::Integer) = m.eps_inf[Int(only(Array(view(m.class, s:s))))]

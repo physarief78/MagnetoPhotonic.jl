@@ -18,6 +18,7 @@ include("toy_electron_heat.jl")
     include("ledger.jl")        # checks 4 and 1.1-C: energy ledgers in 1D and 3D
     include("cpml.jl")          # check 1.1-E: absorbing layers
     include("open_ledger.jl")   # check 1.1-F: energy ledgers of boxes in open domains
+    include("subpixel.jl")      # check 1.2-A: anisotropic subpixel smoothing
     include("precision.jl")     # check 5: mixed precision
     include("unitful.jl")       # check 6: Unitful inputs
     ON_CUDA || include("quality.jl")   # check 7: allocations, JET, Aqua (CPU only)

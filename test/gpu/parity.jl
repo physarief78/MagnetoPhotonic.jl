@@ -63,6 +63,22 @@ function sphere_cell(backend)
     return ws, 40e-15
 end
 
+"Glass and gold spheres with smoothed interfaces under a plane wave, with CPML along z."
+function smoothed_cell(backend)
+    scene = Scene(size = (0.5e-6, 0.5e-6, 1.5e-6)) do s
+        add!(s, Sphere(Medium("glass"; eps_inf = 2.25); center = (0.2e-6, 0.25e-6, 0.7e-6), radius = 0.12e-6))
+        add!(s, Sphere(gold_drude(); center = (0.35e-6, 0.25e-6, 0.95e-6), radius = 0.08e-6))
+    end
+    model = MaxwellModel(scene; terms = (LinearMaxwell(), DispersivePoles()),
+        sources = (PlaneWavePulse(wavelength = 800e-9, duration = 5e-15, position = 0.4e-6, axis = :z, polarization = :x,
+                                  amplitude = 1e9),),
+        boundaries = (CPML(thickness = 0.25e-6), Periodic(:x, :y)),
+        monitors = (t = FluxSpectrum(position = 1.2e-6, wavelengths = [650e-9, 800e-9], axis = :z),
+                    probe = FieldTrace(position = (0.2e-6, 0.25e-6, 0.85e-6), component = :Ex)))
+    ws = discretize(model, YeeFDTD(dx = 25e-9, courant = 0.95, subpixel = AnisotropicSubpixel()); backend, verbose = false)
+    return ws, 30e-15
+end
+
 "Largest difference of two arrays relative to the largest entry of the first."
 relative(a, b) = maximum(abs.(a .- b)) / maximum(abs, a)
 
@@ -77,7 +93,7 @@ function result_difference(r1, r2)
 end
 
 @testset "CPU and CUDA agree in Float64" begin
-    for build in (heated_line, dipole_plane, sphere_cell)
+    for build in (heated_line, dipole_plane, sphere_cell, smoothed_cell)
         cpu, tstop = build(MP.KernelAbstractions.CPU())
         gpu, _ = build(CUDABackend())
         r_cpu, r_gpu = solve!(cpu; tstop), solve!(gpu; tstop)
