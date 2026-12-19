@@ -4,12 +4,14 @@
 
 Put `model` on a Yee grid: build the grid, check every term and monitor, paint the scene
 onto the grid, order the terms by their couplings, instantiate them in internal units on
-`backend`, and print a preflight summary (`verbose = false` silences it). Nothing runs
-yet; see [`step!`](@ref) and [`solve!`](@ref).
+`backend`, and print a preflight summary (`verbose = false` silences it). It warns when
+the arrays take more than 95 % of the memory the device had free. Nothing runs yet; see
+[`step!`](@ref) and [`solve!`](@ref).
 """
 function discretize(model::MaxwellModel{<:Scene{N}}, settings::YeeFDTD; backend = CPU(),
                     precision::PrecisionPolicy = Float64Precision(), units::OpticalUnits = OpticalUnits(),
                     verbose::Bool = true) where {N}
+    free = free_memory(backend)           # before anything is put on the device
     scene = model.scene
     grid = yee_grid(scene, settings, units, periodic_axes(model, Val(N)))
     terms = all_terms(model)
@@ -48,7 +50,8 @@ function discretize(model::MaxwellModel{<:Scene{N}}, settings::YeeFDTD; backend 
     ws = YeeWorkspace(model, grid, raster, material, units, precision, backend,
                       device_zeros(backend, T, sizes...), device_zeros(backend, T, sizes...),
                       Tuple(states), [term_name(t) for t in ordered], schedule, monitors, coupling, 0, 0.0)
-    verbose && preflight(stdout, ws, settings)
+    verbose && preflight(stdout, ws, settings, free)
+    warn_memory(ws, free)
     return ws
 end
 

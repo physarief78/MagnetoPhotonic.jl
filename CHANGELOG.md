@@ -73,6 +73,11 @@ Stop 1.2 (Yee FDTD fast, smoothed interfaces):
   interfaces are smoothed.
 - `PointDipole` divides by the ε∞ of its site's class, which is the same value as before
   under `VolumeAverage`.
+- `discretize` warns when the arrays take more than 95 % of the memory the device had free
+  (the backend needs memory too). On Windows the driver puts memory that does not fit in
+  system memory instead of failing, and the steps run much slower. The free memory comes
+  from a new CUDA extension (CUDA.jl 6, a weak dependency); the preflight prints it, and
+  its memory line now also counts arrays held in tuples.
 
 ## v0.3.0 - 2026-12-07
 

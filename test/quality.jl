@@ -54,13 +54,23 @@ function smoothed_3d()
     return discretize(model, YeeFDTD(dx = 25e-9, courant = 0.95, subpixel = AnisotropicSubpixel()); backend = BACKEND, verbose = false)
 end
 
+"""
+    step_allocation(ws) -> bytes
+
+The fewest bytes that one of five `step!(ws)` allocates. `@allocated` counts all tasks, and
+a background task may allocate during a step: Revise, which JET loads, polls for a REPL in
+its first second. The minimum, as BenchmarkTools reports allocations, leaves that out; an
+allocation in every step still shows.
+"""
+step_allocation(ws) = minimum(_ -> @allocated(step!(ws)), 1:5)
+
 @testset "7. no allocations, type stability, package quality" begin
     # step! allocates nothing, on small and large grids, in 1D and 3D, with smoothing too.
     for ws in (slab_line(4e-6), slab_line(400e-6), coupled_line(), spheres_3d(1), spheres_3d(3), smoothed_3d())
         for _ in 1:20
             step!(ws)
         end
-        @test (@allocated step!(ws)) == 0
+        @test step_allocation(ws) == 0
     end
 
     # No runtime dispatch and no possible method errors inside step!.

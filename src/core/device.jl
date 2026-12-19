@@ -7,6 +7,14 @@ function to_device(backend, x::AbstractArray)
     return y
 end
 
+"""
+    free_memory(backend) -> bytes or nothing
+
+Memory free on the device of `backend`, or `nothing` where it is not known, as on the CPU.
+The CUDA extension gives it for `CUDABackend`.
+"""
+free_memory(backend) = nothing
+
 "Zero-initialized array of type `T` on `backend`."
 device_zeros(backend, ::Type{T}, dims...) where {T} = KernelAbstractions.zeros(backend, T, dims...)
 

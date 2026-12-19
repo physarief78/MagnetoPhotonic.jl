@@ -14,9 +14,14 @@ interface between two non-dispersive media crosses the box of an E site, ε∞�
 the tensor ⟨ε⁻¹⟩ n nᵀ + ⟨ε⟩⁻¹ (I − n nᵀ), with n the normal of the interface: the component
 across the interface sees the harmonic mean, the components along it the arithmetic mean.
 Its off-diagonal parts couple each component to the four nearest sites of the others, in a
-symmetric way that keeps the exact energy of the Yee scheme. This keeps the scheme second
-order at curved and oblique interfaces. Sites holding a dispersive medium keep the volume
-average, as in Meep.
+symmetric way that keeps the exact energy of the Yee scheme. Sites holding a dispersive
+medium keep the volume average, as in Meep.
+
+On a row of rods with ε = 12, E along the rods (TM) converges as dx² and E in their plane
+(TE) as dx^1.5, with errors 13 to 120 times smaller than with [`VolumeAverage`](@ref). At a
+flat face along the grid the tensor is diagonal, so no components are coupled there.
+Recommended for dielectric waveguides and resonators. `VolumeAverage` stays the default,
+since switching changes the results of existing scripts.
 """
 struct AnisotropicSubpixel end
 

@@ -68,6 +68,19 @@ MP.needs(::EagerSource) = (:absorbed_power,)
     summary = String(take!(io))
     @test occursin("DispersivePoles (", summary) && occursin(":hot_damping from ToyElectronHeat", summary)
 
+    # Memory: arrays in tuples count, the summary shows the free memory of the device, and a
+    # workspace above 95 % of it warns. The CPU reports no free memory.
+    @test MP.array_bytes((; c = (zeros(10), zeros(Float32, 5)))) == 100
+    needed = sum(MP.workspace_bytes(ws))
+    MP.preflight(io, ws, YeeFDTD(dx = 5e-9), 2^30)
+    @test occursin("1.00 GiB was free on the device", String(take!(io)))
+    @test_logs (:warn, r"system memory") MP.warn_memory(ws, needed - 1)
+    @test_logs (:warn, r"system memory") MP.warn_memory(ws, round(Int, 1.04needed))
+    @test_logs MP.warn_memory(ws, round(Int, 1.06needed))
+    @test_logs MP.warn_memory(ws, nothing)
+    free = MP.free_memory(BACKEND)
+    @test ON_CUDA ? free > needed : free === nothing
+
     # A value that is not finite stops the run with its place and time.
     blown = discretize(MaxwellModel(square; terms = (LinearMaxwell(),), boundaries = (Periodic(:x, :y),)),
                        YeeFDTD(dx = 20e-9); backend = BACKEND, verbose = false)

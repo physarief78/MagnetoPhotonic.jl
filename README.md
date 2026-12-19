@@ -4,7 +4,7 @@
 > v0.3.0, which stays on `main`. So far this branch holds stops 1.1 and 1.2: one Yee FDTD
 > solver for 1D, 2D and 3D on uniform or graded grids, built on the term protocol. Slabs,
 > boxes, spheres and cylinders are averaged onto the grid, or smoothed at interfaces with an
-> anisotropic ε̃ (`AnisotropicSubpixel`); media have Drude and Lorentz poles;
+> anisotropic ε̃ (`AnisotropicSubpixel`, recommended for dielectric waveguides and resonators); media have Drude and Lorentz poles;
 > boundaries are CPML, periodic, perfectly conducting walls or (1D) Mur; sources are a
 > plane-wave pulse and a point dipole; monitors record flux spectra, field traces and the
 > energy balance of any box, closed or open. Inputs are SI or Unitful, in Float64 or mixed
