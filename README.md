@@ -1,5 +1,11 @@
 # MagnetoPhotonic.jl
 
+> **Branch `v1-dev`: the v1.0 rewrite, in progress.** The rest of this README describes
+> v0.3.0, which stays on `main`. So far this branch holds the stop-0.2 skeleton: a 1D Yee
+> solver built on the term protocol, Drude and Lorentz media, a plane-wave pulse, Mur
+> boundaries, flux and energy monitors, SI or Unitful inputs, and Float64 or mixed
+> precision. Start with `examples/drude_slab_1d.jl`; the checks are in `test/`.
+
 A Julia package for **magneto-photonic time-domain electromagnetics**: a general,
 Meep-like **1-D / 2-D / 3-D FDTD** engine *coupled* to a tunable, **dynamical magneto-optic**
 material model — four-temperature electron–lattice–spin dynamics + two-sublattice

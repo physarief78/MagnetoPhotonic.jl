@@ -1,0 +1,64 @@
+# Shared media, models and helpers for the tests.
+
+const c0 = 299_792_458.0
+
+"Gold's Drude part (Vial and Laroche, Appl. Phys. B 93, 139 (2008))."
+gold_drude() = Medium("Au, Drude part"; eps_inf = 1.1431,
+                      poles = (Drude(omega_p = 1.3202e16, gamma = 1.0805e14),))
+
+"A silver-like test medium with one Drude and one Lorentz pole."
+silver_like() = Medium("Ag-like"; eps_inf = 3.7,
+                       poles = (Drude(omega_p = 1.39e16, gamma = 2.7e13),
+                                Lorentz(delta_eps = 1.2, omega_0 = 7.0e15, gamma = 5.0e14)))
+
+"""
+    slab_setup(scene; wavelengths, amplitude = 1.0)
+
+A 4 µm line with a pulse entering at 1 µm, flux monitors at 0.8 µm (reflected) and
+3.2 µm (transmitted), and absorbing ends.
+"""
+function slab_setup(scene; wavelengths = [650e-9, 800e-9, 950e-9], amplitude = 1.0)
+    return MaxwellModel(scene;
+        terms = (LinearMaxwell(), DispersivePoles()),
+        sources = (PlaneWavePulse(wavelength = 800e-9, duration = 5e-15, position = 1e-6; amplitude),),
+        boundaries = (MurBoundary(),),
+        monitors = (reflected = FluxSpectrum(position = 0.8e-6, wavelengths = wavelengths, field_domain = :scattered),
+                    transmitted = FluxSpectrum(position = 3.2e-6, wavelengths = wavelengths)))
+end
+
+"""
+    slab_errors(medium, dx; offsets, d = 20e-9, wavelengths) -> errors
+
+The largest error of the reflectance and transmittance of a slab of thickness `d`,
+against the exact solution, for each offset φ in `offsets`: the slab starts at
+2 µm + φ dx, so both faces sit the same fraction φ of a cell past a node. Fluxes are
+normalized by a run without the slab.
+"""
+function slab_errors(medium, dx; offsets, d = 20e-9, wavelengths = [650e-9, 800e-9, 950e-9])
+    settings = YeeFDTD(; dx, courant = 1.0)
+    simulate(scene) = solve!(discretize(slab_setup(scene; wavelengths), settings; verbose = false); tstop = 100e-15)
+    incident = simulate(Scene1D(length = 4e-6)).transmitted.flux
+    exact = [slab_rt(permittivity(medium, 2π * c0 / λ), d, λ) for λ in wavelengths]
+    return map(offsets) do φ
+        from = 2e-6 + φ * dx
+        res = simulate(Scene1D(length = 4e-6) do s
+            add!(s, Slab(medium; from, to = from + d))
+        end)
+        R = -res.reflected.flux ./ incident
+        T = res.transmitted.flux ./ incident
+        max(maximum(abs.(R .- first.(exact))), maximum(abs.(T .- last.(exact))))
+    end
+end
+
+"The state of the first term of type `T` in a workspace."
+state_of(ws, ::Type{T}) where {T} = ws.states[findfirst(s -> s isa T, ws.states)]
+
+"All arrays held by two states are equal (==), field by field."
+function same_arrays(a, b)
+    typeof(a) == typeof(b) || return false
+    for f in fieldnames(typeof(a))
+        x, y = getfield(a, f), getfield(b, f)
+        x isa AbstractArray && (Array(x) == Array(y) || return false)
+    end
+    return true
+end

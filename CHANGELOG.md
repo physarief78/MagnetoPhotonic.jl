@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased: 1.0.0-DEV (branch v1-dev)
+
+- Started the v1.0 rewrite. The v0.3.0 code is removed from this branch and stays on `main`.
+- Added the stop-0.2 skeleton: `MaxwellModel`, then `discretize`, then `solve!` or `step!`; the
+  term protocol (`validate_term`, `instantiate_term`, `apply_term!`, `term_energetics`, with the
+  traits `acts_on`, `clock`, `provides`, `needs` and `Lagged`); a 1D Yee solver on
+  KernelAbstractions; Drude and Lorentz poles with a trapezoidal update that keeps the discrete
+  energy balance exact; a total-field/scattered-field plane-wave pulse; first-order Mur
+  boundaries; the `FluxSpectrum` and `EnergyLedger` monitors; SI inputs with an optional Unitful
+  extension; `Float64Precision` (default) and `MixedPrecision`.
+- Changed conventions: fields vary as e^(−iωt), every DFT uses e^(+iωt), and loss gives Im ε > 0.
+  v0.3.0 used both DFT signs.
+- Changed the default precision to Float64 on every backend. v0.3.0 computed in Float32 on the GPU.
+- μ₀ is the CODATA 2022 value 1.25663706127e-6 H/m. v0.3.0 used 4π × 10⁻⁷ H/m, which differs
+  by 5.5e-10.
+
 ## v0.3.0 - 2026-12-07
 
 - Fixed (changes results): the magneto-optic probe update. In v0.2.0 the diagonal pole state
