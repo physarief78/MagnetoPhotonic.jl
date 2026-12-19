@@ -5,13 +5,13 @@
     end
     model = slab_setup(scene; amplitude = 1e9)
     runs = map((Float64Precision(), MixedPrecision())) do precision
-        ws = discretize(model, YeeFDTD(dx = 2e-9, courant = 1.0); precision, verbose = false)
+        ws = discretize(model, YeeFDTD(dx = 2e-9, courant = 1.0); precision, backend = BACKEND, verbose = false)
         for _ in 1:5_500              # 37 fs: the pulse is inside and around the slab
             step!(ws)
         end
         return ws
     end
-    E64, E32 = Array(runs[1].E), Array(runs[2].E)
+    E64, E32 = Array(runs[1].E), Array(runs[2].E)       # all components
     @test eltype(E32) == Float32
     @test all(isfinite, E32)
     @test maximum(abs, E64) > 1e8

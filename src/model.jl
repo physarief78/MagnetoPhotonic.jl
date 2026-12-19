@@ -2,10 +2,13 @@
     MaxwellModel(scene; terms, sources = (), boundaries = (), monitors = (;))
 
 The physics of a simulation, in SI units and without a grid. `terms` must contain one
-[`LinearMaxwell`](@ref)`()`. Sources and boundaries are terms too; they are listed apart
-only for reading. Name the monitors with a NamedTuple, for example
+[`LinearMaxwell`](@ref)`()`. Name the monitors with a NamedTuple, for example
 `monitors = (reflected = FluxSpectrum(...), ledger = EnergyLedger())`; `solve!` returns
 their results under the same names.
+
+Sources and boundaries are terms too. They are listed apart because they change the curl
+update itself: in each half step they run right after `LinearMaxwell`, before the other
+terms, which solve local laws (such as pole currents) with the complete curl.
 """
 struct MaxwellModel{S,T<:Tuple,So<:Tuple,B<:Tuple,M}
     scene::S
@@ -30,19 +33,26 @@ function MaxwellModel(scene; terms, sources = (), boundaries = (), monitors = (;
     return MaxwellModel(scene, terms, sources, boundaries, monitors)
 end
 
-"All terms of a model, sources and boundaries included, in the user's order."
+"All terms of a model: the terms, then the sources, then the boundaries."
 all_terms(model::MaxwellModel) = (model.terms..., model.sources..., model.boundaries...)
 
-"""
-    execution_order(terms) -> Vector{Int}
+"Which of `all_terms(model)` change the curl update (sources and boundaries)."
+curl_terms(model::MaxwellModel) =
+    [fill(false, length(model.terms)); fill(true, length(model.sources) + length(model.boundaries))]
 
-The order in which the terms run within each phase. `LinearMaxwell` runs first, and every
-term that provides a quantity runs before the terms that need it in the same step; among
-terms that are free to go, the user's order is kept. `Lagged` needs do not constrain the
-order. Throws an `ArgumentError` for a quantity with no provider or with two, and for a
-cycle without a `Lagged` link.
+execution_order(model::MaxwellModel) = execution_order(all_terms(model), curl_terms(model))
+
 """
-function execution_order(terms)
+    execution_order(terms, changes_curl = falses) -> Vector{Int}
+
+The order in which the terms run within each phase: `LinearMaxwell` first, then the terms
+that change the curl update, then the others. Within each group, every term that
+provides a quantity runs before the terms that need it in the same step, and otherwise
+the given order is kept. `Lagged` needs do not constrain the order. Throws an
+`ArgumentError` for a quantity with no provider or with two, for a cycle without a
+`Lagged` link, and for a curl term that needs a quantity from a later group in the same step.
+"""
+function execution_order(terms, changes_curl = fill(false, length(terms)))
     provider = Dict{Symbol,Int}()
     for (i, t) in enumerate(terms), q in provides(t)
         haskey(provider, q) && throw(ArgumentError(
@@ -55,16 +65,23 @@ function execution_order(terms)
         haskey(provider, q) || throw(ArgumentError("$(term_name(t)) needs :$q, but no term provides it"))
         is_lagged(need) || push!(before[i], provider[q])
     end
+    group(i) = terms[i] isa LinearMaxwell ? 0 : changes_curl[i] ? 1 : 2
+    for i in eachindex(terms), j in before[i]
+        group(j) ≤ group(i) || throw(ArgumentError(
+            "$(term_name(terms[i])) changes the curl update but needs :$(first(q for q in provides(terms[j]))) " *
+            "from $(term_name(terms[j])), which runs later; make the need Lagged(...)"))
+    end
     order = Int[]
-    first_term = findfirst(t -> t isa LinearMaxwell, terms)
-    first_term === nothing || push!(order, first_term)
-    while length(order) < length(terms)
-        ready = findfirst(i -> i ∉ order && all(j -> j ∈ order, before[i]), eachindex(terms))
-        if ready === nothing
-            stuck = join((term_name(terms[i]) for i in eachindex(terms) if i ∉ order), ", ")
-            throw(ArgumentError("the couplings of $stuck form a cycle; make one of its needs Lagged(...)"))
+    for g in 0:2
+        members = [i for i in eachindex(terms) if group(i) == g]
+        while any(i -> i ∉ order, members)
+            ready = findfirst(i -> i ∉ order && all(j -> j ∈ order, before[i]), members)
+            if ready === nothing
+                stuck = join((term_name(terms[i]) for i in members if i ∉ order), ", ")
+                throw(ArgumentError("the couplings of $stuck form a cycle; make one of its needs Lagged(...)"))
+            end
+            push!(order, members[ready])
         end
-        push!(order, ready)
     end
     return order
 end

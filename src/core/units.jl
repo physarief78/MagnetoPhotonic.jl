@@ -13,7 +13,10 @@ struct MagneticField <: Dimension end
 struct EnergyDensity <: Dimension end
 struct PowerDensity <: Dimension end
 struct EnergyPerArea <: Dimension end   # energy of a 1D simulation, per unit cross-section
+struct EnergyPerLength <: Dimension end # energy of a 2D simulation, per unit length
+struct Energy <: Dimension end
 struct HeatCapacity <: Dimension end    # volumetric, J m⁻³ K⁻¹
+struct DipoleMoment <: Dimension end    # C m
 
 """
     OpticalUnits(; L₀ = 1e-6, E₀ = 1.0)
@@ -29,7 +32,10 @@ c₀ = ε₀ = μ₀ = 1. Every other unit follows:
 | energy density           | ε₀ E₀²          | 8.85419 × 10⁻¹² J/m³            |
 | power density            | ε₀ E₀² c₀ / L₀  | 2654.42 W/m³                    |
 | energy per area (1D)     | ε₀ E₀² L₀       | 8.85419 × 10⁻¹⁸ J/m²            |
+| energy per length (2D)   | ε₀ E₀² L₀²      | 8.85419 × 10⁻²⁴ J/m             |
+| energy (3D)              | ε₀ E₀² L₀³      | 8.85419 × 10⁻³⁰ J               |
 | heat capacity            | ε₀ E₀² per K    | 8.85419 × 10⁻¹² J m⁻³ K⁻¹       |
+| dipole moment            | ε₀ E₀ L₀³       | 8.85419 × 10⁻³⁰ C m             |
 
 With E₀ = 1 V/m an internal field equals the SI field in V/m.
 """
@@ -52,7 +58,13 @@ unit_scale(u::OpticalUnits, ::MagneticField) = u.E₀ / Z₀
 unit_scale(u::OpticalUnits, ::EnergyDensity) = ε₀ * u.E₀^2
 unit_scale(u::OpticalUnits, ::PowerDensity) = ε₀ * u.E₀^2 * c₀ / u.L₀
 unit_scale(u::OpticalUnits, ::EnergyPerArea) = ε₀ * u.E₀^2 * u.L₀
+unit_scale(u::OpticalUnits, ::EnergyPerLength) = ε₀ * u.E₀^2 * u.L₀^2
+unit_scale(u::OpticalUnits, ::Energy) = ε₀ * u.E₀^2 * u.L₀^3
 unit_scale(u::OpticalUnits, ::HeatCapacity) = ε₀ * u.E₀^2
+unit_scale(u::OpticalUnits, ::DipoleMoment) = ε₀ * u.E₀ * u.L₀^3
+
+"The dimension of an energy in an N-dimensional simulation: per area in 1D, per length in 2D."
+energy_dimension(N) = N == 1 ? EnergyPerArea() : N == 2 ? EnergyPerLength() : Energy()
 
 """
     internal(units, x, dimension)

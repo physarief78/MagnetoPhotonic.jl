@@ -9,11 +9,11 @@ The pole currents of every dispersive medium in the scene. In internal units
 ```
 
 with ``S = ω_p^2, ω_0 = 0`` for a Drude pole and ``S = Δε\, ω_0^2`` for a Lorentz pole.
-On a grid node that a medium fills to the fraction ``f``, its currents enter Ampère's law
+On an E site that a medium fills to the fraction ``f``, its currents enter Ampère's law
 as ``ε_∞ ∂_t E = ∇ × H - \sum f J``.
 
 Stored energy ``\sum f (J^2 + ω_0^2 P^2) / 2S``; dissipated power ``\sum f γ J^2 / S``,
-which other terms can read as `:absorbed_power`, one value per (node, medium) entry.
+which other terms can read as `:absorbed_power`, one value per (site, medium) entry.
 
 `damping_scale = :name` multiplies the damping γ of every pole of an entry by a factor that
 another term provides as `:name`, taken from the previous step.
@@ -23,6 +23,7 @@ Base.@kwdef struct DispersivePoles <: AbstractTerm
 end
 
 acts_on(::DispersivePoles) = (EStep(),)
+reports_energy(::DispersivePoles) = true
 provides(::DispersivePoles) = (:absorbed_power,)
 needs(t::DispersivePoles) = t.damping_scale === nothing ? () : (Lagged(t.damping_scale),)
 
@@ -83,14 +84,15 @@ Advance one pole once E⁺ is known. The dissipated power is γ J̄²/S with J̄
 end
 
 # ---------------------------------------------------------------------------------------
-# State on the Yee grid. A site is an E node covered by at least one dispersive medium; an
-# entry is one (site, medium) pair with its fill fraction. The entries of site s are
-# entry_first[s]:entry_first[s+1]-1. Sites are sorted by their media, then by node, so the
-# tables do not depend on the order in which shapes were added.
+# State on the Yee grid. A site is an E site (one component at one place) covered by at
+# least one dispersive medium; an entry is one (site, medium) pair with its fill fraction.
+# The entries of site s are entry_first[s]:entry_first[s+1]-1. Sites are sorted by their
+# media, then by place, so the tables do not depend on the order in which shapes were added.
 
-struct DispersivePolesState{A,Acc,I,M,Cf,D,K}
-    site_node::I        # E node of each site
+struct DispersivePolesState{A,Acc,I,M,Cf,D,K,KG}
+    site_index::I       # linear index of each site into the E array
     site_eps::A         # ε∞ at each site
+    site_volume::Vector{Float64}  # volume of each site (host), for the energy
     entry_first::I      # first entry of each site, plus one past the end
     entry_medium::I     # medium of each entry (column of coeff)
     entry_fill::A       # fill fraction f of each entry
@@ -103,22 +105,34 @@ struct DispersivePolesState{A,Acc,I,M,Cf,D,K}
     q::Acc              # dissipated energy of each entry so far (Taccum)
     damping::D          # nothing, or Val(name) of the damping-scale quantity
     update!::K
+    gather!::KG
 end
 
-function instantiate_term(t::DispersivePoles, grid::YeeGrid1D, ctx)
+function instantiate_term(t::DispersivePoles, grid::YeeGrid, ctx)
     T, Tacc = field_type(ctx.precision), accum_type(ctx.precision)
     r, backend = ctx.raster, ctx.backend
     T₀ = unit_scale(ctx.units, Time())
     dispersive = [is_dispersive(m) for m in r.media]
 
-    # Sites: interior nodes with a dispersive medium (the end nodes belong to boundaries).
-    site_media(i) = Tuple(id for (id, _) in r.fills[i] if dispersive[id])
-    sites = [i for i in 2:grid.nx if !isempty(site_media(i))]
-    sort!(sites; by = i -> (site_media(i), i))
+    # Sites: E sites that the curl updates and that hold a dispersive medium.
+    n, periodic = ncells(grid), periodic_axes(grid)
+    place = CartesianIndices(r.pure)
+    active(s) = (I = place[s]; is_active_E(I[4], Tuple(I)[1:3], n, periodic))
+    fills = Dict{Int,Vector{Tuple{UInt8,Float64}}}()
+    for s in eachindex(r.pure)
+        id = r.pure[s]
+        id != 0 && dispersive[id] && active(s) && (fills[s] = [(id, 1.0)])
+    end
+    for s in r.mixed_site
+        f = site_fills(r, s)
+        any(dispersive[id] for (id, _) in f) && active(s) && (fills[s] = f)
+    end
+    site_media(s) = Tuple(id for (id, _) in fills[s] if dispersive[id])
+    sites = sort!(collect(keys(fills)); by = s -> (site_media(s), s))
 
     entry_first, entry_medium, entry_fill = Int32[1], Int32[], Float64[]
-    for i in sites
-        for (id, f) in r.fills[i]
+    for s in sites
+        for (id, f) in fills[s]
             dispersive[id] || continue
             push!(entry_medium, id)
             push!(entry_fill, f)
@@ -137,28 +151,30 @@ function instantiate_term(t::DispersivePoles, grid::YeeGrid1D, ctx)
     coeffT = [PoleCoefficients{T}(c.a, c.b, c.c, c.S, c.ω₀², c.γ, c.dt) for c in coeff]
 
     ne = length(entry_medium)
+    eps_inf = [sum(f * r.media[id].eps_inf for (id, f) in fills[s]) for s in sites]
+    volume = [(I = place[s]; site_volume(grid, :E, I[4], Tuple(I)[1:3])) for s in sites]
     damping = t.damping_scale === nothing ? nothing : Val(t.damping_scale)
     return DispersivePolesState(
-        to_device(backend, Int32.(sites)), to_device(backend, T.(r.eps_inf[sites])),
+        to_device(backend, Int32.(sites)), to_device(backend, T.(eps_inf)), volume,
         to_device(backend, entry_first), to_device(backend, entry_medium),
         to_device(backend, T.(entry_fill)), to_device(backend, npoles), to_device(backend, coeffT),
         device_zeros(backend, T, K, ne), device_zeros(backend, T, K, ne),
         device_zeros(backend, T, length(sites)), device_zeros(backend, T, ne),
-        device_zeros(backend, Tacc, ne), damping, update_poles!(backend))
+        device_zeros(backend, Tacc, ne), damping, update_poles!(backend), gather_sites!(backend))
 end
 
 provided(s::DispersivePolesState) = (; absorbed_power = s.p_abs)
 
-@kernel function update_poles!(E, E_prev, J, P, p_abs, q, @Const(site_node), @Const(site_eps),
+@kernel function update_poles!(E, E_prev, J, P, p_abs, q, @Const(site_index), @Const(site_eps),
                                @Const(entry_first), @Const(entry_medium), @Const(entry_fill),
                                @Const(npoles), @Const(coeff), σ, dt)
     s = @index(Global)
     @inbounds begin
-        i = site_node[s]
+        i = site_index[s]
         E⁻ = E_prev[s]
         entries = entry_first[s]:(entry_first[s+1] - 1)
 
-        # Ampère's law at this node, solved for E⁺ with every pole of every entry.
+        # Ampère's law at this site, solved for E⁺ with every pole of every entry.
         num = site_eps[s] * E[i]
         den = site_eps[s]
         for e in entries
@@ -198,20 +214,42 @@ damping_array(::Nothing, ws) = nothing
 damping_array(::Val{name}, ws) where {name} = getfield(ws.coupling, name)
 
 function apply_term!(s::DispersivePolesState, ws, ::EStep, info)
-    isempty(s.site_node) && return nothing
-    s.update!(ws.E, s.E_prev, s.J, s.P, s.p_abs, s.q, s.site_node, s.site_eps, s.entry_first,
+    isempty(s.site_index) && return nothing
+    s.update!(ws.E, s.E_prev, s.J, s.P, s.p_abs, s.q, s.site_index, s.site_eps, s.entry_first,
               s.entry_medium, s.entry_fill, s.npoles, s.coeff, damping_array(s.damping, ws), info.dt;
-              ndrange = length(s.site_node))
+              ndrange = length(s.site_index))
     return nothing
 end
 
-function term_energetics(s::DispersivePolesState, ws)
+@kernel function gather_sites!(E_prev, @Const(E), @Const(site_index))
+    s = @index(Global)
+    @inbounds E_prev[s] = E[site_index[s]]
+end
+
+# The fields were set by hand: E⁻ of the next step is the new E.
+function refresh_term!(s::DispersivePolesState, ws)
+    isempty(s.site_index) && return nothing
+    s.gather!(s.E_prev, ws.E, s.site_index; ndrange = length(s.site_index))
+    return nothing
+end
+
+function term_energetics(s::DispersivePolesState, ws, box)
     J, P, coeff, fill = Array(s.J), Array(s.P), Array(s.coeff), Array(s.entry_fill)
-    medium, npoles = Array(s.entry_medium), Array(s.npoles)
-    stored = 0.0
-    for e in eachindex(medium), k in 1:npoles[medium[e]]
-        c = coeff[k, medium[e]]
-        stored += fill[e] * (Float64(J[k, e])^2 + c.ω₀² * Float64(P[k, e])^2) / (2 * c.S)
+    medium, npoles, first = Array(s.entry_medium), Array(s.npoles), Array(s.entry_first)
+    q, sites = Array(s.q), Array(s.site_index)
+    index = CartesianIndices(size(ws.E))
+    stored = dissipated = 0.0
+    for site in eachindex(s.site_volume)
+        I = index[sites[site]]
+        V = box_weight(box, :E, I[4], Tuple(I)[1:3]) * s.site_volume[site]
+        V > 0 || continue
+        for e in first[site]:first[site + 1]-1
+            for k in 1:npoles[medium[e]]
+                c = coeff[k, medium[e]]
+                stored += fill[e] * (Float64(J[k, e])^2 + c.ω₀² * Float64(P[k, e])^2) / (2 * c.S) * V
+            end
+            dissipated += Float64(q[e]) * V
+        end
     end
-    return (; stored = stored * ws.grid.dx, dissipated = sum(Float64, Array(s.q); init = 0.0) * ws.grid.dx)
+    return (; stored, dissipated)
 end

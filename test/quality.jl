@@ -6,7 +6,7 @@ function slab_line(L)
     scene = Scene1D(length = L) do s
         add!(s, Slab(gold_drude(); from = 2.0013e-6, to = 2.0213e-6))
     end
-    return discretize(slab_setup(scene), YeeFDTD(dx = 2e-9, courant = 1.0); verbose = false)
+    return discretize(slab_setup(scene), YeeFDTD(dx = 2e-9, courant = 1.0); backend = BACKEND, verbose = false)
 end
 
 "The heated slab of check 4 without its ledger: every kind of term and the lagged loop."
@@ -16,12 +16,35 @@ function coupled_line()
     end
     heat = ToyElectronHeat(heat_capacity = 2e4, damping_per_kelvin = 0.02)
     model = MaxwellModel(scene; terms = (LinearMaxwell(), DispersivePoles(damping_scale = :hot_damping), heat))
-    return discretize(model, YeeFDTD(dx = 2e-9, courant = 0.9); verbose = false)
+    return discretize(model, YeeFDTD(dx = 2e-9, courant = 0.9); backend = BACKEND, verbose = false)
+end
+
+"""
+    spheres_3d(n) -> workspace
+
+Gold spheres on a periodic n × n lattice under a plane wave along z, with CPML layers,
+flux planes and a field trace: every kind of 3D term and monitor at once.
+"""
+function spheres_3d(n)
+    p = 0.4e-6
+    scene = Scene(size = (n * p, n * p, 2.0e-6)) do s
+        for i in 1:n, j in 1:n
+            add!(s, Sphere(gold_drude(); center = ((i - 0.5) * p, (j - 0.5) * p, 1.2e-6), radius = 0.1e-6))
+        end
+    end
+    model = MaxwellModel(scene; terms = (LinearMaxwell(), DispersivePoles()),
+        sources = (PlaneWavePulse(wavelength = 800e-9, duration = 5e-15, position = 0.5e-6, axis = :z, polarization = :x),
+                   PointDipole(position = (0.5p, 0.5p, 1.6e-6), wavelength = 700e-9, duration = 5e-15, moment = 1e-22)),
+        boundaries = (CPML(thickness = 0.3e-6), Periodic(:x, :y)),
+        monitors = (r = FluxSpectrum(position = 0.4e-6, wavelengths = [700e-9, 800e-9], axis = :z, field_domain = :scattered),
+                    t = FluxSpectrum(position = 1.6e-6, wavelengths = [700e-9, 800e-9], axis = :z),
+                    probe = FieldTrace(position = (0.5p, 0.5p, 1.0e-6), component = :Ex)))
+    return discretize(model, YeeFDTD(dx = 25e-9, courant = 0.95); backend = BACKEND, verbose = false)
 end
 
 @testset "7. no allocations, type stability, package quality" begin
-    # step! allocates nothing, on a small and on a large grid.
-    for ws in (slab_line(4e-6), slab_line(400e-6), coupled_line())
+    # step! allocates nothing, on small and large grids, in 1D and 3D.
+    for ws in (slab_line(4e-6), slab_line(400e-6), coupled_line(), spheres_3d(1), spheres_3d(3))
         for _ in 1:20
             step!(ws)
         end
@@ -29,7 +52,7 @@ end
     end
 
     # No runtime dispatch and no possible method errors inside step!.
-    for ws in (slab_line(4e-6), coupled_line())
+    for ws in (slab_line(4e-6), coupled_line(), spheres_3d(1))
         @test_opt target_modules = (MagnetoPhotonic,) step!(ws)
         @test_call target_modules = (MagnetoPhotonic,) step!(ws)
     end

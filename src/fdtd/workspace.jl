@@ -1,0 +1,170 @@
+"""
+    YeeWorkspace
+
+Everything a Yee simulation needs at run time: the grid, the scene on the grid, the
+fields E and H in internal units on the backend, the term states in execution order with
+their schedule per phase, the monitors and the coupling quantities. Made by
+[`discretize`](@ref).
+
+`E` and `H` are arrays of size `(Nx, Ny, Nz, 3)`; the last index is the component. After a
+step, E is at the time `t` and H at t − Δt/2.
+"""
+mutable struct YeeWorkspace{N,P<:PrecisionPolicy,B,A,Mat,St<:Tuple,Sc<:NamedTuple,Mo,C<:NamedTuple,Mod}
+    const model::Mod
+    const grid::YeeGrid{N}
+    const raster::Raster
+    const material::Mat
+    const units::OpticalUnits
+    const precision::P
+    const backend::B
+    const E::A
+    const H::A
+    const states::St
+    const term_names::Vector{String}
+    const schedule::Sc
+    const monitors::Mo
+    const coupling::C
+    n::Int
+    t::Float64
+end
+
+dimension(::YeeWorkspace{N}) where {N} = N
+
+"""
+    step!(ws)
+
+Advance the simulation by one time step: the H half step, the E half step and the end of
+step, each running its terms in execution order; then the monitors sample. Before the
+first step they also sample the initial state. Allocates nothing.
+"""
+function step!(ws::YeeWorkspace)
+    ws.n == 0 && sample_all!(Tuple(ws.monitors), ws)
+    info = StepInfo(ws.n, ws.t, ws.grid.dt)
+    run_phase!(ws.schedule.H, ws, HStep(), info)
+    run_phase!(ws.schedule.E, ws, EStep(), info)
+    run_phase!(ws.schedule.End, ws, EndStep(), info)
+    ws.n += 1
+    ws.t = ws.n * ws.grid.dt
+    sample_all!(Tuple(ws.monitors), ws)
+    return ws
+end
+
+# Recursion over tuples of (state, clock) pairs: unrolled by the compiler, so type-stable.
+@inline run_phase!(::Tuple{}, ws, phase, info) = nothing
+@inline function run_phase!(entries::Tuple, ws, phase, info)
+    state, c = first(entries)
+    fires(c, info.n) && apply_term!(state, ws, phase, info)
+    return run_phase!(Base.tail(entries), ws, phase, info)
+end
+
+@inline sample_all!(::Tuple{}, ws) = nothing
+@inline function sample_all!(monitors::Tuple, ws)
+    sample!(first(monitors), ws)
+    return sample_all!(Base.tail(monitors), ws)
+end
+
+"""
+    solve!(ws; tstop) -> results
+
+Step until the time reaches `tstop` (s), then return the monitor results in SI units.
+Every 1024 steps, and at the end, the fields are checked for values that are not finite;
+the first one found stops the run with its step, time and place.
+"""
+function solve!(ws::YeeWorkspace; tstop)
+    t_end = internal(ws.units, to_si(tstop, Time()), Time())
+    nsteps = max(0, ceil(Int, (t_end - ws.t) / ws.grid.dt - 1e-9))
+    for s in 1:nsteps
+        step!(ws)
+        (s % 1024 == 0 || s == nsteps) && check_finite(ws)
+    end
+    KernelAbstractions.synchronize(ws.backend)
+    return results(ws)
+end
+
+"""
+    check_finite(ws)
+
+Throw an error naming the step, time and position of the first E or H value that is not
+finite. One reduction on the device when all is well.
+"""
+function check_finite(ws::YeeWorkspace)
+    all(isfinite, ws.E) && all(isfinite, ws.H) && return nothing
+    u, g = ws.units, ws.grid
+    for (name, F) in (("E", ws.E), ("H", ws.H))
+        values = Array(F)
+        i = findfirst(!isfinite, values)
+        i === nothing && continue
+        I = CartesianIndices(values)[i]
+        c = I[4]
+        r = site_position(g, Symbol(name), c, Tuple(I)[1:3])
+        where_ = join((string(AXIS_NAMES[a], " = ", format_length(si(u, r[a], Length()))) for a in 1:dimension(g)), ", ")
+        error("$(name)$(AXIS_NAMES[c]) is $(values[i]) at $where_ after step $(ws.n) " *
+              "(t = $(format_time(si(u, ws.t, Time())))): the simulation is unstable or a source is not finite")
+    end
+end
+
+"""
+    results(ws)
+
+The results of all monitors, in SI units, under the names given in the model.
+"""
+function results(ws::YeeWorkspace)
+    KernelAbstractions.synchronize(ws.backend)
+    return map(m -> result(m, ws), ws.monitors)
+end
+
+"""
+    fields(ws) -> (; t, E, H, nodes, half_nodes)
+
+Copies of the fields in SI units: `E.x`, `E.y`, `E.z` (V/m) at the time `t` (s), and `H.x`,
+`H.y`, `H.z` (A/m) at t − Δt/2, each an array over the axes of the scene. Component c of E
+sits at the half nodes along axis c and at the nodes along the others; H the other way
+round. `nodes` and `half_nodes` give the positions (m) along each axis.
+"""
+function fields(ws::YeeWorkspace{N}) where {N}
+    KernelAbstractions.synchronize(ws.backend)
+    u, g = ws.units, ws.grid
+    shape(F) = reshape(F, size(F)[1:N])
+    E = Float64.(Array(ws.E)) .* unit_scale(u, ElectricField())
+    H = Float64.(Array(ws.H)) .* unit_scale(u, MagneticField())
+    comps(F) = NamedTuple{(:x, :y, :z)}(ntuple(c -> shape(F[:, :, :, c]), 3))
+    nodes = NamedTuple{AXIS_NAMES[1:N]}(ntuple(a -> g.axes[a].nodes_si[1:nsites(g.axes[a])], N))
+    half = NamedTuple{AXIS_NAMES[1:N]}(ntuple(a -> [si(u, half_node(g.axes[a], i), Length()) for i in 1:ncells(g.axes[a])], N))
+    return (; t = si(u, ws.t, Time()), E = comps(E), H = comps(H), nodes, half_nodes = half)
+end
+
+"""
+    set_initial_field!(ws, E; H = nothing)
+
+Set the fields before the first step. `E(r...)` takes the position in m (one coordinate
+per dimension) and returns the three components of E in V/m; it is evaluated at each
+component's own site. `H(r...)`, in A/m, is evaluated at the time −Δt/2 at which H starts;
+without it H starts at zero. Sites on perfectly conducting walls stay zero. Then every
+term refreshes its copies of the fields ([`refresh_term!`](@ref)).
+"""
+function set_initial_field!(ws::YeeWorkspace{N}, Efun; H = nothing) where {N}
+    ws.n == 0 || throw(ArgumentError("set_initial_field! works only before the first step"))
+    fill_field!(ws, ws.E, :E, Efun, ElectricField())
+    H === nothing ? fill!(ws.H, zero(eltype(ws.H))) : fill_field!(ws, ws.H, :H, H, MagneticField())
+    for s in ws.states
+        refresh_term!(s, ws)
+    end
+    return ws
+end
+
+function fill_field!(ws::YeeWorkspace{N}, F, field, f, dimension) where {N}
+    u, g = ws.units, ws.grid
+    T = eltype(F)
+    n, periodic = ncells(g), periodic_axes(g)
+    values = zeros(T, size(F))
+    for I in CartesianIndices(values)
+        c, J = I[4], Tuple(I)[1:3]
+        active = field === :E ? is_active_E(c, J, n, periodic) : is_active_H(c, J, n)
+        active || continue
+        r = site_position(g, field, c, J)
+        v = f(ntuple(a -> si(u, r[a], Length()), N)...)
+        values[I] = T(internal(u, to_si(v[c], dimension), dimension))
+    end
+    copyto!(F, values)
+    return F
+end

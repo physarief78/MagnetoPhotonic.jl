@@ -1,0 +1,99 @@
+# The CPU and CUDA backends give the same results in Float64, on problems in 1D, 2D and
+# 3D that use every term and monitor; and a CUDA step allocates little on the host.
+# Not part of Pkg.test. Run it with an environment that has MagnetoPhotonic and CUDA:
+#
+#     julia --project=<environment with CUDA> test/gpu/parity.jl
+#
+# The whole test suite also runs on CUDA with MP_TEST_BACKEND=cuda (quality checks skipped).
+
+using MagnetoPhotonic, CUDA, Test, Printf
+const MP = MagnetoPhotonic
+include(joinpath(@__DIR__, "..", "setup.jl"))
+include(joinpath(@__DIR__, "..", "toy_electron_heat.jl"))
+
+"A 30 nm gold slab in a closed 3 µm box, an initial pulse, lagged electron heating and a ledger."
+function heated_line(backend)
+    scene = Scene1D(length = 3e-6) do s
+        add!(s, Slab(gold_drude(); from = 1.4013e-6, to = 1.4313e-6))
+    end
+    model = MaxwellModel(scene;
+        terms = (LinearMaxwell(), DispersivePoles(damping_scale = :hot_damping),
+                 ToyElectronHeat(heat_capacity = 2e4, damping_per_kelvin = 0.02)),
+        monitors = (ledger = EnergyLedger(every = 50),))
+    ws = discretize(model, YeeFDTD(dx = 2e-9, courant = 0.9); backend, verbose = false)
+    set_initial_field!(ws, x -> (0.0, 1e9 * exp(-((x - 0.7e-6) / 0.08e-6)^2) * cos(2π * x / 0.8e-6), 0.0))
+    return ws, 60e-15
+end
+
+"A z dipole above a gold half-space that runs into CPML layers, with two field traces."
+function dipole_plane(backend)
+    scene = Scene(size = (2.8e-6, 2.8e-6)) do s
+        add!(s, Box(silver_like(); from = (-1.0, -1.0), to = (4.0, 1.1e-6)))
+    end
+    model = MaxwellModel(scene; terms = (LinearMaxwell(), DispersivePoles()),
+        sources = (PointDipole(position = (1.4e-6, 1.4e-6), wavelength = 800e-9, duration = 5e-15, moment = 1e-20),),
+        boundaries = (CPML(thickness = 0.4e-6),),
+        monitors = (a = FieldTrace(position = (1.9e-6, 1.4e-6), component = :Ez),
+                    b = FieldTrace(position = (1.4e-6, 1.2e-6), component = :Hx)))
+    ws = discretize(model, YeeFDTD(dx = 20e-9, courant = 0.99); backend, verbose = false)
+    return ws, 40e-15
+end
+
+"""
+Gold and silver-like spheres in a periodic cell on a graded z axis, under a plane wave and
+a dipole, with CPML along z, heating on the poles, flux planes and a field trace.
+"""
+function sphere_cell(backend)
+    z = [0.0; cumsum([fill(40e-9, 20); fill(20e-9, 30); fill(40e-9, 20)])]
+    scene = Scene(size = (0.6e-6, 0.5e-6, z[end])) do s
+        add!(s, Sphere(gold_drude(); center = (0.20e-6, 0.25e-6, 1.10e-6), radius = 0.14e-6))
+        add!(s, Sphere(silver_like(); center = (0.43e-6, 0.22e-6, 1.25e-6), radius = 0.12e-6))
+    end
+    model = MaxwellModel(scene;
+        terms = (LinearMaxwell(), DispersivePoles(damping_scale = :hot_damping),
+                 ToyElectronHeat(heat_capacity = 2e4, damping_per_kelvin = 0.02)),
+        sources = (PlaneWavePulse(wavelength = 800e-9, duration = 5e-15, position = 0.6e-6, axis = :z, polarization = :x,
+                                  amplitude = 1e9),
+                   PointDipole(position = (0.3e-6, 0.25e-6, 1.6e-6), wavelength = 700e-9, duration = 4e-15, moment = 1e-22)),
+        boundaries = (CPML(thickness = 0.4e-6), Periodic(:x, :y)),
+        monitors = (r = FluxSpectrum(position = 0.5e-6, wavelengths = [650e-9, 800e-9], axis = :z, field_domain = :scattered),
+                    t = FluxSpectrum(position = 1.8e-6, wavelengths = [650e-9, 800e-9], axis = :z),
+                    probe = FieldTrace(position = (0.3e-6, 0.25e-6, 0.9e-6), component = :Ex)))
+    ws = discretize(model, YeeFDTD(dx = (25e-9, 25e-9, z), courant = 0.95); backend, verbose = false)
+    return ws, 40e-15
+end
+
+"Largest difference of two arrays relative to the largest entry of the first."
+relative(a, b) = maximum(abs.(a .- b)) / maximum(abs, a)
+
+"Largest relative difference over the arrays in two monitor results."
+function result_difference(r1, r2)
+    d = 0.0
+    for name in keys(r1), field in keys(r1[name])
+        x, y = getfield(r1[name], field), getfield(r2[name], field)
+        x isa AbstractArray{<:Number} && maximum(abs, x) > 0 && (d = max(d, relative(x, y)))
+    end
+    return d
+end
+
+@testset "CPU and CUDA agree in Float64" begin
+    for build in (heated_line, dipole_plane, sphere_cell)
+        cpu, tstop = build(MP.KernelAbstractions.CPU())
+        gpu, _ = build(CUDABackend())
+        r_cpu, r_gpu = solve!(cpu; tstop), solve!(gpu; tstop)
+        dE, dH = relative(Array(cpu.E), Array(gpu.E)), relative(Array(cpu.H), Array(gpu.H))
+        dR = result_difference(r_cpu, r_gpu)
+        for _ in 1:10
+            step!(gpu)
+        end
+        CUDA.synchronize()
+        bytes = @allocated begin
+            step!(gpu)
+            CUDA.synchronize()
+        end
+        @printf("%-13s %5d steps   E %.1e   H %.1e   monitors %.1e   %d bytes per CUDA step\n",
+                build, cpu.n, dE, dH, dR, bytes)
+        @test cpu.n == gpu.n - 11
+        @test dE < 1e-11 && dH < 1e-11 && dR < 1e-11
+    end
+end

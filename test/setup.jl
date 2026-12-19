@@ -2,6 +2,14 @@
 
 const c0 = 299_792_458.0
 
+# The backend of every test: the CPU, or CUDA when MP_TEST_BACKEND=cuda and the active
+# environment has CUDA (see test/gpu/parity.jl).
+const ON_CUDA = get(ENV, "MP_TEST_BACKEND", "cpu") == "cuda"
+if ON_CUDA
+    using CUDA
+end
+const BACKEND = ON_CUDA ? CUDA.CUDABackend() : MP.KernelAbstractions.CPU()
+
 "Gold's Drude part (Vial and Laroche, Appl. Phys. B 93, 139 (2008))."
 gold_drude() = Medium("Au, Drude part"; eps_inf = 1.1431,
                       poles = (Drude(omega_p = 1.3202e16, gamma = 1.0805e14),))
@@ -36,7 +44,7 @@ normalized by a run without the slab.
 """
 function slab_errors(medium, dx; offsets, d = 20e-9, wavelengths = [650e-9, 800e-9, 950e-9])
     settings = YeeFDTD(; dx, courant = 1.0)
-    simulate(scene) = solve!(discretize(slab_setup(scene; wavelengths), settings; verbose = false); tstop = 100e-15)
+    simulate(scene) = solve!(discretize(slab_setup(scene; wavelengths), settings; backend = BACKEND, verbose = false); tstop = 100e-15)
     incident = simulate(Scene1D(length = 4e-6)).transmitted.flux
     exact = [slab_rt(permittivity(medium, 2π * c0 / λ), d, λ) for λ in wavelengths]
     return map(offsets) do φ
@@ -50,8 +58,19 @@ function slab_errors(medium, dx; offsets, d = 20e-9, wavelengths = [650e-9, 800e
     end
 end
 
+"The largest change of a ledger's total, relative to the largest energy stored."
+ledger_drift(res) = maximum(abs.(res.total .- res.total[1])) / maximum(sum(res.stored; dims = 2))
+
 "The state of the first term of type `T` in a workspace."
 state_of(ws, ::Type{T}) where {T} = ws.states[findfirst(s -> s isa T, ws.states)]
+
+"Two Yee grids have the same axes and time step."
+same_grid(a, b) = a.dt == b.dt && all(x.widths == y.widths && x.nodes == y.nodes && x.nodes_si == y.nodes_si &&
+                                      x.periodic == y.periodic for (x, y) in zip(a.axes, b.axes))
+
+"Two rasters hold the same media, sites and fractions."
+same_raster(a, b) = a.media == b.media && a.pure == b.pure && a.mixed_site == b.mixed_site &&
+                    a.mixed_first == b.mixed_first && a.mixed_id == b.mixed_id && a.mixed_fill == b.mixed_fill
 
 "All arrays held by two states are equal (==), field by field."
 function same_arrays(a, b)

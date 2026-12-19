@@ -1,0 +1,73 @@
+"""
+    FieldTrace(; position, component, every = 1, capacity = 2^17)
+
+The time trace of one field component, `:Ex`, `:Ey`, `:Ez`, `:Hx`, `:Hy` or `:Hz`, at the
+site nearest to `position` (m), recorded on the device every `every` steps, at most
+`capacity` samples. The result holds the times (s; H is taken half a step before E) and
+the values in V/m or A/m.
+"""
+struct FieldTrace <: AbstractMonitor
+    position::Vector{Float64}
+    field::Symbol
+    component::Int
+    every::Int
+    capacity::Int
+end
+
+function FieldTrace(; position, component::Symbol, every::Integer = 1, capacity::Integer = 2^17)
+    name = string(component)
+    length(name) == 2 && name[1] in "EH" && name[2] in "xyz" ||
+        throw(ArgumentError("component must be one of :Ex, :Ey, :Ez, :Hx, :Hy, :Hz; got :$component"))
+    r = Float64[to_si(x, Length()) for x in (position isa Tuple || position isa AbstractVector ? position : (position,))]
+    return FieldTrace(r, Symbol(name[1]), axis_index(Symbol(name[2])), Int(every), Int(capacity))
+end
+
+"Array index of the site a trace records."
+function trace_site(m::FieldTrace, grid::YeeGrid{N}) where {N}
+    return ntuple(3) do a
+        a > N && return 1
+        at_half = (m.field === :E) == (a == m.component)
+        at_half ? nearest_half_node(grid.axes[a], m.position[a]) : nearest_node(grid.axes[a], m.position[a])
+    end
+end
+
+function validate_monitor(m::FieldTrace, model, grid::YeeGrid{N}) where {N}
+    length(m.position) == N || throw(ArgumentError("a FieldTrace in a $(N)D scene needs $N coordinates"))
+    return nothing
+end
+
+struct FieldTraceState{A,K}
+    field::Symbol
+    site::Int
+    every::Int
+    values::A
+    record!::K
+end
+
+function instantiate_monitor(m::FieldTrace, grid::YeeGrid, ctx)
+    I = trace_site(m, grid)
+    site = LinearIndices((array_size(grid)..., 3))[I..., m.component]
+    return FieldTraceState(m.field, site, m.every, device_zeros(ctx.backend, field_type(ctx.precision), m.capacity),
+                           record_site!(ctx.backend))
+end
+
+@kernel function record_site!(values, @Const(F), i, k)
+    @inbounds values[k] = F[i]
+end
+
+function sample!(s::FieldTraceState, ws)
+    ws.n % s.every == 0 || return nothing
+    k = ws.n ÷ s.every + 1
+    k ≤ length(s.values) || return nothing
+    s.record!(s.values, s.field === :E ? ws.E : ws.H, s.site, k; ndrange = 1)
+    return nothing
+end
+
+function result(s::FieldTraceState, ws)
+    u = ws.units
+    count = min(ws.n ÷ s.every + 1, length(s.values))
+    shift = s.field === :E ? 0.0 : ws.grid.dt / 2
+    t = [si(u, (k - 1) * s.every * ws.grid.dt - shift, Time()) for k in 1:count]
+    scale = unit_scale(u, s.field === :E ? ElectricField() : MagneticField())
+    return (; t, values = Float64.(Array(s.values)[1:count]) .* scale)
+end

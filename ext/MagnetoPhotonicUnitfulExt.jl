@@ -18,7 +18,10 @@ si_unit(::MP.MagneticField) = u"A/m"
 si_unit(::MP.EnergyDensity) = u"J/m^3"
 si_unit(::MP.PowerDensity) = u"W/m^3"
 si_unit(::MP.EnergyPerArea) = u"J/m^2"
+si_unit(::MP.EnergyPerLength) = u"J/m"
+si_unit(::MP.Energy) = u"J"
 si_unit(::MP.HeatCapacity) = u"J/(m^3*K)"
+si_unit(::MP.DipoleMoment) = u"C*m"
 
 MP.to_si(x::Unitful.Quantity, d::MP.Dimension) = Float64(ustrip(si_unit(d), x))
 

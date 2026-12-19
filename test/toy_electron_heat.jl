@@ -6,7 +6,7 @@ using MagnetoPhotonic.KernelAbstractions: @kernel, @index, @Const
 """
     ToyElectronHeat(; heat_capacity, damping_per_kelvin)
 
-The poles' absorbed power heats the electrons of each (node, medium) entry,
+The poles' absorbed power heats the electrons of each (site, medium) entry,
 
     f C ∂ₜΔT = p_abs,
 
@@ -19,6 +19,7 @@ Base.@kwdef struct ToyElectronHeat <: MP.AbstractTerm
 end
 
 MP.acts_on(::ToyElectronHeat) = (MP.EndStep(),)
+MP.reports_energy(::ToyElectronHeat) = true          # it only moves energy the poles dissipated
 MP.needs(::ToyElectronHeat) = (:absorbed_power,)
 MP.provides(::ToyElectronHeat) = (:hot_damping,)
 
@@ -26,6 +27,7 @@ struct ToyElectronHeatState{A,Acc,K}
     ΔT::Acc           # temperature rise of each entry, Float64
     scale::A          # damping factor of each entry, provided as :hot_damping
     fill::A           # fill fraction of each entry
+    volume::Vector{Float64}   # volume of each entry's site (host)
     C::Float64        # heat capacity, internal units per kelvin
     κ::Float64
     update!::K
@@ -36,8 +38,10 @@ function MP.instantiate_term(t::ToyElectronHeat, grid, ctx)
     T, Tacc = MP.field_type(ctx.precision), MP.accum_type(ctx.precision)
     n = length(poles.p_abs)
     C = MP.internal(ctx.units, t.heat_capacity, MP.HeatCapacity())
+    first = Array(poles.entry_first)
+    volume = [poles.site_volume[s] for s in eachindex(poles.site_volume) for _ in first[s]:first[s + 1]-1]
     return ToyElectronHeatState(MP.device_zeros(ctx.backend, Tacc, n), MP.to_device(ctx.backend, ones(T, n)),
-                                poles.entry_fill, C, t.damping_per_kelvin, toy_heat!(ctx.backend))
+                                poles.entry_fill, volume, C, t.damping_per_kelvin, toy_heat!(ctx.backend))
 end
 
 MP.provided(s::ToyElectronHeatState) = (; hot_damping = s.scale)
@@ -56,5 +60,5 @@ function MP.apply_term!(s::ToyElectronHeatState, ws, ::MP.EndStep, info)
     return nothing
 end
 
-"Heat given to the electrons so far, internal units, per area."
-thermal_energy(s::ToyElectronHeatState, ws) = sum(Array(s.fill) .* s.C .* Array(s.ΔT); init = 0.0) * ws.grid.dx
+"Heat given to the electrons so far, internal units (per area in 1D)."
+thermal_energy(s::ToyElectronHeatState, ws) = sum(Array(s.fill) .* s.C .* Array(s.ΔT) .* s.volume; init = 0.0)

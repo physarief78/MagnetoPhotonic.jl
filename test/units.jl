@@ -4,7 +4,10 @@
     @test T₀ ≈ 3.33564095198152e-15 rtol = 1e-14
     @test MP.unit_scale(u, MP.MagneticField()) ≈ 1 / 376.730313412 rtol = 1e-10
     @test MP.unit_scale(u, MP.PowerDensity()) ≈ MP.unit_scale(u, MP.ElectricField()) * MP.unit_scale(u, MP.MagneticField()) / 1e-6 rtol = 1e-14
-    for d in (MP.Length(), MP.Time(), MP.Rate(), MP.ElectricField(), MP.EnergyPerArea())
+    @test MP.unit_scale(u, MP.Energy()) ≈ MP.unit_scale(u, MP.EnergyDensity()) * 1e-18 rtol = 1e-14
+    @test MP.energy_dimension(2) == MP.EnergyPerLength()
+    for d in (MP.Length(), MP.Time(), MP.Rate(), MP.ElectricField(), MP.EnergyPerArea(), MP.EnergyPerLength(),
+              MP.Energy(), MP.DipoleMoment())
         @test MP.si(u, MP.internal(u, 0.37, d), d) ≈ 0.37 rtol = 1e-15
     end
 

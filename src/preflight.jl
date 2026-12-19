@@ -18,31 +18,53 @@ function format_bytes(b)
     b ≥ 2^10 ? @sprintf("%.1f KiB", b / 2^10) : "$b B"
 end
 
-"Bytes in the arrays held directly by a state."
-array_bytes(state) = sum((sizeof(getfield(state, f)) for f in fieldnames(typeof(state))
-                          if getfield(state, f) isa AbstractArray); init = 0)
+"Bytes in the arrays held by a state, directly or in tuples of arrays."
+function array_bytes(state)
+    total = 0
+    for f in fieldnames(typeof(state))
+        x = getfield(state, f)
+        if x isa AbstractArray
+            total += sizeof(x)
+        elseif x isa Tuple
+            total += sum(array_bytes, x; init = 0)
+        end
+    end
+    return total
+end
 
 describe(s) = ""
-describe(s::DispersivePolesState) = " ($(length(s.site_node)) sites, $(length(s.entry_medium)) entries)"
+describe(s::DispersivePolesState) = " ($(length(s.site_index)) sites, $(length(s.entry_medium)) entries)"
+describe(s::CPMLState) = " (" * join(("$(AXIS_NAMES[l.axis]): $(length(l.e_index)) node slices" for l in s.layers), ", ") * ")"
 
 function describe_monitor(name, m::FluxSpectrum)
-    return "$name: FluxSpectrum of the $(m.field_domain) field at x = $(format_length(m.position)), " *
-           "$(length(m.wavelengths)) wavelengths"
+    return "$name: FluxSpectrum of the $(m.field_domain) field through $(AXIS_NAMES[m.axis]) = " *
+           "$(format_length(m.position)), $(length(m.wavelengths)) wavelengths"
 end
-describe_monitor(name, m::EnergyLedger) = "$name: EnergyLedger every $(m.every) steps"
+function describe_monitor(name, m::EnergyLedger)
+    m.box === nothing && return "$name: EnergyLedger of the whole scene every $(m.every) steps"
+    corners = join(("$(AXIS_NAMES[a]) $(format_length(m.box[1][a]))–$(format_length(m.box[2][a]))" for a in eachindex(m.box[1])), ", ")
+    return "$name: EnergyLedger of the box $corners every $(m.every) steps"
+end
+describe_monitor(name, m::FieldTrace) = "$name: FieldTrace of $(m.field)$(AXIS_NAMES[m.component])"
 describe_monitor(name, m) = "$name: $(nameof(typeof(m)))"
 
-function preflight(io::IO, ws::YeeWorkspace1D, settings::YeeFDTD)
+function describe_axis(u, ax::YeeAxis, name)
+    w = [si(u, d, Length()) for d in ax.widths]
+    spacing = maximum(w) ≤ minimum(w) * (1 + 1e-9) ? format_length(w[1]) :
+              "$(format_length(minimum(w)))–$(format_length(maximum(w))) graded"
+    return "$name: $(ncells(ax)) cells of $spacing, $(ax.periodic ? "periodic" : "walls")"
+end
+
+function preflight(io::IO, ws::YeeWorkspace{N}, settings::YeeFDTD) where {N}
     u, g, r = ws.units, ws.grid, ws.raster
     backend = nameof(typeof(ws.backend))
-    println(io, "MagnetoPhotonic ", pkgversion(@__MODULE__), " · YeeFDTD 1D · ", backend, " · ", ws.precision)
-    println(io, "  grid      ", g.nx + 1, " E nodes, Δx = ", format_length(si(u, g.dx, Length())),
-            ", 0 ≤ x ≤ ", format_length(si(u, g.nx * g.dx, Length())))
-    ε_min = minimum(r.eps_inf)
+    println(io, "MagnetoPhotonic ", pkgversion(@__MODULE__), " · YeeFDTD $(N)D · ", backend, " · ", ws.precision)
+    println(io, "  grid      ", join((describe_axis(u, g.axes[a], AXIS_NAMES[a]) for a in 1:N), "; "))
+    ε_min = minimum(m.eps_inf for m in r.media)
     println(io, "  time step Δt = ", format_time(si(u, g.dt, Time())), " (courant ", settings.courant,
             "); stable while courant ≤ √(min ε∞) = ", @sprintf("%.4f", sqrt(ε_min)))
     media = join(("$(m.name): ε∞ $(m.eps_inf), $(length(m.poles)) pole$(length(m.poles) == 1 ? "" : "s")" for m in r.media), "; ")
-    println(io, "  media     ", media)
+    println(io, "  media     ", media, "; ", length(r.mixed_site), " mixed E sites")
     for (label, entries) in (("H step", ws.schedule.H), ("E step", ws.schedule.E), ("end step", ws.schedule.End))
         names = [ws.term_names[findfirst(s -> s === state, ws.states)] * describe(state) for (state, _) in entries]
         println(io, "  ", rpad(label, 9), " ", isempty(names) ? "—" : join(names, ", "))
@@ -60,9 +82,10 @@ function preflight(io::IO, ws::YeeWorkspace1D, settings::YeeFDTD)
     println(io, "  monitors  ", isempty(monitors) ? "—" :
             join((describe_monitor(k, monitors[k]) for k in labels), "\n            "))
     field_bytes = sizeof(ws.E) + sizeof(ws.H)
+    material_bytes = sizeof(ws.material.class) + sizeof(ws.material.inv_eps)
     term_bytes = sum(array_bytes, ws.states; init = 0)
     monitor_bytes = sum(array_bytes, Tuple(ws.monitors); init = 0)
-    println(io, "  memory    fields ", format_bytes(field_bytes), ", terms ", format_bytes(term_bytes),
-            ", monitors ", format_bytes(monitor_bytes))
+    println(io, "  memory    fields ", format_bytes(field_bytes), ", ε∞ classes ", format_bytes(material_bytes),
+            ", terms ", format_bytes(term_bytes), ", monitors ", format_bytes(monitor_bytes))
     return nothing
 end

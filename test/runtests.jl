@@ -10,11 +10,15 @@ include("toy_electron_heat.jl")
 @testset "MagnetoPhotonic v1" begin
     include("units.jl")
     include("protocol.jl")
-    include("vacuum.jl")        # check 1
-    include("slab.jl")          # check 2
-    include("permutation.jl")   # check 3
-    include("ledger.jl")        # check 4
-    include("precision.jl")     # check 5
-    include("unitful.jl")       # check 6
-    include("quality.jl")       # check 7
+    include("vacuum.jl")        # check 1: 1D vacuum at courant 1
+    include("eigenmodes.jl")    # check 1.1-A: exact 2D and 3D eigenmodes
+    include("slab.jl")          # check 2: dx² convergence of a Drude slab
+    include("equivalence.jl")   # check 1.1-B: 2D and 3D films give the 1D fields
+    include("permutation.jl")   # checks 3 and 1.1-D: the order of shapes does not matter
+    include("ledger.jl")        # checks 4 and 1.1-C: energy ledgers in 1D and 3D
+    include("cpml.jl")          # check 1.1-E: absorbing layers
+    include("open_ledger.jl")   # check 1.1-F: energy ledgers of boxes in open domains
+    include("precision.jl")     # check 5: mixed precision
+    include("unitful.jl")       # check 6: Unitful inputs
+    ON_CUDA || include("quality.jl")   # check 7: allocations, JET, Aqua (CPU only)
 end

@@ -16,6 +16,42 @@
 - μ₀ is the CODATA 2022 value 1.25663706127e-6 H/m. v0.3.0 used 4π × 10⁻⁷ H/m, which differs
   by 5.5e-10.
 
+Stop 1.1 (Yee FDTD in 1D, 2D and 3D):
+
+- One Yee scheme for every dimension. E and H are arrays of size (Nx, Ny, Nz, 3); an axis the
+  scene does not have is periodic with one cell, so its derivatives vanish. Axes are uniform
+  (`dx`) or graded (a vector of node positions).
+- `Scene(; size)` in 1, 2 or 3 dimensions, with `Slab`, `Box`, `Sphere` and `Cylinder`.
+  Shapes paint in the order they are added. Each E site gets the fill fraction of every
+  medium in its averaging box: exact for slabs and boxes, sampled on 8 points per axis for
+  curved shapes. ε∞ is averaged per site and stored as a class number with a table of 1/ε∞
+  (no D array). Each medium keeps its own poles on mixed sites, so the order of disjoint
+  shapes does not change the fields.
+- New terms: `PointDipole`, `CPML` (complex-frequency-shifted, along any bounded axis) and
+  `Periodic`. `PlaneWavePulse` runs along any axis whose transverse axes are periodic.
+  `MurBoundary` stays 1D and now absorbs both transverse components.
+- New monitor: `FieldTrace`. `FluxSpectrum` works along any axis and returns only the
+  wavelengths and the flux (per unit length in 2D, per unit area in 1D).
+- `EnergyLedger(; box = (from, to))` balances a box, in open domains too: the energy each
+  term stores and dissipates inside it, the energy that has left through its faces
+  (`outflow`, the discrete Poynting flux of Ē × H̄), and their sum, which stays constant to
+  round-off. Sites on a face of the box count ½. Absorbing layers (`CPML`, `MurBoundary`)
+  must lie outside the box; `PlaneWavePulse` and `PointDipole` report the work they do.
+  Without `box` the ledger covers the whole scene, which must then be closed.
+- `term_energetics(state, ws, box)` gives a term's energy inside a box, each site weighted
+  by `box_weight`; `term_energetics(state, ws)` gives it on the whole grid. A term that
+  does not report its energy declares with `changes_inside(state, box)` whether it changes
+  fields inside a box.
+- A `PlaneWavePulse` or a `FluxSpectrum` plane inside a CPML layer is refused.
+- Fixed (changes results): a field set with `set_initial_field!` inside a dispersive medium
+  lost energy on the first step, because the poles started from a zero previous field
+  (0.14 % in the stop-0.2 ledger test). Terms now refresh their copies of the fields
+  (`refresh_term!`), and monitors sample once before the first step.
+- `validate_term` and `validate_monitor` take the grid instead of the settings.
+  `set_initial_field!` takes one function of the coordinates that returns three components.
+- `solve!` stops with the place, step and time of the first value that is not finite; it checks
+  every 1024 steps.
+
 ## v0.3.0 - 2026-12-07
 
 - Fixed (changes results): the magneto-optic probe update. In v0.2.0 the diagonal pole state

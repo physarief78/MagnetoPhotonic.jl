@@ -7,23 +7,23 @@ The discretization turns it into a state with arrays in internal units on the de
 
 A term implements four methods:
 
-    validate_term(term, model, settings)  # before allocation: a clear error if unsupported
+    validate_term(term, model, grid)      # before allocation: a clear error if unsupported
     instantiate_term(term, grid, ctx)     # SI -> internal units; returns the state
     apply_term!(state, ws, phase, info)   # advances the term within one phase of a step
-    term_energetics(state, ws)            # (; stored, dissipated) in internal units
+    term_energetics(state, ws, box)       # (; stored, dissipated) in a balance box
 
-and four traits that schedule it: [`acts_on`](@ref), [`clock`](@ref),
-[`provides`](@ref) and [`needs`](@ref).
+four traits that schedule it: [`acts_on`](@ref), [`clock`](@ref), [`provides`](@ref)
+and [`needs`](@ref); and, when it keeps copies of past fields, [`refresh_term!`](@ref).
 """
 abstract type AbstractTerm end
 
 """
-    validate_term(term, model, settings)
+    validate_term(term, model, grid)
 
-Throw an `ArgumentError` that says what to change if `term` cannot run in `model` with the
-discretization `settings`. Runs before anything is allocated.
+Throw an `ArgumentError` that says what to change if `term` cannot run in `model` on
+`grid`. Runs before the fields and term states are allocated.
 """
-validate_term(::AbstractTerm, model, settings) = nothing
+validate_term(::AbstractTerm, model, grid) = nothing
 
 """
     instantiate_term(term, grid, ctx) -> state
@@ -43,12 +43,44 @@ described by `info`. Defined for each phase listed in `acts_on(term)`. Must not 
 function apply_term! end
 
 """
-    term_energetics(state, ws) -> (; stored, dissipated)
+    term_energetics(state, ws, box) -> (; stored, dissipated)
 
-Energy stored in the term's variables and energy it has dissipated so far, in internal
-units (per unit area in 1D). Their sum over all terms is constant in a closed domain.
+Energy stored in the term's variables and energy it has dissipated so far inside the
+balance box `box`, each site weighted by [`box_weight`](@ref), in internal units (per
+unit area in 1D, per unit length in 2D). A source reports the energy it has put in as
+negative dissipation. `term_energetics(state, ws)` gives the energy on the whole grid.
 """
-term_energetics(state, ws) = (; stored = 0.0, dissipated = 0.0)
+term_energetics(state, ws, box) = (; stored = 0.0, dissipated = 0.0)
+term_energetics(state, ws) = term_energetics(state, ws, whole_grid(ws.grid))
+
+"""
+    reports_energy(term) -> Bool
+
+Whether [`term_energetics`](@ref) accounts for everything the term does to the energy,
+in any balance box. False by default. An [`EnergyLedger`](@ref) accepts a term that does
+not report its energy only if it changes no field inside the box ([`changes_inside`](@ref)),
+as for absorbing layers kept outside it.
+"""
+reports_energy(::AbstractTerm) = false
+
+"""
+    changes_inside(state, box) -> Bool
+
+Whether the term changes a field at a site of `box` that has a nonzero weight. Asked only
+for terms that do not report their energy; true by default.
+"""
+changes_inside(state, box) = true
+
+# Advice appended to the error when a term changes fields inside a balance box.
+box_hint(state, grid, units) = ""
+
+"""
+    refresh_term!(state, ws)
+
+Called by [`set_initial_field!`](@ref) after it sets the fields. A term that keeps copies
+of past fields, such as E at the previous step, updates them here. Does nothing by default.
+"""
+refresh_term!(state, ws) = nothing
 
 """
     acts_on(term) -> Tuple

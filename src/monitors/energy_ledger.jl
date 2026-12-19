@@ -1,47 +1,152 @@
 """
-    EnergyLedger(; every = 10)
+    EnergyLedger(; every = 10, box = nothing)
 
-Every `every` steps, the energy stored and the energy dissipated by each term, and their
-sum, which stays constant in a closed domain. In 1D the energies are per unit area, J/m².
+Before the first step and every `every` steps after it, the energy balance of a box: the
+energy stored and dissipated by each term inside it, the energy that has left it through
+its faces, and their sum, which stays constant. A source counts the energy it has put in
+as negative dissipation. In 1D the energies are per unit area (J/m²), in 2D per unit
+length (J/m), in 3D in J.
 
-For now the domain must be closed: perfectly conducting ends and no sources. Sources and
-absorbing boundaries will report their energy from stop 1.1.
+`box = (from, to)` gives two opposite corners (m), one coordinate per axis of the scene;
+along an axis that they cover whole, the box spans the scene. Without `box`, the box is
+the whole scene. Absorbing layers ([`CPML`](@ref), [`MurBoundary`](@ref)) do not report
+their energy, so they must lie outside the box; every other term must report its energy
+([`reports_energy`](@ref)).
+
+The balance is exact on the Yee grid. Each site counts with its [`box_weight`](@ref):
+1 inside the box, ½ on a face. In each step the energy
+
+    Δt Σ_faces Σ_sites (Ē × H̄) · n̂ dA
+
+leaves through the faces that are not perfectly conducting walls, with Ē the mean of E at
+the start and the end of the step, H̄ the mean of the two H values on either side of the
+face, n̂ the outward normal and dA the area of each site, weighted ½ on the edges of the
+face.
 """
 struct EnergyLedger <: AbstractMonitor
     every::Int
+    box::Union{Nothing,NTuple{2,Vector{Float64}}}
 end
-EnergyLedger(; every::Integer = 10) = EnergyLedger(Int(every))
 
-function validate_monitor(::EnergyLedger, model, settings)
-    isempty(model.sources) && isempty(model.boundaries) || throw(ArgumentError(
-        "EnergyLedger needs a closed domain for now: remove the sources and boundaries, or the ledger"))
+function EnergyLedger(; every::Integer = 10, box = nothing)
+    every ≥ 1 || throw(ArgumentError("EnergyLedger needs every ≥ 1"))
+    corner(c) = Float64[to_si(x, Length()) for x in (c isa Tuple || c isa AbstractVector ? c : (c,))]
+    return EnergyLedger(Int(every), box === nothing ? nothing : (corner(box[1]), corner(box[2])))
+end
+
+function validate_monitor(m::EnergyLedger, model, grid::YeeGrid{N}) where {N}
+    m.box === nothing || (length(m.box[1]) == N && length(m.box[2]) == N) || throw(ArgumentError(
+        "the corners of an EnergyLedger box in a $(N)D scene need $N coordinates each"))
     return nothing
 end
 
-struct EnergyLedgerState
-    every::Int
-    t::Vector{Float64}
-    stored::Vector{Vector{Float64}}       # per sample, per term
-    dissipated::Vector{Vector{Float64}}
+# One face of the box through which energy can leave. E_b and E_c are the two components
+# of E on the face, in cyclic order after the normal axis a: Sᵃ = EᵇHᶜ − EᶜHᵇ.
+struct LedgerFace{A,Acc}
+    axis::Int
+    node::Int
+    sign::Float64              # outward normal: −1 on the low face, +1 on the high face
+    E_prev::A                  # Eᵇ and Eᶜ on the face at the last sample, two other axes × 2
+    flux::Acc                  # Σ Δt Ēᵇ H̄ᶜ and Σ Δt Ēᶜ H̄ᵇ so far (Taccum)
+    weight::Array{Float64,3}   # box weight × area of the sites of the two products (host)
 end
 
-instantiate_monitor(m::EnergyLedger, grid, ctx) = EnergyLedgerState(m.every, Float64[], Vector{Float64}[], Vector{Float64}[])
+"Box weight × area, on a face normal to axis a, of the site of E component `comp` at I."
+function face_weight(grid::YeeGrid, box::BalanceBox, a, comp, I)
+    w = 1.0
+    for t in 1:3
+        t == a && continue
+        ax, half = grid.axes[t], t == comp
+        len = half ? (I[t] ≤ ncells(ax) ? ax.widths[I[t]] : 0.0) : dual_width(ax, I[t])
+        w *= axis_weight(box, t, I[t], half) * len
+    end
+    return w
+end
+
+function ledger_face(grid::YeeGrid, box::BalanceBox, (a, g, sign), T, Tacc, backend)
+    b, c = mod1(a + 1, 3), mod1(a + 2, 3)
+    sizes = plane_size(map(nsites, grid.axes), a)
+    weight = zeros(sizes..., 2)
+    for v in 1:sizes[2], u in 1:sizes[1]
+        I = place(a, g, u, v)
+        weight[u, v, 1] = face_weight(grid, box, a, b, I)      # Ēᵇ H̄ᶜ sits with Eᵇ
+        weight[u, v, 2] = face_weight(grid, box, a, c, I)      # Ēᶜ H̄ᵇ sits with Eᶜ
+    end
+    return LedgerFace(a, g, sign, device_zeros(backend, T, sizes..., 2), device_zeros(backend, Tacc, sizes..., 2), weight)
+end
+
+struct EnergyLedgerState{F<:Tuple,K}
+    every::Int
+    box::BalanceBox
+    reporting::Vector{Int}                # the states whose energy the ledger lists
+    faces::F
+    accumulate!::K
+    t::Vector{Float64}
+    stored::Vector{Vector{Float64}}       # per sample, per listed term
+    dissipated::Vector{Vector{Float64}}
+    outflow::Vector{Float64}              # per sample, energy that has left through the faces
+end
+
+function instantiate_monitor(m::EnergyLedger, grid::YeeGrid, ctx)
+    box = m.box === nothing ? whole_grid(grid) : balance_box(grid, m.box...)
+    reporting = Int[]
+    for (i, (term, state)) in enumerate(zip(ctx.terms, ctx.states))
+        if reports_energy(term)
+            push!(reporting, i)
+        elseif changes_inside(state, box)
+            throw(ArgumentError("EnergyLedger: $(term_name(term)) changes the fields inside the balance box" *
+                                (m.box === nothing ? ", here the whole scene; give box = (from, to)" : "") *
+                                box_hint(state, grid, ctx.units)))
+        end
+    end
+    T, Tacc, backend = field_type(ctx.precision), accum_type(ctx.precision), ctx.backend
+    faces = Tuple(ledger_face(grid, box, f, T, Tacc, backend) for f in flux_faces(box))
+    return EnergyLedgerState(m.every, box, reporting, faces, face_flux!(backend),
+                             Float64[], Vector{Float64}[], Vector{Float64}[], Float64[])
+end
+
+# One step of the flux through a face, per site: Δt Ēᵇ H̄ᶜ and Δt Ēᶜ H̄ᵇ, with Ē the mean
+# of E at the last sample and now, and H̄ the mean of H on the two sides of the face.
+@kernel function face_flux!(flux, E_prev, @Const(E), @Const(H), a, g, dt)
+    u, v = @index(Global, NTuple)
+    b, c = mod1(a + 1, 3), mod1(a + 2, 3)
+    I = place(a, g, u, v)
+    I⁻ = place(a, prev_index(g, size(H, a)), u, v)
+    @inbounds begin
+        Eb, Ec = E[I..., b], E[I..., c]
+        flux[u, v, 1] += dt * (E_prev[u, v, 1] + Eb) / 2 * (H[I⁻..., c] + H[I..., c]) / 2
+        flux[u, v, 2] += dt * (E_prev[u, v, 2] + Ec) / 2 * (H[I⁻..., b] + H[I..., b]) / 2
+        E_prev[u, v, 1], E_prev[u, v, 2] = Eb, Ec
+    end
+end
+
+"Energy (internal units) that has left through a face so far."
+function face_outflow(f::LedgerFace)
+    F = Array(f.flux)
+    return f.sign * sum(F[u, v, 1] * f.weight[u, v, 1] - F[u, v, 2] * f.weight[u, v, 2]
+                        for u in axes(F, 1), v in axes(F, 2); init = 0.0)
+end
 
 function sample!(s::EnergyLedgerState, ws)
+    dt = ws.n == 0 ? 0.0 : ws.grid.dt            # the call before the first step only records E
+    foreach(s.faces) do f
+        s.accumulate!(f.flux, f.E_prev, ws.E, ws.H, f.axis, f.node, dt; ndrange = (size(f.E_prev, 1), size(f.E_prev, 2)))
+    end
     ws.n % s.every == 0 || return nothing
     KernelAbstractions.synchronize(ws.backend)
-    energies = map(st -> term_energetics(st, ws), ws.states)
+    energies = [term_energetics(ws.states[i], ws, s.box) for i in s.reporting]
     push!(s.t, ws.t)
     push!(s.stored, [Float64(e.stored) for e in energies])
     push!(s.dissipated, [Float64(e.dissipated) for e in energies])
+    push!(s.outflow, sum(face_outflow, s.faces; init = 0.0))
     return nothing
 end
 
-function result(s::EnergyLedgerState, ws)
-    u = ws.units
-    W = unit_scale(u, EnergyPerArea())
-    stored = isempty(s.stored) ? zeros(0, length(ws.states)) : permutedims(reduce(hcat, s.stored)) .* W
-    dissipated = isempty(s.dissipated) ? zeros(0, length(ws.states)) : permutedims(reduce(hcat, s.dissipated)) .* W
-    total = vec(sum(stored; dims = 2) .+ sum(dissipated; dims = 2))
-    return (; t = s.t .* unit_scale(u, Time()), total, terms = copy(ws.term_names), stored, dissipated)
+function result(s::EnergyLedgerState, ws::YeeWorkspace{N}) where {N}
+    W = unit_scale(ws.units, energy_dimension(N))
+    table(rows) = isempty(rows) ? zeros(0, length(s.reporting)) : permutedims(reduce(hcat, rows)) .* W
+    stored, dissipated, outflow = table(s.stored), table(s.dissipated), s.outflow .* W
+    total = vec(sum(stored; dims = 2) .+ sum(dissipated; dims = 2)) .+ outflow
+    return (; t = s.t .* unit_scale(ws.units, Time()), total, terms = ws.term_names[s.reporting],
+            stored, dissipated, outflow)
 end

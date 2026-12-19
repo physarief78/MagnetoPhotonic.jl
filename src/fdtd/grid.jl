@@ -1,0 +1,178 @@
+"""
+    YeeFDTD(; dx, courant = 0.99)
+
+Yee finite differences. `dx` sets the cells (m): one spacing for every axis, a tuple with
+one spacing per axis, or, for a graded axis, a vector of node positions from 0 to the
+scene size in place of its spacing: `dx = (2e-9, 2e-9, z_nodes)`. The time step is
+
+    Δt = courant / (c₀ √(Σₐ 1/Δₐ²)),    Δₐ the smallest cell along axis a,
+
+so `courant = 1` is the stability limit in vacuum; in 1D it also makes propagation in
+vacuum exact. Media with ε∞ < 1 need courant ≤ √(min ε∞).
+"""
+struct YeeFDTD{D}
+    dx::D
+    courant::Float64
+end
+YeeFDTD(; dx, courant = 0.99) = YeeFDTD(spacing_si(dx), Float64(courant))
+
+spacing_si(dx::Tuple) = map(spacing_si, dx)
+spacing_si(nodes::AbstractVector) = Float64[to_si(x, Length()) for x in nodes]
+spacing_si(dx) = to_si(dx, Length())
+
+"""
+    YeeAxis
+
+One axis of a Yee grid with n cells of widths Δᵢ (internal units). E components along the
+axis and H components across it sit at the half nodes xᵢ₊½, i = 1, …, n; the others at the
+nodes xⱼ. A bounded axis has n + 1 nodes and ends on perfect conductors; a periodic axis
+has n nodes, node n + 1 being node 1 again. An axis the scene does not have is periodic
+with a single cell of width 1.
+"""
+struct YeeAxis
+    widths::Vector{Float64}       # Δᵢ, internal units
+    nodes::Vector{Float64}        # xᵢ, i = 1, …, n + 1, internal units
+    nodes_si::Vector{Float64}     # the same in m, for painting the scene
+    periodic::Bool
+end
+
+ncells(a::YeeAxis) = length(a.widths)
+
+"Number of array entries along the axis: n + 1 for a bounded axis, n for a periodic one."
+nsites(a::YeeAxis) = a.periodic ? ncells(a) : ncells(a) + 1
+
+half_node(a::YeeAxis, i) = (a.nodes[i] + a.nodes[i + 1]) / 2
+
+"""
+    dual_width(axis, j)
+
+Width of the dual cell around node j, from half node j − 1 to half node j. At the walls of
+a bounded axis it is the half cell inside the domain.
+"""
+function dual_width(a::YeeAxis, j)
+    n = ncells(a)
+    left = j > 1 ? a.widths[j - 1] : (a.periodic ? a.widths[n] : 0.0)
+    right = j ≤ n ? a.widths[j] : 0.0
+    return (left + right) / 2
+end
+
+"""
+    YeeGrid{N}
+
+A Yee grid for an N-dimensional scene: three axes, the ones beyond N being absent, and
+the time step, all in internal units. Every field array has the size [`array_size`](@ref)
+`(Nx, Ny, Nz)` with one entry per site, plus unused padding at the far end of bounded
+axes for the components that sit at half nodes.
+"""
+struct YeeGrid{N}
+    axes::NTuple{3,YeeAxis}
+    dt::Float64
+end
+
+dimension(::YeeGrid{N}) where {N} = N
+array_size(g::YeeGrid) = map(nsites, g.axes)
+ncells(g::YeeGrid) = map(ncells, g.axes)
+periodic_axes(g::YeeGrid) = map(a -> a.periodic, g.axes)
+
+function yee_grid(scene::Scene{N}, settings::YeeFDTD, units::OpticalUnits, periodic::NTuple{N,Bool}) where {N}
+    spec = settings.dx
+    specs = spec isa Tuple ? spec : ntuple(_ -> spec, N)
+    length(specs) == N || throw(ArgumentError("dx has $(length(specs)) entries for a $(N)D scene"))
+    axes = ntuple(a -> a ≤ N ? yee_axis(specs[a], scene.size[a], periodic[a], units, AXIS_NAMES[a]) :
+                                absent_axis(units), 3)
+    Δ = [minimum(axes[a].widths) for a in 1:N]
+    Δ_ref = minimum(Δ)
+    dt = settings.courant * Δ_ref / sqrt(sum(abs2(Δ_ref / d) for d in Δ))     # = courant Δ in 1D
+    return YeeGrid{N}(axes, dt)
+end
+
+function yee_axis(dx::Float64, L::Float64, periodic::Bool, units, name)
+    n = round(Int, L / dx)
+    n ≥ 1 && abs(n * dx - L) ≤ 1e-9 * L || throw(ArgumentError(
+        "the scene size $L m along $name must be a whole number of cells of $dx m"))
+    Δ = internal(units, L / n, Length())
+    nodes_si = [(i - 1) * (L / n) for i in 1:n+1]
+    nodes_si[end] = L
+    return YeeAxis(fill(Δ, n), [(i - 1) * Δ for i in 1:n+1], nodes_si, periodic)
+end
+
+function yee_axis(nodes::Vector{Float64}, L::Float64, periodic::Bool, units, name)
+    length(nodes) ≥ 2 && issorted(nodes; lt = ≤) || throw(ArgumentError(
+        "the nodes along $name must increase strictly"))
+    abs(nodes[1]) ≤ 1e-9 * L && abs(nodes[end] - L) ≤ 1e-9 * L || throw(ArgumentError(
+        "the nodes along $name must run from 0 to the scene size $L m"))
+    x = copy(nodes)
+    x[1], x[end] = 0.0, L
+    return YeeAxis([internal(units, d, Length()) for d in diff(x)], [internal(units, v, Length()) for v in x], x, periodic)
+end
+
+absent_axis(units) = YeeAxis([1.0], [0.0, 1.0], [0.0, unit_scale(units, Length())], true)
+
+# ---------------------------------------------------------------------------------------
+# Sites. Component c of E sits at the half node along axis c and at nodes along the other
+# axes; component c of H at the node along axis c and at half nodes along the others.
+
+"""
+    is_active_E(c, I, ncells, periodic)
+
+Whether the curl updates component `c` of E at the array index `I = (i, j, k)`: a half
+node along axis c (index ≤ n), and along the other axes a node that is not on a wall.
+"""
+@inline function is_active_E(c, I, n, periodic)
+    @inbounds for a in 1:3
+        if a == c
+            I[a] ≤ n[a] || return false
+        else
+            (periodic[a] || 1 < I[a] ≤ n[a]) || return false
+        end
+    end
+    return true
+end
+
+"""
+    is_active_H(c, I, ncells)
+
+Whether component `c` of H at `I` is a real site and not padding: a half node (index ≤ n)
+along both axes other than c.
+"""
+@inline function is_active_H(c, I, n)
+    @inbounds for a in 1:3
+        a == c || I[a] ≤ n[a] || return false
+    end
+    return true
+end
+
+"Position (internal units) of component `c` of E (`field = :E`) or H at the index `I`."
+function site_position(g::YeeGrid, field::Symbol, c, I)
+    return ntuple(3) do a
+        ax = g.axes[a]
+        at_half = (field === :E) == (a == c)
+        at_half ? half_node(ax, I[a]) : ax.nodes[I[a]]
+    end
+end
+
+"""
+    site_volume(grid, field, c, I)
+
+The volume (internal units) that a site stands for in sums over the grid: the cell width
+along the directions where it sits at a half node and the dual width where it sits at a
+node. Absent axes count as 1.
+"""
+function site_volume(g::YeeGrid, field::Symbol, c, I)
+    v = 1.0
+    for a in 1:3
+        ax = g.axes[a]
+        at_half = (field === :E) == (a == c)
+        v *= at_half ? (I[a] ≤ ncells(ax) ? ax.widths[I[a]] : 0.0) : dual_width(ax, I[a])
+    end
+    return v
+end
+
+"The array index with `g` along `axis` and (u, v) along the other two axes, in order."
+@inline place(axis, g, u, v) = axis == 1 ? (g, u, v) : axis == 2 ? (u, g, v) : (u, v, g)
+
+"The array index of the node nearest to the coordinate `x` (m) on an axis."
+nearest_node(ax::YeeAxis, x) = argmin(abs.(view(ax.nodes_si, 1:nsites(ax)) .- x))
+
+"The array index of the half node nearest to the coordinate `x` (m) on an axis."
+nearest_half_node(ax::YeeAxis, x) = argmin([abs((ax.nodes_si[i] + ax.nodes_si[i + 1]) / 2 - x) for i in 1:ncells(ax)])
