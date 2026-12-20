@@ -414,3 +414,166 @@ function apply_term!(s::DispersivePolesDGState{NodeKernels}, ws, ::RKStage, info
               T(info.a), T(info.b), T(info.dt); ndrange = (size(ws.q, 1), length(s.elements)))
     return nothing
 end
+
+# 3D Nodal DGTD: poles for all three electric field components (Eˣ, Eʸ, Eᶻ).
+
+struct DispersivePolesDG3DState{L,S,A,I,Cf,V,K}
+    layout::L
+    vnp::S
+    elements::I
+    elements_host::Vector{Int32}
+    slot::I
+    medium::I
+    npoles::I
+    coeff::Cf
+    inv_eps::A
+    P::V                # Np × elements × 3 × poles
+    J::V
+    rP::V
+    rJ::V
+    starts_stage::Base.RefValue{Bool}
+    update!::K
+end
+
+dg_active_elements(s::DispersivePolesDG3DState, K::Int) = s.elements_host
+dg_started_mask(::DispersivePolesDG3DState) = 0x02
+supports_starts_stage(::DispersivePolesDG3DState) = true
+set_starts_stage!(s::DispersivePolesDG3DState, flag::Bool) = (s.starts_stage[] = flag; nothing)
+
+function instantiate_term(::DispersivePoles, m::DGMesh3D, ctx)
+    T, backend = field_type(ctx.precision), ctx.backend
+    T₀ = unit_scale(ctx.units, Time())
+    elements = Int32[k for k in 1:nelements(m) if is_dispersive(m.media[m.medium[k]])]
+    npoles = Int32[length(md.poles) for md in m.media]
+    Kp = max(1, maximum(npoles; init = 0))
+    coeff = fill(PoleRates{T}(0, 0, 0, 0), Kp, length(m.media))
+    for (id, md) in enumerate(m.media), (k, law) in enumerate(md.poles)
+        (; S, S₁, ω₀², γ) = pole_parameters(law)
+        coeff[k, id] = PoleRates{T}(S * T₀^2, S₁ * T₀, ω₀² * T₀^2, γ * T₀)
+    end
+    dims = (m.npad, length(elements), 3, Kp)
+    zero_array() = device_zeros(backend, T, dims...)
+    layout = dg_layout(backend)
+    slot = zeros(Int32, nelements(m))
+    for (e, k) in enumerate(elements)
+        slot[k] = Int32(e)
+    end
+    return DispersivePolesDG3DState(layout, Val(m.npad), to_device(backend, elements), elements, to_device(backend, slot),
+                                    to_device(backend, Int32.(m.medium[elements])),
+                                    to_device(backend, npoles), to_device(backend, coeff),
+                                    to_device(backend, T[1 / m.media[m.medium[k]].eps_inf for k in elements]),
+                                    zero_array(), zero_array(), zero_array(), zero_array(), Ref(false),
+                                    dg3d_poles!(backend, 256))
+end
+
+struct PolesLocal3D{I,Cf,V}
+    slot::I
+    medium::I
+    npoles::I
+    coeff::Cf
+    P::V
+    J::V
+    rP::V
+    rJ::V
+end
+Adapt.@adapt_structure PolesLocal3D
+
+dg_local(s::DispersivePolesDG3DState{ElementKernels}) = PolesLocal3D(s.slot, s.medium, s.npoles, s.coeff, s.P, s.J, s.rP, s.rJ)
+
+@inline function local_rates_3d!(v::PolesLocal3D, f1, f2, f3, f4, f5, f6, q, k, ie, a, b, dt, t, vnp)
+    @inbounds d = Int(v.slot[k])
+    d == 0 && return nothing
+    pole_component_3d!(f1, v, 1, d, q, k, ie, a, b, dt, vnp)
+    pole_component_3d!(f2, v, 2, d, q, k, ie, a, b, dt, vnp)
+    pole_component_3d!(f3, v, 3, d, q, k, ie, a, b, dt, vnp)
+    return nothing
+end
+
+@inline function pole_component_3d!(f, v::PolesLocal3D, c, d, q, k, ie, a, b, dt, ::Val{NP}) where {NP}
+    @inbounds begin
+        md = Int(v.medium[d])
+        P, J, rP, rJ = v.P, v.J, v.rP, v.rJ
+        for p in 1:Int(v.npoles[md])
+            cf = v.coeff[p, md]
+            if iszero(cf.ω₀²)
+                @simd ivdep for i in 1:NP
+                    ∂P, ∂J = pole_rates(cf, zero(a), J[i, d, c, p], q[i, c, k])
+                    f[i] -= ie * ∂P
+                    r_J = muladd(a, rJ[i, d, c, p], dt * ∂J)
+                    rJ[i, d, c, p] = r_J
+                    J[i, d, c, p] = muladd(b, r_J, J[i, d, c, p])
+                end
+            else
+                @simd ivdep for i in 1:NP
+                    ∂P, ∂J = pole_rates(cf, P[i, d, c, p], J[i, d, c, p], q[i, c, k])
+                    f[i] -= ie * ∂P
+                    r_P = muladd(a, rP[i, d, c, p], dt * ∂P)
+                    r_J = muladd(a, rJ[i, d, c, p], dt * ∂J)
+                    rP[i, d, c, p], rJ[i, d, c, p] = r_P, r_J
+                    P[i, d, c, p] = muladd(b, r_P, P[i, d, c, p])
+                    J[i, d, c, p] = muladd(b, r_J, J[i, d, c, p])
+                end
+            end
+        end
+    end
+    return nothing
+end
+
+@kernel unsafe_indices = true function dg3d_poles!(res, P, J, rP, rJ, @Const(q), @Const(elements), @Const(medium),
+                                                   @Const(npoles), @Const(coeff), @Const(inv_eps),
+                                                   a, a_res, b, dt, Ntot, ::Val{NP}) where {NP}
+    idx = @index(Global, Linear)
+    @inbounds if idx ≤ Ntot
+        d = (idx - 1) ÷ NP + 1
+        i = idx - (d - 1) * NP
+        k, md = Int(elements[d]), Int(medium[d])
+        ie = inv_eps[d]
+        np = Int(npoles[md])
+        z = zero(a)
+        E_1, E_2, E_3 = q[i, 1, k], q[i, 2, k], q[i, 3, k]
+        c_1 = c_2 = c_3 = z
+        for p in 1:np
+            cf = coeff[p, md]
+            if iszero(cf.ω₀²)
+                Base.Cartesian.@nexprs 3 c -> begin
+                    jval = J[i, d, c, p]
+                    ∂P, ∂J = pole_rates(cf, z, jval, E_c)
+                    c_c += ∂P
+                    r_J = a == z ? dt * ∂J : muladd(a, rJ[i, d, c, p], dt * ∂J)
+                    rJ[i, d, c, p] = r_J
+                    J[i, d, c, p] = muladd(b, r_J, jval)
+                end
+            else
+                Base.Cartesian.@nexprs 3 c -> begin
+                    pval, jval = P[i, d, c, p], J[i, d, c, p]
+                    ∂P, ∂J = pole_rates(cf, pval, jval, E_c)
+                    c_c += ∂P
+                    r_P = a == z ? dt * ∂P : muladd(a, rP[i, d, c, p], dt * ∂P)
+                    r_J = a == z ? dt * ∂J : muladd(a, rJ[i, d, c, p], dt * ∂J)
+                    rP[i, d, c, p], rJ[i, d, c, p] = r_P, r_J
+                    P[i, d, c, p] = muladd(b, r_P, pval)
+                    J[i, d, c, p] = muladd(b, r_J, jval)
+                end
+            end
+        end
+        s = -dt * ie
+        if a_res == z
+            res[i, 1, k] = s * c_1; res[i, 2, k] = s * c_2; res[i, 3, k] = s * c_3
+        else
+            res[i, 1, k] = muladd(a_res, res[i, 1, k], s * c_1)
+            res[i, 2, k] = muladd(a_res, res[i, 2, k], s * c_2)
+            res[i, 3, k] = muladd(a_res, res[i, 3, k], s * c_3)
+        end
+    end
+end
+
+function apply_term!(s::DispersivePolesDG3DState{NodeKernels}, ws, ::RKStage, info)
+    isempty(s.elements) && return nothing
+    T = eltype(ws.q)
+    a = T(info.a)
+    a_res = s.starts_stage[] ? a : one(T)
+    Ntot = size(ws.q, 1) * length(s.elements)
+    s.update!(ws.res, s.P, s.J, s.rP, s.rJ, ws.q, s.elements, s.medium, s.npoles, s.coeff, s.inv_eps,
+              a, a_res, T(info.b), T(info.dt), Ntot, s.vnp; ndrange = 256 * cld(Ntot, 256))
+    return nothing
+end

@@ -124,7 +124,8 @@ function preflight(io::IO, ws::YeeWorkspace{N}, settings::YeeFDTD, free = nothin
     return nothing
 end
 
-workspace_bytes(ws::DGWorkspace) = (fields = sizeof(ws.q) + sizeof(ws.res), classes = 0,
+workspace_bytes(ws::DGWorkspace) = (fields = sizeof(ws.q) + (ws.q_next === nothing ? 0 : sizeof(ws.q_next)) + sizeof(ws.res),
+                                    classes = 0,
                                     terms = sum(array_bytes, ws.states; init = 0),
                                     monitors = sum(array_bytes, Tuple(ws.monitors); init = 0))
 
@@ -132,18 +133,26 @@ function describe(s::LinearMaxwellDGState)
     return " ($(length(s.straight)) straight and $(length(s.curved)) curved triangles)"
 end
 
+function describe(s::LinearMaxwellDG3DState)
+    return " ($(length(s.straight)) straight and $(length(s.curved)) curved tetrahedra)"
+end
+
 function preflight(io::IO, ws::DGWorkspace, settings::NodalDGTD, free = nothing)
     u, m = ws.units, ws.mesh
     backend = nameof(typeof(ws.backend))
-    println(io, "MagnetoPhotonic ", pkgversion(@__MODULE__), " · NodalDGTD 2D (Eˣ, Eʸ, Hᶻ) · ", backend, " · ", ws.precision)
+    is3d = m isa DGMesh3D
+    label = is3d ? "NodalDGTD 3D (Eˣ, Eʸ, Eᶻ, Hˣ, Hʸ, Hᶻ)" : "NodalDGTD 2D (Eˣ, Eʸ, Hᶻ)"
+    noun = is3d ? "tetrahedra" : "triangles"
+    println(io, "MagnetoPhotonic ", pkgversion(@__MODULE__), " · ", label, " · ", backend, " · ", ws.precision)
     K, Np = nelements(m), nnodes(m)
     sizes = [si(u, r, Length()) for r in m.size]
-    println(io, "  mesh      ", K, " triangles of degree ", m.ref.N, " (", Np, " nodes each, ", K * Np, " in all), ",
+    println(io, "  mesh      ", K, " ", noun, " of degree ", m.ref.N, " (", Np, " nodes each, ", K * Np, " in all), ",
             length(m.curved), " curved; inscribed radius ", format_length(minimum(sizes)), "–", format_length(maximum(sizes)))
-    println(io, "  time step Δt = ", format_time(si(u, m.dt, Time())), " (courant ", settings.courant,
+    limit = is3d ? string(" × the largest stable step ", format_time(si(u, m.dt_limit, Time())), ", measured on this mesh") : ""
+    println(io, "  time step Δt = ", format_time(si(u, m.dt, Time())), " (courant ", settings.courant, limit,
             "), five-stage low-storage Runge–Kutta")
     counts = [count(==(i), m.medium) for i in eachindex(m.media)]
-    media = join(("$(md.name): ε∞ $(md.eps_inf), $(length(md.poles)) pole$(length(md.poles) == 1 ? "" : "s"), $(n) triangles"
+    media = join(("$(md.name): ε∞ $(md.eps_inf), $(length(md.poles)) pole$(length(md.poles) == 1 ? "" : "s"), $(n) $(noun)"
                   for (md, n) in zip(m.media, counts)), "; ")
     println(io, "  media     ", media)
     name(state) = ws.term_names[findfirst(s -> s === state, ws.states)]

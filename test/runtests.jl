@@ -7,6 +7,7 @@ include("reference/slab_rt.jl")
 include("setup.jl")
 include("toy_electron_heat.jl")
 include("dg_meshes.jl")
+include("dg_meshes3d.jl")
 
 @testset "MagnetoPhotonic v1" begin
     include("units.jl")
@@ -23,5 +24,6 @@ include("dg_meshes.jl")
     include("precision.jl")     # check 5: mixed precision
     include("unitful.jl")       # check 6: Unitful inputs
     include("dgtd.jl")          # checks 2.1-A to 2.1-G: nodal DGTD on triangles
+    include("dgtd3d.jl")        # checks 2.2-A to 2.2-G: nodal DGTD on tetrahedra
     ON_CUDA || include("quality.jl")   # check 7: allocations, JET, Aqua (CPU only)
 end

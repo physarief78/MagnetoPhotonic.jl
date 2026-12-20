@@ -12,7 +12,7 @@ module MagnetoPhotonic
 
 using Adapt: Adapt
 using KernelAbstractions
-using LinearAlgebra: Diagonal, SymTridiagonal, dot, eigen
+using LinearAlgebra: Diagonal, SymTridiagonal, Symmetric, UpperTriangular, cholesky, dot, eigen, eigvals, ldiv!, lmul!, mul!, norm
 using Printf
 using StaticArrays: MVector
 
@@ -20,10 +20,10 @@ export OpticalUnits, PrecisionPolicy, Float64Precision, MixedPrecision
 export Medium, Drude, Lorentz, CriticalPoint, permittivity, vacuum
 export Scene, Scene1D, Slab, Box, Sphere, Cylinder, add!
 export MaxwellModel, LinearMaxwell, DispersivePoles, PlaneWavePulse, PointDipole
-export CPML, Periodic, MurBoundary
+export CPML, SphericalPML, Periodic, MurBoundary
 export FluxSpectrum, FieldTrace, EnergyLedger
 export YeeFDTD, VolumeAverage, AnisotropicSubpixel
-export NodalDGTD, TriangleMesh
+export NodalDGTD, TriangleMesh, TetrahedronMesh
 export discretize, step!, solve!, results, fields, set_initial_field!
 
 # The protocol for writing new terms and monitors.
@@ -52,7 +52,9 @@ include("fdtd/raster.jl")
 include("fdtd/subpixel.jl")
 include("fdtd/workspace.jl")
 include("dgtd/reference_triangle.jl")
+include("dgtd/reference_tetrahedron.jl")
 include("dgtd/mesh.jl")
+include("dgtd/mesh3d.jl")
 include("dgtd/workspace.jl")
 include("terms/linear_maxwell.jl")
 include("terms/dispersive_poles.jl")
@@ -60,10 +62,12 @@ include("terms/plane_wave_pulse.jl")
 include("terms/point_dipole.jl")
 include("terms/periodic.jl")
 include("terms/cpml.jl")
+include("terms/spherical_pml.jl")
 include("terms/mur_boundary.jl")
 include("monitors/flux_spectrum.jl")
 include("monitors/field_trace.jl")
 include("monitors/energy_ledger.jl")
+include("dgtd/stable_step.jl")
 include("fdtd/discretize.jl")
 include("dgtd/discretize.jl")
 include("preflight.jl")

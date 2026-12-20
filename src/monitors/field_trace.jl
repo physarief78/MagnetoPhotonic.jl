@@ -92,6 +92,22 @@ function instantiate_monitor(m::FieldTrace, mesh::DGMesh, ctx)
                            record_site!(ctx.backend))
 end
 
+function validate_monitor(m::FieldTrace, model, mesh::DGMesh3D)
+    length(m.position) == 3 || throw(ArgumentError("a FieldTrace in a 3D scene needs 3 coordinates"))
+    return nothing
+end
+
+function instantiate_monitor(m::FieldTrace, mesh::DGMesh3D, ctx)
+    x, y, z = (internal(ctx.units, v, Length()) for v in m.position)
+    _, i = findmin(@. (mesh.x - x)^2 + (mesh.y - y)^2 + (mesh.z - z)^2)
+    n, k = Tuple(i)
+    Np = mesh.npad
+    comp = m.field === :E ? m.component : m.component + 3
+    site = n + Np * (comp - 1) + 6Np * (k - 1)
+    return FieldTraceState(m.field, site, m.every, device_zeros(ctx.backend, field_type(ctx.precision), m.capacity),
+                           record_site!(ctx.backend))
+end
+
 function sample!(s::FieldTraceState, ws::DGWorkspace)
     ws.n % s.every == 0 || return nothing
     k = ws.n ÷ s.every + 1

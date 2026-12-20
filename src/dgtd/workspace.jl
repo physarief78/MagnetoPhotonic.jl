@@ -33,7 +33,7 @@ const LSRK_B = (1432997174477 / 9575080441755, 5161836677717 / 13612068292357, 1
 const LSRK_C = (0.0, 1432997174477 / 9575080441755, 2526269341429 / 6820363962896,
                 2006345519317 / 3224310063776, 2802321613138 / 2924317926251)
 
-"One work-item per element (CPU) or per node (GPU); see [`dg_layout`](@ref)."
+"One work-item per element (CPU) or per node/block (GPU); see [`dg_layout`](@ref)."
 struct ElementKernels end
 struct NodeKernels end
 
@@ -41,35 +41,42 @@ struct NodeKernels end
     dg_layout(backend)
 
 How the DG kernels share out the work. On the CPU (KernelAbstractions' POCL backend) one
-work-item per element, with the nodes in SIMD lanes and the node-local terms fused in: 3
-times faster than one work-item per node on the gold pair. On a GPU one per node.
+work-item per element, with the nodes in SIMD lanes and the node-local terms fused in. On
+a GPU, parallel work-groups over nodes/blocks.
 """
 dg_layout(backend) = backend isa typeof(KernelAbstractions.CPU()) ? ElementKernels() : NodeKernels()
 
 """
     DGWorkspace
 
-Everything a [`NodalDGTD`](@ref) simulation needs at run time: the mesh, the fields in
-internal units on the backend, the Runge–Kutta register, the term states in execution
-order, the monitors and the coupling quantities. Made by [`discretize`](@ref).
+Everything a [`NodalDGTD`](@ref) simulation needs at run time: the 2D or 3D mesh, the
+fields in internal units on the backend, the Runge–Kutta register, the term states in
+execution order, the monitors and the coupling quantities. Made by [`discretize`](@ref).
 
-`q` has the size `(npad, 3, K)`: the nodal values of Eˣ, Eʸ and Hᶻ on each element, in the
-first Np of the `npad` rows ([`padded_nodes`](@ref)). E and H share the time `t`.
+In 2D, `q` has size `(npad, 3, K)` for `(Eˣ, Eʸ, Hᶻ)`. In 3D, `q` has size `(npad, 6, K)`
+for `(Eˣ, Eʸ, Eᶻ, Hˣ, Hʸ, Hᶻ)`. The nodal values sit in the first Np of the `npad` rows
+([`padded_nodes`](@ref) on the CPU; `npad == Np` on a 3D GPU). E and H share the time `t`.
 
 With [`ElementKernels`](@ref) (the CPU) the terms that act node by node (poles, absorbing
 layers, the source's faces) do not run on their own: `locals` holds their arrays, and the
 element kernels of `LinearMaxwell` apply them, so each stage reads and writes every element
 once before the fields update.
+
+On 3D GPUs a second field buffer `q_next` lets bulk elements fuse `q_next = q + b res` into
+the Maxwell stage kernel, swapping `(q, q_next)` after each stage so `ws.q` always holds the
+live field after any step (odd or even).
 """
-mutable struct DGWorkspace{L,P<:PrecisionPolicy,B,A,St<:Tuple,Sc<:Tuple,Lo<:Tuple,Mo,C<:NamedTuple,Mod,U}
+mutable struct DGWorkspace{M<:AbstractDGMesh,L,P<:PrecisionPolicy,B,A,QN,LE,St<:Tuple,Sc<:Tuple,Lo<:Tuple,Mo,C<:NamedTuple,Mod,U}
     const model::Mod
-    const mesh::DGMesh
+    const mesh::M
     const units::OpticalUnits
     const precision::P
     const backend::B
     const layout::L
-    const q::A
+    q::A
+    q_next::QN
     const res::A
+    const local_elements::LE
     const states::St
     const term_names::Vector{String}
     const schedule::Sc
@@ -81,18 +88,46 @@ mutable struct DGWorkspace{L,P<:PrecisionPolicy,B,A,St<:Tuple,Sc<:Tuple,Lo<:Tupl
     t::Float64
 end
 
-dimension(::DGWorkspace) = 2
+dimension(ws::DGWorkspace) = dimension(ws.mesh)
+
+"The workspace `ws` with its mesh replaced by `mesh` (same arrays and states)."
+with_mesh(ws::DGWorkspace, mesh) =
+    DGWorkspace(ws.model, mesh, ws.units, ws.precision, ws.backend, ws.layout, ws.q, ws.q_next, ws.res,
+                ws.local_elements, ws.states, ws.term_names, ws.schedule, ws.locals, ws.monitors,
+                ws.coupling, ws.update!, ws.n, ws.t)
 
 @kernel function rk_update!(q, @Const(res), b)
     i = @index(Global)
     @inbounds q[i] += b * res[i]
 end
 
+@kernel function rk_update_subset!(qn, @Const(q), @Const(res), @Const(elements), b)
+    i, c, e = @index(Global, NTuple)
+    @inbounds begin
+        k = Int(elements[e])
+        qn[i, c, k] = muladd(b, res[i, c, k], q[i, c, k])
+    end
+end
+
+@inline function finish_rk_stage!(ws::DGWorkspace{M,L,P,B,A,Nothing}, b) where {M,L,P,B,A<:AbstractArray}
+    ws.update!(ws.q, ws.res, b; ndrange = length(ws.q))
+    return nothing
+end
+
+@inline function finish_rk_stage!(ws::DGWorkspace{M,L,P,B,A,A}, b) where {M,L,P,B,A<:AbstractArray}
+    if !isempty(ws.local_elements)
+        ws.update!(ws.q_next, ws.q, ws.res, ws.local_elements, b;
+                   ndrange = (size(ws.q, 1), size(ws.q, 2), length(ws.local_elements)))
+    end
+    ws.q, ws.q_next = ws.q_next, ws.q
+    return nothing
+end
+
 """
     step!(ws::DGWorkspace)
 
 Advance by one time step: five Runge–Kutta stages, each running the terms in execution
-order and updating the fields; then the monitors sample. Allocates nothing.
+order and updating the fields; then the monitors sample. Allocates nothing on the CPU.
 """
 function step!(ws::DGWorkspace)
     ws.n == 0 && sample_all!(Tuple(ws.monitors), ws)
@@ -100,7 +135,7 @@ function step!(ws::DGWorkspace)
     for stage in 1:5
         info = StageInfo(ws.n, ws.t + LSRK_C[stage] * dt, dt, LSRK_A[stage], LSRK_B[stage])
         run_stage!(ws.schedule, ws, info)
-        ws.update!(ws.q, ws.res, eltype(ws.q)(info.b); ndrange = length(ws.q))
+        finish_rk_stage!(ws, eltype(ws.q)(info.b))
     end
     ws.n += 1
     ws.t = ws.n * dt
@@ -131,17 +166,31 @@ function solve!(ws::DGWorkspace; tstop)
     return results(ws)
 end
 
-const DG_COMPONENTS = ("Ex", "Ey", "Hz")
+const DG_COMPONENTS_2D = ("Ex", "Ey", "Hz")
+const DG_COMPONENTS_3D = ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
 
-function check_finite(ws::DGWorkspace)
+function check_finite(ws::DGWorkspace{DGMesh})
     all(isfinite, ws.q) && return nothing
     q = Array(ws.q)
     I = CartesianIndices(q)[findfirst(!isfinite, q)]
     n, c, k = Tuple(I)
     u = ws.units
     x, y = si(u, ws.mesh.x[n, k], Length()), si(u, ws.mesh.y[n, k], Length())
-    error("$(DG_COMPONENTS[c]) is $(q[I]) at x = $(format_length(x)), y = $(format_length(y)) (triangle $k) " *
+    error("$(DG_COMPONENTS_2D[c]) is $(q[I]) at x = $(format_length(x)), y = $(format_length(y)) (triangle $k) " *
           "after step $(ws.n) (t = $(format_time(si(u, ws.t, Time())))): the simulation is unstable or a source is not finite")
+end
+
+function check_finite(ws::DGWorkspace{DGMesh3D})
+    all(isfinite, ws.q) && return nothing
+    q = Array(ws.q)
+    I = CartesianIndices(q)[findfirst(!isfinite, q)]
+    n, c, k = Tuple(I)
+    u = ws.units
+    x = si(u, ws.mesh.x[n, k], Length())
+    y = si(u, ws.mesh.y[n, k], Length())
+    z = si(u, ws.mesh.z[n, k], Length())
+    error("$(DG_COMPONENTS_3D[c]) is $(q[I]) at x = $(format_length(x)), y = $(format_length(y)), z = $(format_length(z)) " *
+          "(tetrahedron $k) after step $(ws.n) (t = $(format_time(si(u, ws.t, Time())))): the simulation is unstable or a source is not finite")
 end
 
 function results(ws::DGWorkspace)
@@ -150,28 +199,41 @@ function results(ws::DGWorkspace)
 end
 
 """
-    fields(ws::DGWorkspace) -> (; t, x, y, E, H)
+    fields(ws::DGWorkspace)
 
-Copies of the fields in SI units at the time `t` (s): `E.x`, `E.y` (V/m) and `H.z` (A/m),
-each an Np × K array of nodal values, with the node positions `x`, `y` (m).
+Copies of the fields in SI units at the time `t` (s). In 2D: `(; t, x, y, E = (x, y), H = (; z))`.
+In 3D: `(; t, x, y, z, E = (x, y, z), H = (x, y, z))`.
 """
-function fields(ws::DGWorkspace)
+function fields(ws::DGWorkspace{DGMesh})
     KernelAbstractions.synchronize(ws.backend)
     u, m = ws.units, ws.mesh
     q = Float64.(Array(ws.q))[1:nnodes(m), :, :]
     sE, sH = unit_scale(u, ElectricField()), unit_scale(u, MagneticField())
-    return (; t = si(u, ws.t, Time()), x = m.x .* unit_scale(u, Length()), y = m.y .* unit_scale(u, Length()),
+    sL = unit_scale(u, Length())
+    return (; t = si(u, ws.t, Time()), x = m.x .* sL, y = m.y .* sL,
             E = (x = q[:, 1, :] .* sE, y = q[:, 2, :] .* sE), H = (; z = q[:, 3, :] .* sH))
+end
+
+function fields(ws::DGWorkspace{DGMesh3D})
+    KernelAbstractions.synchronize(ws.backend)
+    u, m = ws.units, ws.mesh
+    q = Float64.(Array(ws.q))[1:nnodes(m), :, :]
+    sE, sH = unit_scale(u, ElectricField()), unit_scale(u, MagneticField())
+    sL = unit_scale(u, Length())
+    return (; t = si(u, ws.t, Time()), x = m.x .* sL, y = m.y .* sL, z = m.z .* sL,
+            E = (x = q[:, 1, :] .* sE, y = q[:, 2, :] .* sE, z = q[:, 3, :] .* sE),
+            H = (x = q[:, 4, :] .* sH, y = q[:, 5, :] .* sH, z = q[:, 6, :] .* sH))
 end
 
 """
     set_initial_field!(ws::DGWorkspace, E; H = nothing)
 
-Set the fields before the first step: `E(x, y)` returns (Eˣ, Eʸ, Eᶻ) in V/m and `H(x, y)`
-returns (Hˣ, Hʸ, Hᶻ) in A/m, both at the time 0 and evaluated at every node. Only Eˣ, Eʸ and
-Hᶻ exist in this discretization; the other components must be zero.
+Set the fields before the first step: `E(r...)` returns `(Eˣ, Eʸ, Eᶻ)` in V/m and `H(r...)`
+returns `(Hˣ, Hʸ, Hᶻ)` in A/m, both at time 0 and evaluated at every node. In 2D, `r` is
+`(x, y)` and only Eˣ, Eʸ and Hᶻ exist: the other components must be zero. In 3D, `r` is
+`(x, y, z)`.
 """
-function set_initial_field!(ws::DGWorkspace, Efun; H = nothing)
+function set_initial_field!(ws::DGWorkspace{DGMesh}, Efun; H = nothing)
     ws.n == 0 || throw(ArgumentError("set_initial_field! works only before the first step"))
     u, m = ws.units, ws.mesh
     q = zeros(eltype(ws.q), size(ws.q))
@@ -195,15 +257,38 @@ function set_initial_field!(ws::DGWorkspace, Efun; H = nothing)
     return ws
 end
 
+function set_initial_field!(ws::DGWorkspace{DGMesh3D}, Efun; H = nothing)
+    ws.n == 0 || throw(ArgumentError("set_initial_field! works only before the first step"))
+    u, m = ws.units, ws.mesh
+    q = zeros(eltype(ws.q), size(ws.q))
+    for k in axes(q, 3), n in 1:nnodes(m)
+        r = (si(u, m.x[n, k], Length()), si(u, m.y[n, k], Length()), si(u, m.z[n, k], Length()))
+        e = Efun(r...)
+        q[n, 1, k] = internal(u, to_si(e[1], ElectricField()), ElectricField())
+        q[n, 2, k] = internal(u, to_si(e[2], ElectricField()), ElectricField())
+        q[n, 3, k] = internal(u, to_si(e[3], ElectricField()), ElectricField())
+        if H !== nothing
+            h = H(r...)
+            q[n, 4, k] = internal(u, to_si(h[1], MagneticField()), MagneticField())
+            q[n, 5, k] = internal(u, to_si(h[2], MagneticField()), MagneticField())
+            q[n, 6, k] = internal(u, to_si(h[3], MagneticField()), MagneticField())
+        end
+    end
+    copyto!(ws.q, q)
+    for s in ws.states
+        refresh_term!(s, ws)
+    end
+    return ws
+end
+
 """
     field_energy(ws::DGWorkspace) -> W
 
-The discrete electromagnetic energy (internal units, per unit length):
-½ Σₖ (ε∞ Eˣᵀ Mₖ Eˣ + ε∞ Eʸᵀ Mₖ Eʸ + Hᶻᵀ Mₖ Hᶻ), with the mass matrices of
-[`mass_matrix`](@ref). The upwind flux and the perfect conductors only remove energy, so
-in a closed domain without sources it never grows.
+The discrete electromagnetic energy in internal units (per unit length in 2D, total in 3D),
+measured with [`mass_matrix`](@ref): ½ Σₖ (ε∞ Eᵀ Mₖ E + Hᵀ Mₖ H). With upwind fluxes and
+perfect-conductor walls, W never grows in a closed source-free domain.
 """
-function field_energy(ws::DGWorkspace)
+function field_energy(ws::DGWorkspace{DGMesh})
     m = ws.mesh
     q = Float64.(Array(ws.q))[1:nnodes(m), :, :]
     W = 0.0
@@ -212,6 +297,24 @@ function field_energy(ws::DGWorkspace)
         ε = m.media[m.medium[k]].eps_inf
         Ex, Ey, Hz = view(q, :, 1, k), view(q, :, 2, k), view(q, :, 3, k)
         W += (ε * (dot(Ex, M, Ex) + dot(Ey, M, Ey)) + dot(Hz, M, Hz)) / 2
+    end
+    return W
+end
+
+function field_energy(ws::DGWorkspace{DGMesh3D})
+    m = ws.mesh
+    q = Float64.(Array(ws.q))[1:nnodes(m), :, :]
+    W = 0.0
+    for k in axes(q, 3)
+        M = mass_matrix(m, k)
+        ε = m.media[m.medium[k]].eps_inf
+        We = dot(view(q, :, 1, k), M, view(q, :, 1, k)) +
+             dot(view(q, :, 2, k), M, view(q, :, 2, k)) +
+             dot(view(q, :, 3, k), M, view(q, :, 3, k))
+        Wh = dot(view(q, :, 4, k), M, view(q, :, 4, k)) +
+             dot(view(q, :, 5, k), M, view(q, :, 5, k)) +
+             dot(view(q, :, 6, k), M, view(q, :, 6, k))
+        W += (ε * We + Wh) / 2
     end
     return W
 end

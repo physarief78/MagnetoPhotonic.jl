@@ -76,6 +76,38 @@ function dg_rod()
     return dg_workspace(scene, disk_mesh(center = c, radius = R, rings = 4))
 end
 
+"A 3D gold cube under a total-field box pulse with 3D CPML layers and a trace."
+function dg_box_3d()
+    L = 1.6e-6
+    scene = Scene(size = (L, L, L)) do s
+        add!(s, Box(gold_cp(); from = (0.6e-6, 0.6e-6, 0.6e-6), to = (1.0e-6, 1.0e-6, 1.0e-6)))
+    end
+    source = PlaneWavePulse(wavelength = 0.7e-6, duration = 4e-15, position = 0.8e-6,
+                            axis = :z, polarization = :x, delay = 2.8e-6 / MP.c₀,
+                            box = ((0.4e-6, 0.4e-6, 0.4e-6), (1.2e-6, 1.2e-6, 1.2e-6)))
+    return dg_workspace(scene, box_mesh_3d(size = (L, L, L), n = (8, 8, 8)); degree = 3,
+                        terms = (LinearMaxwell(), DispersivePoles()),
+                        sources = (source,), boundaries = (CPML(thickness = 0.2e-6),),
+                        monitors = (p = FieldTrace(position = (0.8e-6, 0.8e-6, 0.8e-6), component = :Ex),))
+end
+
+"A curved 3D gold sphere in a SphericalPML ball with a total-field sphere pulse."
+function dg_sphere_3d()
+    c = (1.1e-6, 1.1e-6, 1.1e-6)
+    scene = Scene(size = (2.2e-6, 2.2e-6, 2.2e-6)) do s
+        add!(s, Sphere(gold_cp(); center = c, radius = 0.25e-6))
+    end
+    mesh = ball_mesh_3d(center = c, radii = (0.25e-6, 0.40e-6, 0.55e-6, 0.80e-6, 1.00e-6), subdiv = 1)
+    src = PlaneWavePulse(wavelength = 0.7e-6, duration = 4e-15, position = c[3],
+                         axis = :z, polarization = :x, delay = 2.8e-6 / MP.c₀,
+                         sphere = (c, 0.55e-6))
+    return dg_workspace(scene, mesh; degree = 3,
+                        terms = (LinearMaxwell(), DispersivePoles()),
+                        sources = (src,),
+                        boundaries = (SphericalPML(center = c, inner_radius = 0.80e-6, outer_radius = 1.00e-6),),
+                        monitors = (p = FieldTrace(position = (c[1] + 0.65e-6, c[2], c[3]), component = :Ex),))
+end
+
 """
     step_allocation(ws) -> bytes
 
@@ -89,7 +121,8 @@ step_allocation(ws) = minimum(_ -> @allocated(step!(ws)), 1:5)
 @testset "7. no allocations, type stability, package quality" begin
     # step! allocates nothing, on small and large grids, in 1D and 3D, with smoothing too,
     # and on triangles.
-    for ws in (slab_line(4e-6), slab_line(400e-6), coupled_line(), spheres_3d(1), spheres_3d(3), smoothed_3d(), dg_square(), dg_rod())
+    for ws in (slab_line(4e-6), slab_line(400e-6), coupled_line(), spheres_3d(1), spheres_3d(3), smoothed_3d(),
+               dg_square(), dg_rod(), dg_box_3d(), dg_sphere_3d())
         for _ in 1:20
             step!(ws)
         end
@@ -97,7 +130,7 @@ step_allocation(ws) = minimum(_ -> @allocated(step!(ws)), 1:5)
     end
 
     # No runtime dispatch and no possible method errors inside step!.
-    for ws in (slab_line(4e-6), coupled_line(), spheres_3d(1), smoothed_3d(), dg_square(), dg_rod())
+    for ws in (slab_line(4e-6), coupled_line(), spheres_3d(1), smoothed_3d(), dg_square(), dg_rod(), dg_box_3d(), dg_sphere_3d())
         @test_opt target_modules = (MagnetoPhotonic,) step!(ws)
         @test_call target_modules = (MagnetoPhotonic,) step!(ws)
     end

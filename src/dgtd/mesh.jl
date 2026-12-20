@@ -1,3 +1,8 @@
+abstract type DGGeometryMesh end
+abstract type AbstractDGMesh{D} end
+
+dimension(::AbstractDGMesh{D}) where {D} = D
+
 """
     TriangleMesh(points, triangles)
 
@@ -8,7 +13,7 @@ electric conductors. Where both ends of an edge lie on the circle of a 2D
 [`Sphere`](@ref) and the edge is an interface (or on the boundary of the mesh),
 [`NodalDGTD`](@ref) bends it onto the circle.
 """
-struct TriangleMesh
+struct TriangleMesh <: DGGeometryMesh
     points::Vector{NTuple{2,Float64}}
     triangles::Vector{NTuple{3,Int}}
 end
@@ -34,24 +39,29 @@ Base.show(io::IO, m::TriangleMesh) = print(io, "TriangleMesh(", length(m.points)
 """
     NodalDGTD(; mesh, degree = 4, courant = 0.9)
 
-Nodal discontinuous Galerkin time domain on the triangles of `mesh` (a
-[`TriangleMesh`](@ref)), for 2D scenes with E in the plane (Eˣ, Eʸ, Hᶻ). Each element
-holds Lagrange polynomials of the given `degree` on warp-and-blend nodes; neighbours
-couple through the upwind flux, and time advances with the five-stage, fourth-order
-low-storage Runge–Kutta method of Carpenter and Kennedy (1994). Elements with an edge on
-a circle are curved (isoparametric), and their mass matrix is weight-adjusted (WADG, Chan,
-Hewett and Warburton 2017) with exact quadrature, which keeps the discrete energy bounded.
+Nodal discontinuous Galerkin time domain on `mesh`: a [`TriangleMesh`](@ref) for 2D scenes
+(Eˣ, Eʸ, Hᶻ) or a [`TetrahedronMesh`](@ref) for 3D scenes (Eˣ, Eʸ, Eᶻ, Hˣ, Hʸ, Hᶻ). Each
+element holds Lagrange polynomials of the given `degree`; neighbours couple through the
+upwind flux, and time advances with the five-stage, fourth-order low-storage Runge–Kutta
+method of Carpenter and Kennedy (1994). Elements touching a curved interface are curved
+(isoparametric) and use energy-stable weight-adjusted mass inverses (WADG, Chan, Hewett
+and Warburton 2017).
 
-The time step is `courant` × ⅔ Δr × min r, with Δr the smallest gap between Lobatto
-points on [−1, 1] and r the inscribed radius of each element (for a curved element,
-2 min J / Σ max sJ over its faces); with media of ε∞ < 1 it shrinks by √(min ε∞).
+The time step is `courant` times a stable step:
+
+- in 2D, ⅔ Δr × min r, with Δr the smallest gap between Lobatto points on [−1, 1] and r the
+  inscribed radius of each element (for a curved element, 2 min J / Σ max sJ over its
+  faces); with media of ε∞ < 1 it shrinks by √(min ε∞);
+- in 3D, the largest stable step of the assembled Maxwell operator, measured by
+  [`discretize`](@ref) with [`stable_time_step`](@ref), so `courant = 1` sits at the
+  stability limit of that mesh. An absorbing layer can lower it further (Δt ≤ 0.75 courant / σ_max).
 """
-struct NodalDGTD
-    mesh::TriangleMesh
+struct NodalDGTD{M<:DGGeometryMesh}
+    mesh::M
     degree::Int
     courant::Float64
 end
-NodalDGTD(; mesh::TriangleMesh, degree::Integer = 4, courant = 0.9) = NodalDGTD(mesh, Int(degree), Float64(courant))
+NodalDGTD(; mesh::DGGeometryMesh, degree::Integer = 4, courant = 0.9) = NodalDGTD(mesh, Int(degree), Float64(courant))
 
 """
     medium_at(scene, p) -> Medium
@@ -87,7 +97,7 @@ of factors; curved ones carry their factors at the quadrature points of the
   normals and length factors at the face points;
 - `size`: the size r of each element used for the time step; `dt`.
 """
-struct DGMesh
+struct DGMesh <: AbstractDGMesh{2}
     ref::ReferenceTriangle
     mesh::TriangleMesh
     npad::Int
@@ -122,9 +132,9 @@ degree 1), so that loops over the nodes of an element fill whole SIMD vectors.
 """
 padded_nodes(Np) = Np ≤ 4 ? 4 : 8cld(Np, 8)
 
-dimension(::DGMesh) = 2
 nelements(m::DGMesh) = size(m.x, 2)
 nnodes(m::DGMesh) = size(m.x, 1)
+ncomponents(::DGMesh) = 3
 
 # Faces f = 1, 2, 3 join the vertices (1, 2), (2, 3), (1, 3) of a counterclockwise triangle.
 const FACE_VERTICES = ((1, 2), (2, 3), (1, 3))

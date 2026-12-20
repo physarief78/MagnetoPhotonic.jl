@@ -1,8 +1,9 @@
 """
     supports_dg(term_or_monitor) -> Bool
 
-Whether [`NodalDGTD`](@ref) can run the term or monitor. At this stage: `LinearMaxwell`,
-`DispersivePoles`, `PlaneWavePulse` with a total-field box, `CPML` and `FieldTrace`.
+Whether [`NodalDGTD`](@ref) can run the term or monitor: `LinearMaxwell`, `DispersivePoles`,
+`PlaneWavePulse` (with a total-field `box` or 3D `sphere`), `CPML`, `SphericalPML` and
+`FieldTrace`.
 """
 supports_dg(x) = false
 
@@ -16,18 +17,18 @@ method of `local_rates!`; `nothing` for the other terms.
 dg_local(state) = nothing
 
 """
-    discretize(model, settings::NodalDGTD; backend = CPU(), precision = Float64Precision(),
-               units = OpticalUnits(), verbose = true) -> workspace
+    dg_active_elements(state, K) -> Vector{Int32}
 
-Put a 2D `model` on the triangles of `settings.mesh`: curve the edges on circles, check
-that the mesh follows the interfaces, check every term and monitor, instantiate them in
-execution order on `backend`, and print a preflight summary. The fields are Eˣ, Eʸ and Hᶻ.
+Host list of element indices touched by a non-Maxwell DG term. Used on 3D GPUs so bulk
+elements without local terms write `q_next` directly inside `LinearMaxwell`. Any custom
+term that does not specialize this defaults to all elements `1:K`.
 """
-function discretize(model::MaxwellModel{<:Scene{2}}, settings::NodalDGTD; backend = CPU(),
-                    precision::PrecisionPolicy = Float64Precision(), units::OpticalUnits = OpticalUnits(),
-                    verbose::Bool = true)
-    free = free_memory(backend)
-    mesh = dg_mesh(model.scene, settings, units)
+dg_active_elements(state, K::Int) = Int32.(1:K)
+dg_started_mask(state) = 0x01
+supports_starts_stage(state) = false
+set_starts_stage!(state, ::Bool) = nothing
+
+function _build_dg_workspace(model, mesh, settings, backend, precision, units, verbose, free; report = true)
     terms = all_terms(model)
     for t in terms
         supports_dg(t) || throw(ArgumentError("$(term_name(t)) is not available with NodalDGTD yet"))
@@ -40,6 +41,9 @@ function discretize(model::MaxwellModel{<:Scene{2}}, settings::NodalDGTD; backen
     end
     order = execution_order(model)
     ordered = [terms[i] for i in order]
+    layout = dg_layout(backend)
+    # Instantiate the terms in execution order. On a 3D GPU the stage schedule and the
+    # `has_local` mask of LinearMaxwell are set afterwards, once every term's elements are known.
     states = Any[]
     ctx = (; mesh, units, precision, backend, model, terms = ordered, states,
            coupling = Dict{Symbol,Any}(), providers = Dict{Symbol,Any}())
@@ -51,7 +55,6 @@ function discretize(model::MaxwellModel{<:Scene{2}}, settings::NodalDGTD; backen
         end
         push!(states, state)
     end
-    layout = dg_layout(backend)
     fused = layout isa ElementKernels
     schedule = Tuple(s for s in states if runs_at(s, RKStage()) && !(fused && dg_local(s) !== nothing))
     locals = fused ? Tuple(dg_local(s) for s in states if dg_local(s) !== nothing) : ()
@@ -59,20 +62,114 @@ function discretize(model::MaxwellModel{<:Scene{2}}, settings::NodalDGTD; backen
     names = sort!(collect(keys(ctx.coupling)))
     coupling = NamedTuple{Tuple(names)}(Tuple(ctx.coupling[name] for name in names))
     T = field_type(precision)
-    dims = (mesh.npad, 3, nelements(mesh))
-    ws = DGWorkspace(model, mesh, units, precision, backend, layout, device_zeros(backend, T, dims...),
-                     device_zeros(backend, T, dims...), Tuple(states),
-                     [term_name(t) for t in ordered], schedule, locals, monitors, coupling, rk_update!(backend), 0, 0.0)
+    K = nelements(mesh)
+    dims = (mesh.npad, ncomponents(mesh), K)
+    pingpong = mesh isa DGMesh3D && layout isa NodeKernels
+    q = device_zeros(backend, T, dims...)
+    res = device_zeros(backend, T, dims...)
+    if pingpong
+        q_next = device_zeros(backend, T, dims...)
+        non_maxwell = [s for s in schedule if !(s isa LinearMaxwellDG3DState)]
+        touch = zeros(Int, K)
+        mask_host = zeros(UInt8, K)
+        for s in non_maxwell
+            mbit = dg_started_mask(s)
+            for k in dg_active_elements(s, K)
+                touch[k] += 1
+                mask_host[k] = mbit
+            end
+        end
+        can_fuse = all(supports_starts_stage, non_maxwell) && all(≤(1), touch)
+        if can_fuse
+            # Every non-Maxwell term owns a disjoint subset of elements: run them first to
+            # initialize `res`, then run LinearMaxwell last to finish `res` and write `q_next`
+            # for all K elements in one pass (no separate rk_update_subset! launch).
+            for s in non_maxwell
+                set_starts_stage!(s, true)
+            end
+            states[1].fused_local[] = true
+            copyto!(states[1].has_local, mask_host)
+            schedule = Tuple(vcat(non_maxwell, Any[states[1]]))
+            local_elems_host = Int32[]
+        else
+            states[1].fused_local[] = false
+            copyto!(states[1].has_local, UInt8.(touch .> 0))
+            local_elems_host = Int32.(findall(>(0), touch))
+        end
+        local_elements = to_device(backend, local_elems_host)
+        update! = rk_update_subset!(backend)
+    else
+        q_next = nothing
+        local_elements = Int32[]
+        update! = rk_update!(backend)
+    end
+    ws = DGWorkspace(model, mesh, units, precision, backend, layout, q, q_next, res, local_elements,
+                     Tuple(states), [term_name(t) for t in ordered], schedule, locals, monitors,
+                     coupling, update!, 0, 0.0)
+    if report
+        verbose && preflight(stdout, ws, settings, free)
+        warn_memory(ws, free)
+    end
+    return ws
+end
+
+"""
+    discretize(model, settings::NodalDGTD; backend = CPU(), precision = Float64Precision(),
+               units = OpticalUnits(), verbose = true) -> workspace
+
+Put a 2D `model` on a [`TriangleMesh`](@ref) or a 3D `model` on a [`TetrahedronMesh`](@ref):
+curve sphere interfaces, check conformity and media, validate and instantiate every term
+and monitor on `backend`, and print a preflight summary. In 3D the time step is measured on
+the assembled operator ([`stable_time_step`](@ref)), which takes a few seconds to a minute.
+"""
+function discretize(model::MaxwellModel{<:Scene{2}}, settings::NodalDGTD{TriangleMesh}; backend = CPU(),
+                    precision::PrecisionPolicy = Float64Precision(), units::OpticalUnits = OpticalUnits(),
+                    verbose::Bool = true)
+    free = free_memory(backend)
+    mesh = dg_mesh(model.scene, settings, units)
+    return _build_dg_workspace(model, mesh, settings, backend, precision, units, verbose, free)
+end
+
+"Largest effective PML damping rate (internal units) of any CPML or SphericalPML in `model`."
+function pml_sigma_peak(model, units::OpticalUnits)
+    smax = 0.0
+    for t in all_terms(model)
+        if t isa CPML
+            d = internal(units, t.thickness, Length())
+            nax = isempty(t.axes) ? 3 : length(t.axes)
+            smax = max(smax, min(2, nax) * (-(t.order + 1) * log(t.reflection) / (2d)))
+        elseif t isa SphericalPML
+            W = internal(units, t.outer_radius - t.inner_radius, Length())
+            smax = max(smax, -(t.order + 1) * log(t.reflection) / (2W))
+        end
+    end
+    return smax
+end
+
+function discretize(model::MaxwellModel{<:Scene{3}}, settings::NodalDGTD{TetrahedronMesh}; backend = CPU(),
+                    precision::PrecisionPolicy = Float64Precision(), units::OpticalUnits = OpticalUnits(),
+                    verbose::Bool = true)
+    free = free_memory(backend)
+    mesh = dg_mesh(model.scene, settings, units; pad = dg_layout(backend) isa ElementKernels)
+    ws = _build_dg_workspace(model, mesh, settings, backend, precision, units, verbose, free; report = false)
+    limit = stable_time_step(ws)
+    dt = settings.courant * limit
+    # A strongly graded absorbing layer adds rates up to σ_max; keep σ_max Δt below 0.75 courant.
+    σ = pml_sigma_peak(model, units)
+    σ > 0 && (dt = min(dt, 0.75 * settings.courant / σ))
+    ws = with_mesh(ws, with_time_step(mesh, limit, dt))
     verbose && preflight(stdout, ws, settings, free)
     warn_memory(ws, free)
     return ws
 end
 
-discretize(model::MaxwellModel{<:Scene{N}}, ::NodalDGTD; kwargs...) where {N} =
-    throw(ArgumentError("NodalDGTD works in 2D scenes so far; this scene is $(N)D"))
+discretize(model::MaxwellModel{<:Scene{N}}, settings::NodalDGTD; kwargs...) where {N} =
+    throw(ArgumentError("NodalDGTD cannot put a $(N)D scene on a $(nameof(typeof(settings.mesh))): " *
+                        "use TriangleMesh in 2D and TetrahedronMesh in 3D"))
 
 supports_dg(::LinearMaxwell) = true
 supports_dg(::DispersivePoles) = true
 supports_dg(::PlaneWavePulse) = true
 supports_dg(::CPML) = true
+supports_dg(::SphericalPML) = true
 supports_dg(::FieldTrace) = true

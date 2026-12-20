@@ -12,6 +12,7 @@ const MP = MagnetoPhotonic
 include(joinpath(@__DIR__, "..", "setup.jl"))
 include(joinpath(@__DIR__, "..", "toy_electron_heat.jl"))
 include(joinpath(@__DIR__, "..", "dg_meshes.jl"))
+include(joinpath(@__DIR__, "..", "dg_meshes3d.jl"))
 
 "A 30 nm gold slab in a closed 3 µm box, an initial pulse, lagged electron heating and a ledger."
 function heated_line(backend)
@@ -112,9 +113,44 @@ function dg_rod(backend)
     return ws, 15e-15
 end
 
+"NodalDGTD 3D: a gold cube under a total-field box pulse, with 3D CPML layers and traces."
+function dg3d_box(backend)
+    L = 1.6e-6
+    scene = Scene(size = (L, L, L)) do s
+        add!(s, Box(gold_cp(); from = (0.6e-6, 0.6e-6, 0.6e-6), to = (1.0e-6, 1.0e-6, 1.0e-6)))
+    end
+    model = MaxwellModel(scene; terms = (LinearMaxwell(), DispersivePoles()),
+        sources = (PlaneWavePulse(wavelength = 0.7e-6, duration = 4e-15, position = 0.8e-6, axis = :z, polarization = :x,
+                                  delay = 2.8e-6 / MP.c₀, box = ((0.4e-6, 0.4e-6, 0.4e-6), (1.2e-6, 1.2e-6, 1.2e-6))),),
+        boundaries = (CPML(thickness = 0.2e-6, reflection = 1e-6),),
+        monitors = (p = FieldTrace(position = (0.8e-6, 0.8e-6, 0.8e-6), component = :Ex),
+                    q = FieldTrace(position = (1.3e-6, 0.8e-6, 0.8e-6), component = :Hy)))
+    ws = discretize(model, NodalDGTD(mesh = box_mesh_3d(size = (L, L, L), n = (8, 8, 8)), degree = 3);
+                    backend, verbose = false)
+    return ws, 12e-15
+end
+
+"NodalDGTD 3D: a curved gold sphere inside a SphericalPML ball with a total-field sphere pulse."
+function dg3d_sphere(backend)
+    c = (1.1e-6, 1.1e-6, 1.1e-6)
+    scene = Scene(size = (2.2e-6, 2.2e-6, 2.2e-6)) do s
+        add!(s, Sphere(gold_cp(); center = c, radius = 0.25e-6))
+    end
+    model = MaxwellModel(scene; terms = (LinearMaxwell(), DispersivePoles()),
+        sources = (PlaneWavePulse(wavelength = 0.7e-6, duration = 4e-15, position = c[3], axis = :z, polarization = :x,
+                                  delay = 2.8e-6 / MP.c₀, sphere = (c, 0.55e-6)),),
+        boundaries = (SphericalPML(center = c, inner_radius = 0.80e-6, outer_radius = 1.00e-6),),
+        monitors = (p = FieldTrace(position = (c[1] + 0.65e-6, c[2], c[3]), component = :Ex),
+                    q = FieldTrace(position = (c[1], c[2], c[3] + 0.65e-6), component = :Hy)))
+    ws = discretize(model, NodalDGTD(mesh = ball_mesh_3d(center = c, radii = (0.25e-6, 0.40e-6, 0.55e-6, 0.80e-6, 1.00e-6), subdiv = 1),
+                                     degree = 3); backend, verbose = false)
+    return ws, 15e-15
+end
+
 "The fields of either kind of workspace, as one array."
 state(ws::MP.YeeWorkspace) = (Array(ws.E), Array(ws.H))
-state(ws::MP.DGWorkspace) = (f = MP.fields(ws); (cat(f.E.x, f.E.y; dims = 3), f.H.z))
+state(ws::MP.DGWorkspace{MP.DGMesh}) = (f = MP.fields(ws); (cat(f.E.x, f.E.y; dims = 3), f.H.z))
+state(ws::MP.DGWorkspace{MP.DGMesh3D}) = (f = MP.fields(ws); (cat(f.E.x, f.E.y, f.E.z; dims = 3), cat(f.H.x, f.H.y, f.H.z; dims = 3)))
 
 "Largest difference of two arrays relative to the largest entry of the first."
 relative(a, b) = maximum(abs.(a .- b)) / maximum(abs, a)
@@ -130,7 +166,7 @@ function result_difference(r1, r2)
 end
 
 @testset "CPU and CUDA agree in Float64" begin
-    for build in (heated_line, dipole_plane, sphere_cell, smoothed_cell, dg_square, dg_rod)
+    for build in (heated_line, dipole_plane, sphere_cell, smoothed_cell, dg_square, dg_rod, dg3d_box, dg3d_sphere)
         cpu, tstop = build(MP.KernelAbstractions.CPU())
         gpu, _ = build(CUDABackend())
         r_cpu, r_gpu = solve!(cpu; tstop), solve!(gpu; tstop)

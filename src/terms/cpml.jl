@@ -183,7 +183,7 @@ end
 function pml_sigma(p::CPML, x, L, units)
     d = internal(units, p.thickness, Length())
     ρ = x < d ? (d - x) / d : x > L - d ? (x - (L - d)) / d : 0.0
-    ρ > 0 || return 0.0
+    ρ > 1e-9 || return 0.0
     return -(p.order + 1) * log(p.reflection) / (2d) * ρ^p.order
 end
 
@@ -307,8 +307,8 @@ function apply_term!(s::CPMLDGState{NodeKernels}, ws, ::RKStage, info)
     return nothing
 end
 
-"Whether the point (x, y) (m) lies inside a layer of the CPML of a DG model."
-function inside_cpml(model, ::DGMesh, a, x)
+"Whether the point lies inside a layer of the CPML of a DG model along axis `a`."
+function inside_cpml(model, ::AbstractDGMesh, a, x)
     for t in all_terms(model)
         t isa CPML || continue
         (isempty(t.axes) || a in t.axes) || continue
@@ -316,4 +316,181 @@ function inside_cpml(model, ::DGMesh, a, x)
         (x < t.thickness || x > L - t.thickness) && return true
     end
     return false
+end
+
+# ---------------------------------------------------------------------------------------
+# 3D Nodal DGTD: Cartesian uniaxial PML using the exact one-auxiliary-variable identity
+#
+#     (s + σₐ)(s + σ_b) / (s + σ_c) = s + (σₐ + σ_b − σ_c) + (σₐ − σ_c)(σ_b − σ_c) / (s + σ_c),
+#
+# so for every component U_c ∈ {E_c, H_c} with cyclic axes (a, b):
+#
+#     ∂ₜU_c = (Maxwell curl)_c − (σₐ + σ_b − σ_c) U_c − (σₐ − σ_c)(σ_b − σ_c) P_c,
+#     ∂ₜP_c = U_c − σ_c P_c.
+#
+# Non-dispersive dielectrics (ε∞ > 1) are matched automatically because ε∞ divides only
+# ∇×H while coordinate stretching s_k = 1 + σ_k / (−iω) is identical for E and H.
+
+covered_axes(p::CPML, ::DGMesh3D) = isempty(p.axes) ? [1, 2, 3] : p.axes
+
+function validate_term(p::CPML, model, m::DGMesh3D)
+    p.kappa_max == 1 && p.alpha_max == 0 || throw(ArgumentError(
+        "with NodalDGTD a CPML has kappa_max = 1 and alpha_max = 0 so far"))
+    for a in covered_axes(p, m)
+        a ≤ 3 || throw(ArgumentError("a CPML along :$(AXIS_NAMES[a]) needs a scene with that axis"))
+        2p.thickness < model.scene.size[a] || throw(ArgumentError(
+            "the CPML layers along :$(AXIS_NAMES[a]) ($(p.thickness) m each) do not fit in the scene"))
+    end
+    count(t -> t isa CPML, all_terms(model)) == 1 || throw(ArgumentError("with NodalDGTD give one CPML for all its axes"))
+    return nothing
+end
+
+struct CPMLDG3DState{L,S,I,V,K}
+    layout::L
+    vnp::S
+    elements::I
+    elements_host::Vector{Int32}
+    slot::I
+    σ::V                # npad × Kp × 3: σₓ, σ_y, σ_z at each node
+    aux::V              # npad × Kp × 6: Pˣ, Pʸ, Pᶻ, Qˣ, Qʸ, Qᶻ
+    r::V                # Runge–Kutta register for aux
+    starts_stage::Base.RefValue{Bool}
+    update!::K
+end
+
+dg_active_elements(s::CPMLDG3DState, K::Int) = s.elements_host
+supports_starts_stage(::CPMLDG3DState) = true
+set_starts_stage!(s::CPMLDG3DState, flag::Bool) = (s.starts_stage[] = flag; nothing)
+
+function instantiate_term(p::CPML, m::DGMesh3D, ctx)
+    T, backend, u = field_type(ctx.precision), ctx.backend, ctx.units
+    L = (internal(u, ctx.model.scene.size[1], Length()),
+         internal(u, ctx.model.scene.size[2], Length()),
+         internal(u, ctx.model.scene.size[3], Length()))
+    axes_ = covered_axes(p, m)
+    has_ax = (1 in axes_, 2 in axes_, 3 in axes_)
+    σ_at(a, v) = has_ax[a] ? pml_sigma(p, v, L[a], u) : 0.0
+    Np = nnodes(m)
+    elements = Int32[]
+    profile = Float64[]
+    for k in 1:nelements(m)
+        any_in = false
+        for n in 1:Np
+            if σ_at(1, m.x[n, k]) > 0 || σ_at(2, m.y[n, k]) > 0 || σ_at(3, m.z[n, k]) > 0
+                any_in = true
+                break
+            end
+        end
+        any_in || continue
+        is_dispersive(m.media[m.medium[k]]) && throw(ArgumentError(
+            "tetrahedron $k holds the $(m.media[m.medium[k]]) inside a CPML layer; NodalDGTD keeps dispersive media out of the layers so far"))
+        push!(elements, Int32(k))
+        for n in 1:Np
+            push!(profile, σ_at(1, m.x[n, k]), σ_at(2, m.y[n, k]), σ_at(3, m.z[n, k]))
+        end
+    end
+    Kp = length(elements)
+    σ = zeros(m.npad, Kp, 3)
+    if Kp > 0
+        raw = reshape(profile, 3, Np, Kp)
+        for a in 1:3, e in 1:Kp, n in 1:Np
+            σ[n, e, a] = raw[a, n, e]
+        end
+    end
+    slot = zeros(Int32, nelements(m))
+    for (e, k) in enumerate(elements)
+        slot[k] = Int32(e)
+    end
+    return CPMLDG3DState(dg_layout(backend), Val(m.npad), to_device(backend, elements), elements, to_device(backend, slot),
+                         to_device(backend, T.(σ)), device_zeros(backend, T, m.npad, Kp, 6),
+                         device_zeros(backend, T, m.npad, Kp, 6), Ref(false), dg3d_pml!(backend, 256))
+end
+
+@inline function uniaxial_pml_component(σa, σb, σc, U, P)
+    dU = -((σa + σb - σc) * U + (σa - σc) * (σb - σc) * P)
+    dP = U - σc * P
+    return dU, dP
+end
+
+struct PMLLocal3D{I,V}
+    slot::I
+    σ::V
+    aux::V
+    r::V
+end
+Adapt.@adapt_structure PMLLocal3D
+
+dg_local(s::CPMLDG3DState{ElementKernels}) = PMLLocal3D(s.slot, s.σ, s.aux, s.r)
+
+@inline function local_rates_3d!(v::PMLLocal3D, f1, f2, f3, f4, f5, f6, q, k, ie, a, b, dt, t, ::Val{NP}) where {NP}
+    @inbounds begin
+        e = Int(v.slot[k])
+        e == 0 && return nothing
+        σ, aux, reg = v.σ, v.aux, v.r
+        @simd ivdep for i in 1:NP
+            σx, σy, σz = σ[i, e, 1], σ[i, e, 2], σ[i, e, 3]
+            d1, p1 = uniaxial_pml_component(σy, σz, σx, q[i, 1, k], aux[i, e, 1])
+            d2, p2 = uniaxial_pml_component(σz, σx, σy, q[i, 2, k], aux[i, e, 2])
+            d3, p3 = uniaxial_pml_component(σx, σy, σz, q[i, 3, k], aux[i, e, 3])
+            d4, p4 = uniaxial_pml_component(σy, σz, σx, q[i, 4, k], aux[i, e, 4])
+            d5, p5 = uniaxial_pml_component(σz, σx, σy, q[i, 5, k], aux[i, e, 5])
+            d6, p6 = uniaxial_pml_component(σx, σy, σz, q[i, 6, k], aux[i, e, 6])
+            f1[i] += d1; f2[i] += d2; f3[i] += d3
+            f4[i] += d4; f5[i] += d5; f6[i] += d6
+            r1 = muladd(a, reg[i, e, 1], dt * p1); reg[i, e, 1] = r1; aux[i, e, 1] = muladd(b, r1, aux[i, e, 1])
+            r2 = muladd(a, reg[i, e, 2], dt * p2); reg[i, e, 2] = r2; aux[i, e, 2] = muladd(b, r2, aux[i, e, 2])
+            r3 = muladd(a, reg[i, e, 3], dt * p3); reg[i, e, 3] = r3; aux[i, e, 3] = muladd(b, r3, aux[i, e, 3])
+            r4 = muladd(a, reg[i, e, 4], dt * p4); reg[i, e, 4] = r4; aux[i, e, 4] = muladd(b, r4, aux[i, e, 4])
+            r5 = muladd(a, reg[i, e, 5], dt * p5); reg[i, e, 5] = r5; aux[i, e, 5] = muladd(b, r5, aux[i, e, 5])
+            r6 = muladd(a, reg[i, e, 6], dt * p6); reg[i, e, 6] = r6; aux[i, e, 6] = muladd(b, r6, aux[i, e, 6])
+        end
+    end
+    return nothing
+end
+
+@kernel unsafe_indices = true function dg3d_pml!(res, aux, reg, @Const(q), @Const(elements), @Const(σ),
+                                                 a, a_res, b, dt, Ntot, ::Val{NP}) where {NP}
+    idx = @index(Global, Linear)
+    @inbounds if idx ≤ Ntot
+        e = (idx - 1) ÷ NP + 1
+        i = idx - (e - 1) * NP
+        k = Int(elements[e])
+        σx, σy, σz = σ[i, e, 1], σ[i, e, 2], σ[i, e, 3]
+        a1, a2, a3, a4, a5, a6 = aux[i, e, 1], aux[i, e, 2], aux[i, e, 3], aux[i, e, 4], aux[i, e, 5], aux[i, e, 6]
+        d1, p1 = uniaxial_pml_component(σy, σz, σx, q[i, 1, k], a1)
+        d2, p2 = uniaxial_pml_component(σz, σx, σy, q[i, 2, k], a2)
+        d3, p3 = uniaxial_pml_component(σx, σy, σz, q[i, 3, k], a3)
+        d4, p4 = uniaxial_pml_component(σy, σz, σx, q[i, 4, k], a4)
+        d5, p5 = uniaxial_pml_component(σz, σx, σy, q[i, 5, k], a5)
+        d6, p6 = uniaxial_pml_component(σx, σy, σz, q[i, 6, k], a6)
+        z = zero(a)
+        if a_res == z
+            res[i, 1, k] = dt * d1; res[i, 2, k] = dt * d2; res[i, 3, k] = dt * d3
+            res[i, 4, k] = dt * d4; res[i, 5, k] = dt * d5; res[i, 6, k] = dt * d6
+        else
+            res[i, 1, k] = muladd(a_res, res[i, 1, k], dt * d1)
+            res[i, 2, k] = muladd(a_res, res[i, 2, k], dt * d2)
+            res[i, 3, k] = muladd(a_res, res[i, 3, k], dt * d3)
+            res[i, 4, k] = muladd(a_res, res[i, 4, k], dt * d4)
+            res[i, 5, k] = muladd(a_res, res[i, 5, k], dt * d5)
+            res[i, 6, k] = muladd(a_res, res[i, 6, k], dt * d6)
+        end
+        r1 = a == z ? dt * p1 : muladd(a, reg[i, e, 1], dt * p1); reg[i, e, 1] = r1; aux[i, e, 1] = muladd(b, r1, a1)
+        r2 = a == z ? dt * p2 : muladd(a, reg[i, e, 2], dt * p2); reg[i, e, 2] = r2; aux[i, e, 2] = muladd(b, r2, a2)
+        r3 = a == z ? dt * p3 : muladd(a, reg[i, e, 3], dt * p3); reg[i, e, 3] = r3; aux[i, e, 3] = muladd(b, r3, a3)
+        r4 = a == z ? dt * p4 : muladd(a, reg[i, e, 4], dt * p4); reg[i, e, 4] = r4; aux[i, e, 4] = muladd(b, r4, a4)
+        r5 = a == z ? dt * p5 : muladd(a, reg[i, e, 5], dt * p5); reg[i, e, 5] = r5; aux[i, e, 5] = muladd(b, r5, a5)
+        r6 = a == z ? dt * p6 : muladd(a, reg[i, e, 6], dt * p6); reg[i, e, 6] = r6; aux[i, e, 6] = muladd(b, r6, a6)
+    end
+end
+
+function apply_term!(s::CPMLDG3DState{NodeKernels}, ws, ::RKStage, info)
+    isempty(s.elements) && return nothing
+    T = eltype(ws.q)
+    a = T(info.a)
+    a_res = s.starts_stage[] ? a : one(T)
+    Ntot = size(ws.q, 1) * length(s.elements)
+    s.update!(ws.res, s.aux, s.r, ws.q, s.elements, s.σ, a, a_res, T(info.b), T(info.dt), Ntot, s.vnp;
+              ndrange = 256 * cld(Ntot, 256))
+    return nothing
 end
