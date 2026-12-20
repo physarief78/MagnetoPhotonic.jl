@@ -71,3 +71,39 @@ function result(s::FieldTraceState, ws)
     scale = unit_scale(u, s.field === :E ? ElectricField() : MagneticField())
     return (; t, values = Float64.(Array(s.values)[1:count]) .* scale)
 end
+
+# Nodal DGTD: the node nearest to the position, of the first element that has it. E and H
+# share the time of the step.
+
+function validate_monitor(m::FieldTrace, model, mesh::DGMesh)
+    length(m.position) == 2 || throw(ArgumentError("a FieldTrace in a 2D scene needs 2 coordinates"))
+    (m.field, m.component) in ((:E, 1), (:E, 2), (:H, 3)) || throw(ArgumentError(
+        "NodalDGTD in 2D holds Eˣ, Eʸ and Hᶻ; a FieldTrace of $(m.field)$(AXIS_NAMES[m.component]) has nothing to record"))
+    return nothing
+end
+
+function instantiate_monitor(m::FieldTrace, mesh::DGMesh, ctx)
+    x, y = (internal(ctx.units, v, Length()) for v in m.position)
+    _, i = findmin(@. (mesh.x - x)^2 + (mesh.y - y)^2)
+    n, k = Tuple(i)
+    Np = mesh.npad
+    site = n + Np * (m.component - 1) + 3Np * (k - 1)
+    return FieldTraceState(m.field, site, m.every, device_zeros(ctx.backend, field_type(ctx.precision), m.capacity),
+                           record_site!(ctx.backend))
+end
+
+function sample!(s::FieldTraceState, ws::DGWorkspace)
+    ws.n % s.every == 0 || return nothing
+    k = ws.n ÷ s.every + 1
+    k ≤ length(s.values) || return nothing
+    s.record!(s.values, ws.q, s.site, k; ndrange = 1)
+    return nothing
+end
+
+function result(s::FieldTraceState, ws::DGWorkspace)
+    u = ws.units
+    count = min(ws.n ÷ s.every + 1, length(s.values))
+    t = [si(u, (k - 1) * s.every * ws.mesh.dt, Time()) for k in 1:count]
+    scale = unit_scale(u, s.field === :E ? ElectricField() : MagneticField())
+    return (; t, values = Float64.(Array(s.values)[1:count]) .* scale)
+end

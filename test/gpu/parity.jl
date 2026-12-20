@@ -1,5 +1,6 @@
 # The CPU and CUDA backends give the same results in Float64, on problems in 1D, 2D and
-# 3D that use every term and monitor; and a CUDA step allocates little on the host.
+# 3D that use every term and monitor, with YeeFDTD and with NodalDGTD (whose CPU and GPU
+# kernels share out the work differently); and a CUDA step allocates little on the host.
 # Not part of Pkg.test. Run it with an environment that has MagnetoPhotonic and CUDA:
 #
 #     julia --project=<environment with CUDA> test/gpu/parity.jl
@@ -10,6 +11,7 @@ using MagnetoPhotonic, CUDA, Test, Printf
 const MP = MagnetoPhotonic
 include(joinpath(@__DIR__, "..", "setup.jl"))
 include(joinpath(@__DIR__, "..", "toy_electron_heat.jl"))
+include(joinpath(@__DIR__, "..", "dg_meshes.jl"))
 
 "A 30 nm gold slab in a closed 3 µm box, an initial pulse, lagged electron heating and a ledger."
 function heated_line(backend)
@@ -79,6 +81,41 @@ function smoothed_cell(backend)
     return ws, 30e-15
 end
 
+"NodalDGTD: a gold square under a pulse from a total-field box, with CPML layers and a trace."
+function dg_square(backend)
+    scene = Scene(size = (2.0e-6, 1.6e-6)) do s
+        add!(s, Box(gold_cp(); from = (0.9e-6, 0.7e-6), to = (1.1e-6, 0.9e-6)))
+    end
+    model = MaxwellModel(scene; terms = (LinearMaxwell(), DispersivePoles()),
+        sources = (PlaneWavePulse(wavelength = 0.7e-6, duration = 4e-15, position = 1.0e-6, axis = :x, polarization = :y,
+                                  delay = 3e-6 / MP.c₀, box = ((0.6e-6, 0.5e-6), (1.4e-6, 1.1e-6))),),
+        boundaries = (CPML(thickness = 0.3e-6),),
+        monitors = (p = FieldTrace(position = (1.0e-6, 0.8e-6), component = :Ey),
+                    q = FieldTrace(position = (1.5e-6, 0.8e-6), component = :Hz)))
+    ws = discretize(model, NodalDGTD(mesh = rectangle_mesh(size = (2.0e-6, 1.6e-6), n = (20, 16)), degree = 4);
+                    backend, verbose = false)
+    return ws, 15e-15
+end
+
+"NodalDGTD: a curved gold rod in a circular cavity, from a pulse of Hᶻ."
+function dg_rod(backend)
+    R, c = 1e-6, (1.1e-6, 1.1e-6)
+    scene = Scene(size = (2.2e-6, 2.2e-6)) do s
+        add!(s, Sphere(vacuum; center = c, radius = R))
+        add!(s, Sphere(gold_cp(); center = c, radius = R / 2))
+    end
+    model = MaxwellModel(scene; terms = (LinearMaxwell(), DispersivePoles()),
+                         monitors = (p = FieldTrace(position = (c[1] + 0.75R, c[2]), component = :Ex),))
+    ws = discretize(model, NodalDGTD(mesh = disk_mesh(center = c, radius = R, rings = 6), degree = 4); backend, verbose = false)
+    set_initial_field!(ws, (x, y) -> (0.0, 0.0, 0.0);
+                       H = (x, y) -> (0.0, 0.0, exp(-((x - c[1] - 0.7R)^2 + (y - c[2])^2) / (0.15R)^2)))
+    return ws, 15e-15
+end
+
+"The fields of either kind of workspace, as one array."
+state(ws::MP.YeeWorkspace) = (Array(ws.E), Array(ws.H))
+state(ws::MP.DGWorkspace) = (f = MP.fields(ws); (cat(f.E.x, f.E.y; dims = 3), f.H.z))
+
 "Largest difference of two arrays relative to the largest entry of the first."
 relative(a, b) = maximum(abs.(a .- b)) / maximum(abs, a)
 
@@ -93,11 +130,12 @@ function result_difference(r1, r2)
 end
 
 @testset "CPU and CUDA agree in Float64" begin
-    for build in (heated_line, dipole_plane, sphere_cell, smoothed_cell)
+    for build in (heated_line, dipole_plane, sphere_cell, smoothed_cell, dg_square, dg_rod)
         cpu, tstop = build(MP.KernelAbstractions.CPU())
         gpu, _ = build(CUDABackend())
         r_cpu, r_gpu = solve!(cpu; tstop), solve!(gpu; tstop)
-        dE, dH = relative(Array(cpu.E), Array(gpu.E)), relative(Array(cpu.H), Array(gpu.H))
+        (E_cpu, H_cpu), (E_gpu, H_gpu) = state(cpu), state(gpu)
+        dE, dH = relative(E_cpu, E_gpu), relative(H_cpu, H_gpu)
         dR = result_difference(r_cpu, r_gpu)
         for _ in 1:10
             step!(gpu)

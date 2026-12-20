@@ -167,3 +167,153 @@ function box_hint(s::CPMLState, grid, units)
               for (a, f, l) in free_nodes(s)]
     return string("; keep the box within ", join(ranges, ", "))
 end
+
+# =======================================================================================
+# Nodal DGTD: the same layers as an unsplit uniaxial PML. With σₐ = σ_max ρᵐ along each
+# covered axis (κ = 1, α = 0), at every node of an element that reaches into a layer,
+#
+#     ∂ₜEˣ = … − (σ_y − σₓ)(Eˣ − Pˣ),    ∂ₜPˣ = σₓ (Eˣ − Pˣ),
+#     ∂ₜEʸ = … − (σₓ − σ_y)(Eʸ − Pʸ),    ∂ₜPʸ = σ_y (Eʸ − Pʸ),
+#     ∂ₜHᶻ = … − (σₓ + σ_y) Hᶻ − σₓσ_y Qᶻ,  ∂ₜQᶻ = Hᶻ,
+#
+# which is ε∞ (s_y/sₓ) ∂ₜEˣ = ∂_y Hᶻ (and the like) with sₐ = 1 + σₐ/(−iω). The layers end
+# on the perfect conductors at the boundary of the mesh.
+
+"σ (internal units) at the internal coordinate x on an axis of internal length L, or 0."
+function pml_sigma(p::CPML, x, L, units)
+    d = internal(units, p.thickness, Length())
+    ρ = x < d ? (d - x) / d : x > L - d ? (x - (L - d)) / d : 0.0
+    ρ > 0 || return 0.0
+    return -(p.order + 1) * log(p.reflection) / (2d) * ρ^p.order
+end
+
+covered_axes(p::CPML, ::DGMesh) = isempty(p.axes) ? [1, 2] : p.axes
+
+function validate_term(p::CPML, model, m::DGMesh)
+    p.kappa_max == 1 && p.alpha_max == 0 || throw(ArgumentError(
+        "with NodalDGTD a CPML has kappa_max = 1 and alpha_max = 0 so far"))
+    for a in covered_axes(p, m)
+        a ≤ 2 || throw(ArgumentError("a CPML along :$(AXIS_NAMES[a]) needs a scene with that axis"))
+        2p.thickness < model.scene.size[a] || throw(ArgumentError(
+            "the CPML layers along :$(AXIS_NAMES[a]) ($(p.thickness) m each) do not fit in the scene"))
+    end
+    count(t -> t isa CPML, all_terms(model)) == 1 || throw(ArgumentError("with NodalDGTD give one CPML for all its axes"))
+    return nothing
+end
+
+struct CPMLDGState{L,I,V,K}
+    layout::L
+    elements::I         # elements with a node inside a layer
+    slot::I             # position of each element among them, or 0
+    σ::V                # Np × 2 × elements: σₓ, σ_y at each node
+    aux::V              # Np × 3 × elements: Pˣ, Pʸ, Qᶻ
+    r::V                # their Runge–Kutta register
+    update!::K
+end
+
+function instantiate_term(p::CPML, m::DGMesh, ctx)
+    T, backend, u = field_type(ctx.precision), ctx.backend, ctx.units
+    L = [internal(u, ctx.model.scene.size[a], Length()) for a in 1:2]
+    axes_ = covered_axes(p, m)
+    σ(a, v) = a in axes_ ? pml_sigma(p, v, L[a], u) : 0.0
+    elements = Int[]
+    profile = Float64[]
+    for k in 1:nelements(m)
+        s = [σ(a, (a == 1 ? m.x : m.y)[n, k]) for n in 1:nnodes(m), a in 1:2]
+        any(>(0), s) || continue
+        is_dispersive(m.media[m.medium[k]]) && throw(ArgumentError(
+            "triangle $k holds the $(m.media[m.medium[k]]) inside a CPML layer; NodalDGTD keeps dispersive media out of the layers so far"))
+        push!(elements, k)
+        append!(profile, vec(s))
+    end
+    Kp = length(elements)
+    σ = zeros(m.npad, 2, Kp)
+    σ[1:nnodes(m), :, :] .= reshape(profile, nnodes(m), 2, Kp)
+    slot = zeros(Int32, nelements(m))
+    slot[elements] = eachindex(elements)
+    return CPMLDGState(dg_layout(backend), to_device(backend, Int32.(elements)), to_device(backend, slot), to_device(backend, T.(σ)),
+                       device_zeros(backend, T, m.npad, 3, Kp), device_zeros(backend, T, m.npad, 3, Kp), dg_pml!(backend))
+end
+
+"""
+    pml_rates(σx, σy, Ex, Ey, Hz, Px, Py, Qz) -> (∂Ex, ∂Ey, ∂Hz, ∂Px, ∂Py, ∂Qz)
+
+The layer's additions to the rates of the fields, and the rates of its memory variables.
+"""
+@inline function pml_rates(σx, σy, Ex, Ey, Hz, Px, Py, Qz)
+    ux, uy = Ex - Px, Ey - Py
+    return (-(σy - σx) * ux, -(σx - σy) * uy, -((σx + σy) * Hz + σx * σy * Qz), σx * ux, σy * uy, Hz)
+end
+
+"Advance the memory of node i of layer element e with its rates (r ← a r + Δt f, u ← u + b r)."
+@inline function pml_advance!(aux, r, i, e, a, b, dt, ∂Px, ∂Py, ∂Qz)
+    @inbounds begin
+        r1, r2, r3 = a * r[i, 1, e] + dt * ∂Px, a * r[i, 2, e] + dt * ∂Py, a * r[i, 3, e] + dt * ∂Qz
+        r[i, 1, e], r[i, 2, e], r[i, 3, e] = r1, r2, r3
+        aux[i, 1, e] += b * r1
+        aux[i, 2, e] += b * r2
+        aux[i, 3, e] += b * r3
+    end
+    return nothing
+end
+
+# CPU: the element kernels of LinearMaxwell apply the layer of their element.
+struct PMLLocal{I,V}
+    slot::I
+    σ::V
+    aux::V
+    r::V
+end
+Adapt.@adapt_structure PMLLocal
+
+dg_local(s::CPMLDGState{ElementKernels}) = PMLLocal(s.slot, s.σ, s.aux, s.r)
+
+@inline function local_rates!(v::PMLLocal, fx, fy, fH, q, k, ie, a, b, dt, t, ::Val{NP}) where {NP}
+    @inbounds begin
+        e = Int(v.slot[k])
+        e == 0 && return nothing
+        σ, aux = v.σ, v.aux
+        @simd ivdep for i in 1:NP
+            ∂Ex, ∂Ey, ∂Hz, ∂Px, ∂Py, ∂Qz = pml_rates(σ[i, 1, e], σ[i, 2, e], q[i, 1, k], q[i, 2, k], q[i, 3, k],
+                                                     aux[i, 1, e], aux[i, 2, e], aux[i, 3, e])
+            fx[i] += ∂Ex
+            fy[i] += ∂Ey
+            fH[i] += ∂Hz
+            pml_advance!(aux, v.r, i, e, a, b, dt, ∂Px, ∂Py, ∂Qz)
+        end
+    end
+    return nothing
+end
+
+# GPU: one work-item per node.
+@kernel function dg_pml!(res, aux, r, @Const(q), @Const(elements), @Const(σ), a, b, dt)
+    i, e = @index(Global, NTuple)
+    @inbounds begin
+        k = Int(elements[e])
+        ∂Ex, ∂Ey, ∂Hz, ∂Px, ∂Py, ∂Qz = pml_rates(σ[i, 1, e], σ[i, 2, e], q[i, 1, k], q[i, 2, k], q[i, 3, k],
+                                                 aux[i, 1, e], aux[i, 2, e], aux[i, 3, e])
+        res[i, 1, k] += dt * ∂Ex
+        res[i, 2, k] += dt * ∂Ey
+        res[i, 3, k] += dt * ∂Hz
+        pml_advance!(aux, r, i, e, a, b, dt, ∂Px, ∂Py, ∂Qz)
+    end
+end
+
+function apply_term!(s::CPMLDGState{NodeKernels}, ws, ::RKStage, info)
+    isempty(s.elements) && return nothing
+    T = eltype(ws.q)
+    s.update!(ws.res, s.aux, s.r, ws.q, s.elements, s.σ, T(info.a), T(info.b), T(info.dt);
+              ndrange = (size(ws.q, 1), length(s.elements)))
+    return nothing
+end
+
+"Whether the point (x, y) (m) lies inside a layer of the CPML of a DG model."
+function inside_cpml(model, ::DGMesh, a, x)
+    for t in all_terms(model)
+        t isa CPML || continue
+        (isempty(t.axes) || a in t.axes) || continue
+        L = model.scene.size[a]
+        (x < t.thickness || x > L - t.thickness) && return true
+    end
+    return false
+end

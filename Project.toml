@@ -4,8 +4,11 @@ authors = ["Muhammad Arief Mulyana"]
 version = "1.0.0-DEV"
 
 [deps]
+Adapt = "79e6a3ab-5dfb-504d-930d-738a2a938a0e"
 KernelAbstractions = "63c18a36-062a-441e-b654-da1e3ab1ce7c"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
+StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
 
 [weakdeps]
 CUDA = "052768ef-5323-5732-b1bb-66c8b64840ba"
@@ -16,11 +19,14 @@ MagnetoPhotonicCUDAExt = "CUDA"
 MagnetoPhotonicUnitfulExt = "Unitful"
 
 [compat]
+Adapt = "4"
 Aqua = "0.8"
 CUDA = "6"
 JET = "0.13"
 KernelAbstractions = "0.9, 0.10"
+LinearAlgebra = "1"
 Printf = "1"
+StaticArrays = "1"
 Test = "1"
 Unitful = "1"
 julia = "1.12"
@@ -28,8 +34,9 @@ julia = "1.12"
 [extras]
 Aqua = "4c88cf16-eb10-579e-8560-4a9242c79595"
 JET = "c3a54625-cd67-489e-a8e7-0a5a0ff4e31b"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 Unitful = "1986cc42-f94f-5a68-af5c-568840ba703d"
 
 [targets]
-test = ["Aqua", "JET", "Test", "Unitful"]
+test = ["Aqua", "JET", "LinearAlgebra", "Test", "Unitful"]

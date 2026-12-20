@@ -1,0 +1,352 @@
+"""
+    TriangleMesh(points, triangles)
+
+A 2D mesh of triangles: `points` are the vertices (x, y) in m, `triangles` the vertex
+indices of each triangle, in either orientation. The mesh must follow the interfaces of the
+scene: no triangle may straddle two media. Edges on the boundary of the mesh are perfect
+electric conductors. Where both ends of an edge lie on the circle of a 2D
+[`Sphere`](@ref) and the edge is an interface (or on the boundary of the mesh),
+[`NodalDGTD`](@ref) bends it onto the circle.
+"""
+struct TriangleMesh
+    points::Vector{NTuple{2,Float64}}
+    triangles::Vector{NTuple{3,Int}}
+end
+
+function TriangleMesh(points::AbstractVector, triangles::AbstractVector)
+    p = [(to_si(q[1], Length()), to_si(q[2], Length())) for q in points]
+    t = NTuple{3,Int}[]
+    for (k, v) in enumerate(triangles)
+        length(v) == 3 || throw(ArgumentError("triangle $k has $(length(v)) vertices"))
+        a, b, c = Int(v[1]), Int(v[2]), Int(v[3])
+        all(i -> 1 ≤ i ≤ length(p), (a, b, c)) || throw(ArgumentError("triangle $k refers to a point that does not exist"))
+        area = signed_area(p[a], p[b], p[c])
+        area == 0 && throw(ArgumentError("triangle $k has no area"))
+        push!(t, area > 0 ? (a, b, c) : (a, c, b))          # counterclockwise
+    end
+    return TriangleMesh(p, t)
+end
+
+signed_area(a, b, c) = ((b[1] - a[1]) * (c[2] - a[2]) - (c[1] - a[1]) * (b[2] - a[2])) / 2
+
+Base.show(io::IO, m::TriangleMesh) = print(io, "TriangleMesh(", length(m.points), " points, ", length(m.triangles), " triangles)")
+
+"""
+    NodalDGTD(; mesh, degree = 4, courant = 0.9)
+
+Nodal discontinuous Galerkin time domain on the triangles of `mesh` (a
+[`TriangleMesh`](@ref)), for 2D scenes with E in the plane (Eˣ, Eʸ, Hᶻ). Each element
+holds Lagrange polynomials of the given `degree` on warp-and-blend nodes; neighbours
+couple through the upwind flux, and time advances with the five-stage, fourth-order
+low-storage Runge–Kutta method of Carpenter and Kennedy (1994). Elements with an edge on
+a circle are curved (isoparametric), and their mass matrix is weight-adjusted (WADG, Chan,
+Hewett and Warburton 2017) with exact quadrature, which keeps the discrete energy bounded.
+
+The time step is `courant` × ⅔ Δr × min r, with Δr the smallest gap between Lobatto
+points on [−1, 1] and r the inscribed radius of each element (for a curved element,
+2 min J / Σ max sJ over its faces); with media of ε∞ < 1 it shrinks by √(min ε∞).
+"""
+struct NodalDGTD
+    mesh::TriangleMesh
+    degree::Int
+    courant::Float64
+end
+NodalDGTD(; mesh::TriangleMesh, degree::Integer = 4, courant = 0.9) = NodalDGTD(mesh, Int(degree), Float64(courant))
+
+"""
+    medium_at(scene, p) -> Medium
+
+The medium at the point `p` (m): that of the last shape added that contains it, or the
+background.
+"""
+function medium_at(scene::Scene{N}, p::NTuple{N}) where {N}
+    for shape in Iterators.reverse(scene.shapes)
+        is_inside(shape, p) && return shape.medium
+    end
+    return scene.background
+end
+
+"""
+    DGMesh
+
+The mesh of a [`NodalDGTD`](@ref) workspace in internal units, with what every term needs:
+node positions, media, connectivity and geometric factors. Straight elements carry one set
+of factors; curved ones carry their factors at the quadrature points of the
+[`ReferenceTriangle`](@ref).
+
+- `x`, `y`: node positions, Np × K; field arrays hold `npad` ≥ Np nodes per element
+  ([`padded_nodes`](@ref)), the extra ones staying zero;
+- `medium`: index of each element's medium in `media` (sorted by name);
+- `exterior`: for each face node, the linear index n + 3 npad (k′ − 1) of the matching node of
+  the neighbouring element k′ in a (Np, 3, K) field array, 0 on the boundary;
+- `rx, sx, ry, sy`, `J`: metric of each straight element; `nx`, `ny`, `fscale` = sJ/J of
+  its faces (3 × K);
+- `curved`: the curved elements; `curved_id[k]` is the position of element k among them, or 0;
+- `Gq` (Nq × 4 × Kc): J rₓ, J sₓ, J r_y, J s_y at the volume points; `Wk` (Np × Np × Kc):
+  the weight-adjusted inverse mass, M⁻¹ M₁/J; `nq` (2 × 3Nfq × Kc) and `sJq` (3Nfq × Kc):
+  normals and length factors at the face points;
+- `size`: the size r of each element used for the time step; `dt`.
+"""
+struct DGMesh
+    ref::ReferenceTriangle
+    mesh::TriangleMesh
+    npad::Int
+    x::Matrix{Float64}
+    y::Matrix{Float64}
+    medium::Vector{Int}
+    media::Vector{Medium}
+    exterior::Matrix{Int}
+    rx::Vector{Float64}
+    sx::Vector{Float64}
+    ry::Vector{Float64}
+    sy::Vector{Float64}
+    J::Vector{Float64}
+    nx::Matrix{Float64}
+    ny::Matrix{Float64}
+    fscale::Matrix{Float64}
+    curved::Vector{Int}
+    curved_id::Vector{Int}
+    Gq::Array{Float64,3}
+    Wk::Array{Float64,3}
+    nq::Array{Float64,3}
+    sJq::Matrix{Float64}
+    size::Vector{Float64}
+    dt::Float64
+end
+
+"""
+    padded_nodes(Np)
+
+The nodes per element in the field arrays: Np rounded up to a multiple of 8 (to 4 for
+degree 1), so that loops over the nodes of an element fill whole SIMD vectors.
+"""
+padded_nodes(Np) = Np ≤ 4 ? 4 : 8cld(Np, 8)
+
+dimension(::DGMesh) = 2
+nelements(m::DGMesh) = size(m.x, 2)
+nnodes(m::DGMesh) = size(m.x, 1)
+
+# Faces f = 1, 2, 3 join the vertices (1, 2), (2, 3), (1, 3) of a counterclockwise triangle.
+const FACE_VERTICES = ((1, 2), (2, 3), (1, 3))
+
+"""
+    curved_edges(scene, mesh, element_medium) -> Dict(edge => circle)
+
+The edges to bend: both ends on the circle (center, radius) of a 2D `Sphere` of the scene,
+and the edge either on the boundary of the mesh or between two media.
+"""
+function curved_edges(scene::Scene{2}, mesh::TriangleMesh, owners, element_medium)
+    circles = [(s.center, s.radius) for s in scene.shapes if s isa Sphere{2}]
+    result = Dict{NTuple{2,Int},Tuple{NTuple{2,Float64},Float64}}()
+    isempty(circles) && return result
+    on_circle(p, (c, R)) = abs(hypot(p[1] - c[1], p[2] - c[2]) - R) ≤ 1e-8 * R
+    for (edge, faces) in owners
+        a, b = mesh.points[edge[1]], mesh.points[edge[2]]
+        interface = length(faces) == 1 || element_medium[faces[1][1]] != element_medium[faces[2][1]]
+        interface || continue
+        for circle in circles
+            if on_circle(a, circle) && on_circle(b, circle)
+                result[edge] = circle
+                break
+            end
+        end
+    end
+    return result
+end
+
+"""
+    element_nodes(ref, mesh, bent) -> (x, y, curved)
+
+Node positions (m) of every element. An edge in `bent` follows its circle, and its shift
+from the straight edge is blended into the element; the other edges stay straight.
+"""
+function element_nodes(ref::ReferenceTriangle, mesh::TriangleMesh, bent)
+    r, s = ref.r, ref.s
+    K, Np = length(mesh.triangles), length(r)
+    λ = hcat(-(r .+ s) ./ 2, (1 .+ r) ./ 2, (1 .+ s) ./ 2)      # barycentric coordinates of the nodes
+    x, y, curved = zeros(Np, K), zeros(Np, K), falses(K)
+    for (k, t) in enumerate(mesh.triangles)
+        v = [mesh.points[i] for i in t]
+        x[:, k] = λ * first.(v)
+        y[:, k] = λ * last.(v)
+        for (a, b) in FACE_VERTICES
+            circle = get(bent, minmax(t[a], t[b]), nothing)
+            circle === nothing && continue
+            (cx, cy), R = circle
+            curved[k] = true
+            θa = atan(v[a][2] - cy, v[a][1] - cx)
+            Δθ = rem2pi(atan(v[b][2] - cy, v[b][1] - cx) - θa, RoundNearest)
+            for n in 1:Np
+                la, lb = λ[n, a], λ[n, b]
+                la * lb < 1e-14 && continue
+                ξ = lb - la
+                θ, w = θa + Δθ * (1 + ξ) / 2, 4la * lb / (1 - ξ^2)
+                x[n, k] += w * (cx + R * cos(θ) - ((1 - ξ) * v[a][1] + (1 + ξ) * v[b][1]) / 2)
+                y[n, k] += w * (cy + R * sin(θ) - ((1 - ξ) * v[a][2] + (1 + ξ) * v[b][2]) / 2)
+            end
+        end
+    end
+    return x, y, curved
+end
+
+"The outward normal and the length factor of face f at a point, from the derivatives there."
+function face_geometry(f, xr, xs, yr, ys)
+    a, b = f == 1 ? (yr, -xr) : f == 2 ? (ys - yr, xr - xs) : (-ys, xs)
+    l = hypot(a, b)
+    return a / l, b / l, l
+end
+
+"""
+    check_conforming(mesh, owners)
+
+Refuse a hanging node: a point of the mesh inside an edge that only one triangle has. The
+two sides of such an edge would not be coupled, and the edge would act as a conductor.
+"""
+function check_conforming(mesh::TriangleMesh, owners)
+    boundary = [edge for (edge, faces) in owners if length(faces) == 1]
+    corners = unique!(reduce(vcat, collect.(boundary); init = Int[]))
+    p = mesh.points
+    for (i, j) in boundary
+        a, b = p[i], p[j]
+        ex, ey = b[1] - a[1], b[2] - a[2]
+        l2 = ex^2 + ey^2
+        for v in corners
+            (v == i || v == j) && continue
+            dx, dy = p[v][1] - a[1], p[v][2] - a[2]
+            along = dx * ex + dy * ey
+            0 < along < l2 && abs(ex * dy - ey * dx) ≤ 1e-9 * l2 && throw(ArgumentError(
+                "point $v lies on the edge between points $i and $j: the mesh has a hanging node and is not conforming"))
+        end
+    end
+    return nothing
+end
+
+"""
+    dg_mesh(scene, settings, units) -> DGMesh
+
+Build the elements of `settings.mesh` in internal units: nodes (curved where edges lie on
+circles), media, neighbours and geometric factors, and the time step.
+"""
+function dg_mesh(scene::Scene{2}, settings::NodalDGTD, units::OpticalUnits)
+    mesh, ref = settings.mesh, ReferenceTriangle(settings.degree)
+    K, Np, Nfp = length(mesh.triangles), nnodes(ref), nface_nodes(ref)
+    npad = padded_nodes(Np)
+    L = scene.size
+    for (i, p) in enumerate(mesh.points)
+        all(-1e-9 * L[a] ≤ p[a] ≤ (1 + 1e-9) * L[a] for a in 1:2) || throw(ArgumentError(
+            "mesh point $i at $(p) m lies outside the scene, which spans 0 ≤ x ≤ $(L[1]) m and 0 ≤ y ≤ $(L[2]) m"))
+    end
+    owners = Dict{NTuple{2,Int},Vector{NTuple{2,Int}}}()
+    for (k, t) in enumerate(mesh.triangles), (f, (a, b)) in enumerate(FACE_VERTICES)
+        push!(get!(() -> NTuple{2,Int}[], owners, minmax(t[a], t[b])), (k, f))
+    end
+    for (edge, faces) in owners
+        length(faces) ≤ 2 || throw(ArgumentError("the edge between points $(edge[1]) and $(edge[2]) belongs to $(length(faces)) triangles"))
+    end
+    check_conforming(mesh, owners)
+
+    # Media, from the straight centroid; checked below at the quadrature points.
+    names = Dict{String,Medium}()
+    centroid(t) = ntuple(a -> sum(mesh.points[i][a] for i in t) / 3, 2)
+    element_medium = [medium_at(scene, centroid(t)) for t in mesh.triangles]
+    for m in element_medium
+        haskey(names, m.name) && names[m.name] != m && throw(ArgumentError("two different media are named \"$(m.name)\""))
+        names[m.name] = m
+    end
+    media = sort!(collect(values(names)); by = m -> m.name)
+    medium = [findfirst(==(m), media) for m in element_medium]
+
+    bent = curved_edges(scene, mesh, owners, element_medium)
+    x_si, y_si, is_curved = element_nodes(ref, mesh, bent)
+    x, y = internal.(Ref(units), x_si, Ref(Length())), internal.(Ref(units), y_si, Ref(Length()))
+
+    # Neighbours: match the face nodes of the two elements by position.
+    exterior = zeros(Int, 3Nfp, K)
+    tol = 1e-9 * max(L...) / unit_scale(units, Length())
+    for faces in values(owners)
+        length(faces) == 2 || continue
+        for ((k, f), (k2, f2)) in ((faces[1], faces[2]), (faces[2], faces[1])), i in 1:Nfp
+            n = ref.face_nodes[i, f]
+            d, j = findmin(m -> hypot(x[m, k2] - x[n, k], y[m, k2] - y[n, k]), ref.face_nodes[:, f2])
+            d < tol || error("the nodes of the face shared by triangles $k and $k2 do not match")
+            exterior[(f-1)*Nfp+i, k] = ref.face_nodes[j, f2] + 3npad * (k2 - 1)
+        end
+    end
+
+    # Geometric factors.
+    xr, xs, yr, ys = ref.Dr * x, ref.Ds * x, ref.Dr * y, ref.Ds * y
+    J = @. xr * ys - xs * yr
+    curved = findall(is_curved)
+    curved_id = zeros(Int, K)
+    curved_id[curved] = eachindex(curved)
+    Nq, Nfq = length(ref.wq), length(ref.tf)
+    rx, sx, ry, sy, Jk = zeros(K), zeros(K), zeros(K), zeros(K), zeros(K)
+    nx, ny, fscale = zeros(3, K), zeros(3, K), zeros(3, K)
+    Gq, Wk = zeros(Nq, 4, length(curved)), zeros(Np, Np, length(curved))
+    nq, sJq = zeros(2, 3Nfq, length(curved)), zeros(3Nfq, length(curved))
+    size_k = zeros(K)
+    # Derivatives at the face points of the reference triangle, for curved faces.
+    face_r = [f == 1 ? t : f == 2 ? -t : -1.0 for f in 1:3 for t in ref.tf]
+    face_s = [f == 1 ? -1.0 : t for f in 1:3 for t in ref.tf]
+    Vfaces = interpolation_matrix(ref, face_r, face_s)
+    Dfr, Dfs = Vfaces * ref.Dr, Vfaces * ref.Ds
+    for k in 1:K
+        if !is_curved[k]
+            minimum(view(J, :, k)) > 0 || error("triangle $k is inverted")
+            j = J[1, k]
+            rx[k], sx[k], ry[k], sy[k], Jk[k] = ys[1, k] / j, -yr[1, k] / j, -xs[1, k] / j, xr[1, k] / j, j
+            perimeter = 0.0
+            for f in 1:3
+                n1 = ref.face_nodes[1, f]
+                a, b, l = face_geometry(f, xr[n1, k], xs[n1, k], yr[n1, k], ys[n1, k])
+                nx[f, k], ny[f, k], fscale[f, k] = a, b, l / j
+                perimeter += l
+            end
+            size_k[k] = 2j / perimeter
+            continue
+        end
+        c = curved_id[k]
+        Xr, Xs, Yr, Ys = ref.VqDr * x[:, k], ref.VqDs * x[:, k], ref.VqDr * y[:, k], ref.VqDs * y[:, k]
+        Jq = @. Xr * Ys - Xs * Yr
+        minimum(Jq) > 0 || error("curved triangle $k is inverted: make the mesh finer along the circle")
+        Gq[:, 1, c], Gq[:, 2, c], Gq[:, 3, c], Gq[:, 4, c] = Ys, -Yr, -Xs, Xr
+        Wk[:, :, c] = ref.Pq * (ref.Vq ./ Jq)
+        fxr, fxs, fyr, fys = Dfr * x[:, k], Dfs * x[:, k], Dfr * y[:, k], Dfs * y[:, k]
+        longest = 0.0
+        for f in 1:3
+            longest_f = 0.0
+            for i in 1:Nfq
+                q = (f - 1) * Nfq + i
+                a, b, l = face_geometry(f, fxr[q], fxs[q], fyr[q], fys[q])
+                nq[1, q, c], nq[2, q, c], sJq[q, c] = a, b, l
+                longest_f = max(longest_f, l)
+            end
+            longest += longest_f
+        end
+        size_k[k] = 2minimum(Jq) / longest
+    end
+
+    # Each element must hold one medium: check the medium at its volume points.
+    for k in 1:K
+        X, Y = ref.Vq * x_si[:, k], ref.Vq * y_si[:, k]
+        for q in eachindex(X)
+            m = medium_at(scene, (X[q], Y[q]))
+            m == media[medium[k]] || throw(ArgumentError(
+                "triangle $k lies partly in $(media[medium[k]]) and partly in $m: the mesh must follow the interfaces"))
+        end
+    end
+
+    lobatto = lobatto_points(ref.N)
+    ε_min = minimum(m.eps_inf for m in media)
+    dt = settings.courant * 2 / 3 * (lobatto[2] - lobatto[1]) * minimum(size_k) * sqrt(min(1.0, ε_min))
+    return DGMesh(ref, mesh, npad, x, y, medium, media, exterior, rx, sx, ry, sy, Jk, nx, ny, fscale,
+                  curved, curved_id, Gq, Wk, nq, sJq, size_k, dt)
+end
+
+"""
+    mass_matrix(m::DGMesh, k)
+
+The mass matrix of element k that measures the discrete energy: J M for a straight
+element, M (M₁/J)⁻¹ M = M Wₖ⁻¹ for a curved one (weight-adjusted).
+"""
+mass_matrix(m::DGMesh, k) = m.curved_id[k] == 0 ? m.J[k] * m.ref.mass : m.ref.mass / m.Wk[:, :, m.curved_id[k]]

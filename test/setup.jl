@@ -14,6 +14,12 @@ const BACKEND = ON_CUDA ? CUDA.CUDABackend() : MP.KernelAbstractions.CPU()
 gold_drude() = Medium("Au, Drude part"; eps_inf = 1.1431,
                       poles = (Drude(omega_p = 1.3202e16, gamma = 1.0805e14),))
 
+"Gold with a Drude pole and two critical points (Vial and Laroche, Appl. Phys. B 93, 139 (2008)); NodalDGTD only."
+gold_cp() = Medium("Au"; eps_inf = 1.1431,
+    poles = (Drude(omega_p = 1.3202e16, gamma = 1.0805e14),
+             CriticalPoint(amplitude = 0.26698, phase = -1.2371, omega = 3.8711e15, gamma = 4.4642e14),
+             CriticalPoint(amplitude = 3.0834, phase = -1.0968, omega = 4.1684e15, gamma = 2.3555e15)))
+
 "A silver-like test medium with one Drude and one Lorentz pole."
 silver_like() = Medium("Ag-like"; eps_inf = 3.7,
                        poles = (Drude(omega_p = 1.39e16, gamma = 2.7e13),

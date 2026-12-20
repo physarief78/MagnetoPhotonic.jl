@@ -10,23 +10,27 @@ is at tag `v0.3.0`.
 """
 module MagnetoPhotonic
 
+using Adapt: Adapt
 using KernelAbstractions
+using LinearAlgebra: Diagonal, SymTridiagonal, dot, eigen
 using Printf
+using StaticArrays: MVector
 
 export OpticalUnits, PrecisionPolicy, Float64Precision, MixedPrecision
-export Medium, Drude, Lorentz, permittivity, vacuum
+export Medium, Drude, Lorentz, CriticalPoint, permittivity, vacuum
 export Scene, Scene1D, Slab, Box, Sphere, Cylinder, add!
 export MaxwellModel, LinearMaxwell, DispersivePoles, PlaneWavePulse, PointDipole
 export CPML, Periodic, MurBoundary
 export FluxSpectrum, FieldTrace, EnergyLedger
 export YeeFDTD, VolumeAverage, AnisotropicSubpixel
+export NodalDGTD, TriangleMesh
 export discretize, step!, solve!, results, fields, set_initial_field!
 
 # The protocol for writing new terms and monitors.
 public AbstractTerm, validate_term, instantiate_term, apply_term!, term_energetics
 public acts_on, runs_at, clock, provides, needs, provided, Lagged, EveryStep, Every
 public refresh_term!, reports_energy, changes_inside, box_weight
-public HStep, EStep, EndStep, StepInfo
+public HStep, EStep, EndStep, StepInfo, RKStage, StageInfo
 public AbstractMonitor, validate_monitor, instantiate_monitor, sample!, result
 public internal, si, to_si, unit_scale
 
@@ -47,6 +51,9 @@ include("fdtd/balance_box.jl")
 include("fdtd/raster.jl")
 include("fdtd/subpixel.jl")
 include("fdtd/workspace.jl")
+include("dgtd/reference_triangle.jl")
+include("dgtd/mesh.jl")
+include("dgtd/workspace.jl")
 include("terms/linear_maxwell.jl")
 include("terms/dispersive_poles.jl")
 include("terms/plane_wave_pulse.jl")
@@ -58,6 +65,7 @@ include("monitors/flux_spectrum.jl")
 include("monitors/field_trace.jl")
 include("monitors/energy_ledger.jl")
 include("fdtd/discretize.jl")
+include("dgtd/discretize.jl")
 include("preflight.jl")
 
 end

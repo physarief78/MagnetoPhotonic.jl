@@ -123,3 +123,40 @@ function preflight(io::IO, ws::YeeWorkspace{N}, settings::YeeFDTD, free = nothin
             free === nothing ? "" : "; $(format_bytes(free)) was free on the device")
     return nothing
 end
+
+workspace_bytes(ws::DGWorkspace) = (fields = sizeof(ws.q) + sizeof(ws.res), classes = 0,
+                                    terms = sum(array_bytes, ws.states; init = 0),
+                                    monitors = sum(array_bytes, Tuple(ws.monitors); init = 0))
+
+function describe(s::LinearMaxwellDGState)
+    return " ($(length(s.straight)) straight and $(length(s.curved)) curved triangles)"
+end
+
+function preflight(io::IO, ws::DGWorkspace, settings::NodalDGTD, free = nothing)
+    u, m = ws.units, ws.mesh
+    backend = nameof(typeof(ws.backend))
+    println(io, "MagnetoPhotonic ", pkgversion(@__MODULE__), " · NodalDGTD 2D (Eˣ, Eʸ, Hᶻ) · ", backend, " · ", ws.precision)
+    K, Np = nelements(m), nnodes(m)
+    sizes = [si(u, r, Length()) for r in m.size]
+    println(io, "  mesh      ", K, " triangles of degree ", m.ref.N, " (", Np, " nodes each, ", K * Np, " in all), ",
+            length(m.curved), " curved; inscribed radius ", format_length(minimum(sizes)), "–", format_length(maximum(sizes)))
+    println(io, "  time step Δt = ", format_time(si(u, m.dt, Time())), " (courant ", settings.courant,
+            "), five-stage low-storage Runge–Kutta")
+    counts = [count(==(i), m.medium) for i in eachindex(m.media)]
+    media = join(("$(md.name): ε∞ $(md.eps_inf), $(length(md.poles)) pole$(length(md.poles) == 1 ? "" : "s"), $(n) triangles"
+                  for (md, n) in zip(m.media, counts)), "; ")
+    println(io, "  media     ", media)
+    name(state) = ws.term_names[findfirst(s -> s === state, ws.states)]
+    names = [name(state) * describe(state) for state in ws.schedule]
+    fused = [name(s) for s in ws.states if !any(x -> x === s, ws.schedule) && runs_at(s, RKStage())]
+    println(io, "  stage     ", join(names, ", "), isempty(fused) ? "" :
+            "; " * join(fused, ", ") * " inside its element kernels")
+    monitors = ws.model.monitors
+    labels = monitors isa NamedTuple ? keys(monitors) : 1:length(monitors)
+    println(io, "  monitors  ", isempty(monitors) ? "—" :
+            join((describe_monitor(k, monitors[k]) for k in labels), "\n            "))
+    bytes = workspace_bytes(ws)
+    println(io, "  memory    fields and register ", format_bytes(bytes.fields), ", terms ", format_bytes(bytes.terms),
+            ", monitors ", format_bytes(bytes.monitors), free === nothing ? "" : "; $(format_bytes(free)) was free on the device")
+    return nothing
+end

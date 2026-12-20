@@ -23,6 +23,17 @@ Base.@kwdef struct DispersivePoles <: AbstractTerm
 end
 
 acts_on(::DispersivePoles) = (EStep(),)
+
+"The media of a scene: the background and those of its shapes."
+scene_media(scene) = unique!([scene.background; [s.medium for s in scene.shapes]])
+
+function validate_term(::DispersivePoles, model, grid::YeeGrid)
+    for m in scene_media(model.scene), law in m.poles
+        pole_parameters(law).S₁ == 0 || throw(ArgumentError(
+            "the $m has a CriticalPoint pole, which YeeFDTD cannot run yet; use NodalDGTD"))
+    end
+    return nothing
+end
 reports_energy(::DispersivePoles) = true
 provides(::DispersivePoles) = (:absorbed_power,)
 needs(t::DispersivePoles) = t.damping_scale === nothing ? () : (Lagged(t.damping_scale),)
@@ -252,4 +263,154 @@ function term_energetics(s::DispersivePolesState, ws, box)
         end
     end
     return (; stored, dissipated)
+end
+
+# =======================================================================================
+# Nodal DGTD. Every element holds one medium, so each node of a dispersive element carries
+# the polarization P and the current J̃ = ∂ₜP − S₁E of each pole, for Eˣ and Eʸ, advanced
+# by the same Runge–Kutta stages as the fields:
+#
+#     ∂ₜP = J̃ + S₁ E,    ∂ₜJ̃ = (S − γ S₁) E − ω₀² P − γ J̃,    ε∞ ∂ₜE = ∇ × H − Σ ∂ₜP.
+
+"Coefficients of one pole in internal units, for the rates of [`pole_rates`](@ref)."
+struct PoleRates{T}
+    S::T
+    S₁::T
+    ω₀²::T
+    γ::T
+end
+
+"""
+    pole_rates(c, P, J̃, E) -> (∂ₜP, ∂ₜJ̃)
+
+The rates of one pole; ∂ₜP is also the current that enters Ampère's law.
+"""
+@inline function pole_rates(c::PoleRates, P, J̃, E)
+    ∂P = J̃ + c.S₁ * E
+    return ∂P, (c.S - c.γ * c.S₁) * E - c.ω₀² * P - c.γ * J̃
+end
+
+struct DispersivePolesDGState{L,A,I,Cf,V,K}
+    layout::L
+    elements::I         # the dispersive elements
+    slot::I             # position of each element among them, or 0
+    medium::I           # medium of each, a column of coeff
+    npoles::I           # number of poles of each medium
+    coeff::Cf           # PoleRates{T}, poles × media
+    inv_eps::A          # 1/ε∞ of each dispersive element
+    P::V                # Np × 2 × poles × elements, for Eˣ and Eʸ
+    J::V
+    rP::V               # their Runge–Kutta registers
+    rJ::V
+    update!::K
+end
+
+function instantiate_term(::DispersivePoles, m::DGMesh, ctx)
+    T, backend = field_type(ctx.precision), ctx.backend
+    T₀ = unit_scale(ctx.units, Time())
+    elements = [k for k in 1:nelements(m) if is_dispersive(m.media[m.medium[k]])]
+    npoles = Int32[length(md.poles) for md in m.media]
+    Kp = max(1, maximum(npoles; init = 0))
+    coeff = fill(PoleRates{T}(0, 0, 0, 0), Kp, length(m.media))
+    for (id, md) in enumerate(m.media), (k, law) in enumerate(md.poles)
+        (; S, S₁, ω₀², γ) = pole_parameters(law)
+        coeff[k, id] = PoleRates{T}(S * T₀^2, S₁ * T₀, ω₀² * T₀^2, γ * T₀)
+    end
+    dims = (m.npad, 2, Kp, length(elements))
+    zero_array() = device_zeros(backend, T, dims...)
+    layout = dg_layout(backend)
+    slot = zeros(Int32, nelements(m))
+    slot[elements] = eachindex(elements)
+    return DispersivePolesDGState(layout, to_device(backend, Int32.(elements)), to_device(backend, slot),
+                                  to_device(backend, Int32.(m.medium[elements])),
+                                  to_device(backend, npoles), to_device(backend, coeff),
+                                  to_device(backend, T[1 / m.media[m.medium[k]].eps_inf for k in elements]),
+                                  zero_array(), zero_array(), zero_array(), zero_array(), dg_poles!(backend))
+end
+
+# CPU: the element kernels of LinearMaxwell apply the poles of their element.
+struct PolesLocal{I,Cf,V}
+    slot::I
+    medium::I
+    npoles::I
+    coeff::Cf
+    P::V
+    J::V
+    rP::V
+    rJ::V
+end
+Adapt.@adapt_structure PolesLocal
+
+dg_local(s::DispersivePolesDGState{ElementKernels}) = PolesLocal(s.slot, s.medium, s.npoles, s.coeff, s.P, s.J, s.rP, s.rJ)
+
+# Add −ε∞⁻¹ ∂ₜP to the rates of E at the nodes of element k and advance the poles, the nodes
+# in SIMD lanes. A pole with ω₀ = 0 (Drude) never needs P, which stays zero.
+@inline function local_rates!(v::PolesLocal, fx, fy, fH, q, k, ie, a, b, dt, t, vnp)
+    @inbounds d = Int(v.slot[k])
+    d == 0 && return nothing
+    pole_component!(fx, v, 1, d, q, k, ie, a, b, dt, vnp)
+    pole_component!(fy, v, 2, d, q, k, ie, a, b, dt, vnp)
+    return nothing
+end
+
+@inline function pole_component!(f, v::PolesLocal, c, d, q, k, ie, a, b, dt, ::Val{NP}) where {NP}
+    @inbounds begin
+        md = Int(v.medium[d])
+        P, J, rP, rJ = v.P, v.J, v.rP, v.rJ
+        for p in 1:Int(v.npoles[md])
+            cf = v.coeff[p, md]
+            if iszero(cf.ω₀²)
+                @simd ivdep for i in 1:NP
+                    ∂P, ∂J = pole_rates(cf, zero(a), J[i, c, p, d], q[i, c, k])
+                    f[i] -= ie * ∂P
+                    r_J = a * rJ[i, c, p, d] + dt * ∂J
+                    rJ[i, c, p, d] = r_J
+                    J[i, c, p, d] += b * r_J
+                end
+            else
+                @simd ivdep for i in 1:NP
+                    ∂P, ∂J = pole_rates(cf, P[i, c, p, d], J[i, c, p, d], q[i, c, k])
+                    f[i] -= ie * ∂P
+                    r_P = a * rP[i, c, p, d] + dt * ∂P
+                    r_J = a * rJ[i, c, p, d] + dt * ∂J
+                    rP[i, c, p, d], rJ[i, c, p, d] = r_P, r_J
+                    P[i, c, p, d] += b * r_P
+                    J[i, c, p, d] += b * r_J
+                end
+            end
+        end
+    end
+    return nothing
+end
+
+# GPU: one work-item per node.
+
+@kernel function dg_poles!(res, P, J, rP, rJ, @Const(q), @Const(elements), @Const(medium), @Const(npoles),
+                           @Const(coeff), @Const(inv_eps), a, b, dt)
+    i, d = @index(Global, NTuple)
+    @inbounds begin
+        k, md = Int(elements[d]), Int(medium[d])
+        for c in 1:2
+            E = q[i, c, k]
+            current = zero(E)
+            for p in 1:Int(npoles[md])
+                ∂P, ∂J = pole_rates(coeff[p, md], P[i, c, p, d], J[i, c, p, d], E)
+                current += ∂P
+                r_P = a * rP[i, c, p, d] + dt * ∂P
+                r_J = a * rJ[i, c, p, d] + dt * ∂J
+                rP[i, c, p, d], rJ[i, c, p, d] = r_P, r_J
+                P[i, c, p, d] += b * r_P
+                J[i, c, p, d] += b * r_J
+            end
+            res[i, c, k] -= dt * inv_eps[d] * current
+        end
+    end
+end
+
+function apply_term!(s::DispersivePolesDGState{NodeKernels}, ws, ::RKStage, info)
+    isempty(s.elements) && return nothing
+    T = eltype(ws.q)
+    s.update!(ws.res, s.P, s.J, s.rP, s.rJ, ws.q, s.elements, s.medium, s.npoles, s.coeff, s.inv_eps,
+              T(info.a), T(info.b), T(info.dt); ndrange = (size(ws.q, 1), length(s.elements)))
+    return nothing
 end

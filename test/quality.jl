@@ -54,6 +54,28 @@ function smoothed_3d()
     return discretize(model, YeeFDTD(dx = 25e-9, courant = 0.95, subpixel = AnisotropicSubpixel()); backend = BACKEND, verbose = false)
 end
 
+"A gold square under a pulse from a total-field box, with CPML layers and a trace: every NodalDGTD term."
+function dg_square()
+    scene = Scene(size = (2.0e-6, 1.6e-6)) do s
+        add!(s, Box(gold_cp(); from = (0.9e-6, 0.7e-6), to = (1.1e-6, 0.9e-6)))
+    end
+    source = PlaneWavePulse(wavelength = 0.7e-6, duration = 4e-15, position = 1.0e-6, axis = :x, polarization = :y,
+                            delay = 3e-6 / MP.c₀, box = ((0.6e-6, 0.5e-6), (1.4e-6, 1.1e-6)))
+    return dg_workspace(scene, rectangle_mesh(size = (2.0e-6, 1.6e-6), n = (20, 16)); terms = (LinearMaxwell(), DispersivePoles()),
+                        sources = (source,), boundaries = (CPML(thickness = 0.3e-6),),
+                        monitors = (p = FieldTrace(position = (1.0e-6, 0.8e-6), component = :Ey),))
+end
+
+"A dielectric rod in a circular cavity: curved elements on a conductor and between two media."
+function dg_rod()
+    R, c = 1e-6, (1.1e-6, 1.1e-6)
+    scene = Scene(size = (2.2e-6, 2.2e-6)) do s
+        add!(s, Sphere(vacuum; center = c, radius = R))
+        add!(s, Sphere(Medium("rod"; eps_inf = 12.0); center = c, radius = R / 2))
+    end
+    return dg_workspace(scene, disk_mesh(center = c, radius = R, rings = 4))
+end
+
 """
     step_allocation(ws) -> bytes
 
@@ -65,8 +87,9 @@ allocation in every step still shows.
 step_allocation(ws) = minimum(_ -> @allocated(step!(ws)), 1:5)
 
 @testset "7. no allocations, type stability, package quality" begin
-    # step! allocates nothing, on small and large grids, in 1D and 3D, with smoothing too.
-    for ws in (slab_line(4e-6), slab_line(400e-6), coupled_line(), spheres_3d(1), spheres_3d(3), smoothed_3d())
+    # step! allocates nothing, on small and large grids, in 1D and 3D, with smoothing too,
+    # and on triangles.
+    for ws in (slab_line(4e-6), slab_line(400e-6), coupled_line(), spheres_3d(1), spheres_3d(3), smoothed_3d(), dg_square(), dg_rod())
         for _ in 1:20
             step!(ws)
         end
@@ -74,7 +97,7 @@ step_allocation(ws) = minimum(_ -> @allocated(step!(ws)), 1:5)
     end
 
     # No runtime dispatch and no possible method errors inside step!.
-    for ws in (slab_line(4e-6), coupled_line(), spheres_3d(1), smoothed_3d())
+    for ws in (slab_line(4e-6), coupled_line(), spheres_3d(1), smoothed_3d(), dg_square(), dg_rod())
         @test_opt target_modules = (MagnetoPhotonic,) step!(ws)
         @test_call target_modules = (MagnetoPhotonic,) step!(ws)
     end

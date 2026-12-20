@@ -39,13 +39,41 @@ end
 Lorentz(; delta_eps, omega_0, gamma) =
     Lorentz(Float64(delta_eps), to_si(omega_0, Rate()), to_si(gamma, Rate()))
 
-"""
-    pole_parameters(law) -> (; S, ω₀², γ)
+@doc raw"""
+    CriticalPoint(; amplitude, phase, omega, gamma)
 
-The coefficients of the pole equations, in SI units (rad²/s², rad²/s², rad/s).
+An interband critical point (Etchegoin et al. 2006; Vial and Laroche 2008):
+
+```math
+χ(ω) = A Ω \left[\frac{e^{iφ}}{Ω - ω - iΓ} + \frac{e^{-iφ}}{Ω + ω + iΓ}\right],
+```
+
+with A = `amplitude`, φ = `phase` (rad), and Ω = `omega`, Γ = `gamma` in rad/s. It is a
+Lorentz pole with ω₀² = Ω² + Γ² and γ = 2Γ, whose drive also follows ∂ₜE:
+∂ₜ²P + γ ∂ₜP + ω₀² P = S E + S₁ ∂ₜE, with S = 2AΩ(Ω cos φ − Γ sin φ) and S₁ = −2AΩ sin φ.
+So far only [`NodalDGTD`](@ref) runs it.
 """
-pole_parameters(p::Drude) = (S = p.omega_p^2, ω₀² = 0.0, γ = p.gamma)
-pole_parameters(p::Lorentz) = (S = p.delta_eps * p.omega_0^2, ω₀² = p.omega_0^2, γ = p.gamma)
+struct CriticalPoint <: PoleLaw
+    amplitude::Float64
+    phase::Float64
+    omega::Float64
+    gamma::Float64
+end
+CriticalPoint(; amplitude, phase, omega, gamma) =
+    CriticalPoint(Float64(amplitude), Float64(phase), to_si(omega, Rate()), to_si(gamma, Rate()))
+
+"""
+    pole_parameters(law) -> (; S, S₁, ω₀², γ)
+
+The coefficients of the pole equation ∂ₜ²P + γ ∂ₜP + ω₀² P = S E + S₁ ∂ₜE, in SI units
+(rad²/s², rad/s, rad²/s², rad/s). S₁ is zero except for a [`CriticalPoint`](@ref).
+"""
+pole_parameters(p::Drude) = (S = p.omega_p^2, S₁ = 0.0, ω₀² = 0.0, γ = p.gamma)
+pole_parameters(p::Lorentz) = (S = p.delta_eps * p.omega_0^2, S₁ = 0.0, ω₀² = p.omega_0^2, γ = p.gamma)
+function pole_parameters(p::CriticalPoint)
+    A, φ, Ω, Γ = p.amplitude, p.phase, p.omega, p.gamma
+    return (S = 2A * Ω * (Ω * cos(φ) - Γ * sin(φ)), S₁ = -2A * Ω * sin(φ), ω₀² = Ω^2 + Γ^2, γ = 2Γ)
+end
 
 """
     susceptibility(law, ω)
@@ -53,6 +81,6 @@ pole_parameters(p::Lorentz) = (S = p.delta_eps * p.omega_0^2, ω₀² = p.omega_
 χ(ω) of one pole at the angular frequency ω (rad/s), for fields varying as e^(−iωt).
 """
 function susceptibility(p::PoleLaw, ω)
-    (; S, ω₀², γ) = pole_parameters(p)
-    return S / (ω₀² - ω^2 - im * γ * ω)
+    (; S, S₁, ω₀², γ) = pole_parameters(p)
+    return (S - im * ω * S₁) / (ω₀² - ω^2 - im * γ * ω)
 end
