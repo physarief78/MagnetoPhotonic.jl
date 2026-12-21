@@ -262,14 +262,20 @@ function fields(ws::DGWorkspace{DGMesh3D})
 end
 
 """
-    set_initial_field!(ws::DGWorkspace, E; H = nothing)
+    set_initial_field!(ws::DGWorkspace, E; H = nothing, pml_initialization = :zero)
 
 Set the fields before the first step: `E(r...)` returns `(Eˣ, Eʸ, Eᶻ)` in V/m and `H(r...)`
 returns `(Hˣ, Hʸ, Hᶻ)` in A/m, both at time 0 and evaluated at every node. In 2D, `r` is
 `(x, y)` and only Eˣ, Eʸ and Hᶻ exist: the other components must be zero. In 3D, `r` is
 `(x, y, z)`.
+
+By default the absorber starts with zero memory. For a pre-existing field that extends
+into a single-axis Cartesian CPML with `alpha > 0`, `pml_initialization = :normal`
+initializes its normal memory to U/(σ + α) wherever σ > 0. This cancels the local
+zero-curl startup drive and leaves tangential memories at zero. It does not project
+the initial field onto a divergence-free space or fix under-resolved layers.
 """
-function set_initial_field!(ws::DGWorkspace{DGMesh}, Efun; H = nothing)
+function set_initial_field!(ws::DGWorkspace{DGMesh}, Efun; H = nothing, pml_initialization = :zero)
     ws.n == 0 || throw(ArgumentError("set_initial_field! works only before the first step"))
     u, m = ws.units, ws.mesh
     q = zeros(eltype(ws.q), size(ws.q))
@@ -286,6 +292,7 @@ function set_initial_field!(ws::DGWorkspace{DGMesh}, Efun; H = nothing)
             q[n, 3, k] = internal(u, to_si(h[3], MagneticField()), MagneticField())
         end
     end
+    initialize_dg_pml!(ws, q, pml_initialization)
     copyto!(ws.q, q)
     for s in ws.states
         refresh_term!(s, ws)
@@ -293,7 +300,7 @@ function set_initial_field!(ws::DGWorkspace{DGMesh}, Efun; H = nothing)
     return ws
 end
 
-function set_initial_field!(ws::DGWorkspace{DGMesh3D}, Efun; H = nothing)
+function set_initial_field!(ws::DGWorkspace{DGMesh3D}, Efun; H = nothing, pml_initialization = :zero)
     ws.n == 0 || throw(ArgumentError("set_initial_field! works only before the first step"))
     u, m = ws.units, ws.mesh
     q = zeros(eltype(ws.q), size(ws.q))
@@ -310,6 +317,7 @@ function set_initial_field!(ws::DGWorkspace{DGMesh3D}, Efun; H = nothing)
             q[n, 6, k] = internal(u, to_si(h[3], MagneticField()), MagneticField())
         end
     end
+    initialize_dg_pml!(ws, q, pml_initialization)
     copyto!(ws.q, q)
     for s in ws.states
         refresh_term!(s, ws)

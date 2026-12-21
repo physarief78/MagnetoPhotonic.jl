@@ -167,18 +167,21 @@ peak(v) = maximum(abs, v)
     end
 
     @testset "2.1-F absorbing layers against a larger domain" begin
-        traces = map(((1.6e-6, 16, 0.4e-6), (4.0e-6, 40, nothing))) do (L, n, d)
+        function run_layer(L, n, d; alpha = 0.0)
             c = L / 2
             scene = Scene(size = (L, L))
             ws = dg_workspace(scene, rectangle_mesh(size = (L, L), n = (n, n)); degree = 3,
-                              boundaries = d === nothing ? () : (CPML(thickness = d, reflection = 1e-6),),
+                              boundaries = d === nothing ? () : (CPML(; thickness = d, reflection = 1e-6, alpha),),
                               monitors = (probe = FieldTrace(position = (c + 0.35e-6, c), component = :Hz),))
             set_fields!(ws, (x, y) -> (0.0, 0.0, exp(-((x - c)^2 + (y - c)^2) / (0.1e-6)^2)))
             solve!(ws; tstop = 3e-6 / MP.c₀).probe
         end
-        a, b = traces
-        @test a.t[end] ≥ 3e-6 / MP.c₀ && b.t[end] ≥ 3e-6 / MP.c₀
-        @test peak(a.values .- interp_trace(b.t, b.values, a.t)) < 3e-3 * peak(b.values)
+        b = run_layer(4.0e-6, 40, nothing)
+        for alpha in (0.0, 0.1 * MP.c₀ / 1e-6)
+            a = run_layer(1.6e-6, 16, 0.4e-6; alpha)
+            @test a.t[end] ≥ 3e-6 / MP.c₀ && b.t[end] ≥ 3e-6 / MP.c₀
+            @test peak(a.values .- interp_trace(b.t, b.values, a.t)) < 3e-3 * peak(b.values)
+        end
     end
 
     @testset "2.1-G what NodalDGTD refuses" begin

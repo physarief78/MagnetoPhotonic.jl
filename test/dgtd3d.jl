@@ -212,8 +212,8 @@ set_fields_3d!(ws, u) = MP.set_initial_field!(ws,
         source = PlaneWavePulse(wavelength = 0.9e-6, duration = 4e-15, position = 1.0e-6,
                                 axis = :z, polarization = :x, delay = 4.2e-6 / MP.c₀,
                                 box = ((0.6e-6, 0.6e-6, 0.6e-6), (1.4e-6, 1.4e-6, 1.4e-6)))
-        ws = dg_workspace(scene, box_mesh_3d(size = (L, L, L), n = (10, 10, 10)); degree = 3,
-                          sources = (source,), boundaries = (CPML(thickness = 0.35e-6, reflection = 1e-6),),
+        ws = dg_workspace(scene, box_mesh_3d(size = (L, L, L), n = (15, 15, 15)); degree = 3,
+                          sources = (source,), boundaries = (CPML(thickness = 0.36e-6, reflection = 1e-6),),
                           monitors = (inside = FieldTrace(position = (1.0e-6, 1.0e-6, 1.0e-6), component = :Ex),
                                       insideH = FieldTrace(position = (1.0e-6, 1.0e-6, 1.0e-6), component = :Hy),
                                       side = FieldTrace(position = (1.5e-6, 1.0e-6, 1.0e-6), component = :Ex),
@@ -245,7 +245,7 @@ set_fields_3d!(ws, u) = MP.set_initial_field!(ws,
 
     @testset "2.2-F 3D absorbing layers: Cartesian CPML (vacuum + dielectric waveguide) and SphericalPML" begin
         # 1. Cartesian CPML in vacuum (PEC-compatible sin(π z / Lz) mode along x) vs long waveguide.
-        function run_cpml_channel(Lx, nx, pml_d; dielectric = false, split = false)
+        function run_cpml_channel(Lx, nx, pml_d; dielectric = false, split = false, alpha = 0.0)
             Ly = Lz = 0.4e-6
             scene = Scene(size = (Lx, Ly, Lz)) do s
                 if dielectric || split
@@ -254,13 +254,12 @@ set_fields_3d!(ws, u) = MP.set_initial_field!(ws,
                 end
             end
             c = Lx / 2
-            factor = split ? 2 : 1
             probe_x = c + (split ? 0.2e-6 : 0.25e-6)
-            mesh = box_mesh_3d(size = (Lx, Ly, Lz), n = (nx, 2, 2) .* factor)
+            mesh = box_mesh_3d(size = (Lx, Ly, Lz), n = (2nx, 4, 4))  # 12 nodes across the layer
             # The 0.12 µm pulse is narrow for this mesh: at the full 3D step its top frequencies
             # take about 1 rad per step. A quarter step keeps the time error below the layer's.
             model = MaxwellModel(scene; terms = (LinearMaxwell(),),
-                                 boundaries = pml_d === nothing ? () : (CPML(thickness = pml_d, axes = (:x,), reflection = 1e-6),),
+                                 boundaries = pml_d === nothing ? () : (CPML(; thickness = pml_d, axes = (:x,), reflection = 1e-6, alpha),),
                                  monitors = (probe = FieldTrace(position = (probe_x, Ly / 2, Lz / 2), component = :Ey),))
             ws = discretize(model, NodalDGTD(; mesh, degree = 3, courant = 0.225); backend = BACKEND, verbose = false)
             if split && pml_d !== nothing
@@ -270,31 +269,28 @@ set_fields_3d!(ws, u) = MP.set_initial_field!(ws,
             set_fields_3d!(ws, (x, y, z) -> (0.0, exp(-((x - c) / 0.12e-6)^2) * sin(π * z / Lz), 0.0, 0.0, 0.0, 0.0))
             return solve!(ws; tstop = 2.6e-6 / MP.c₀).probe
         end
-        v_pml = run_cpml_channel(1.6e-6, 8, 0.4e-6; dielectric = false)
-        v_ref = run_cpml_channel(4.0e-6, 20, nothing; dielectric = false)
-        @test peak(v_pml.values .- interp_trace(v_ref.t, v_ref.values, v_pml.t)) < 5e-3 * peak(v_ref.values)
-
-        # Uniform dielectric (ε∞ = 4).
-        d_pml = run_cpml_channel(1.6e-6, 8, 0.4e-6; dielectric = true)
-        d_ref = run_cpml_channel(4.0e-6, 20, nothing; dielectric = true)
-        @test peak(d_pml.values .- interp_trace(d_ref.t, d_ref.values, d_pml.t)) < 5e-3 * peak(d_ref.values)
-
-        # Same physical vertex and core-side trace in the short and extended domains.
-        a = run_cpml_channel(1.6e-6, 8, 0.4e-6; split = true)
-        b = run_cpml_channel(4.0e-6, 20, nothing; split = true)
-        @test a.medium == b.medium == "core"
-        @test a.position[1] ≈ 1.0e-6 && b.position[1] ≈ 2.2e-6
-        @test peak(a.values .- interp_trace(b.t, b.values, a.t)) < 5e-3 * peak(b.values)
+        # Keep the physical probe fixed between the short and extended domains.
+        for (dielectric, split) in ((false, false), (true, false), (false, true))
+            b = run_cpml_channel(4.0e-6, 20, nothing; dielectric, split)
+            for alpha in (0.0, 0.1 * MP.c₀ / 1e-6)
+                a = run_cpml_channel(1.6e-6, 8, 0.4e-6; dielectric, split, alpha)
+                if split
+                    @test a.medium == b.medium == "core"
+                    @test a.position[1] ≈ 1.0e-6 && b.position[1] ≈ 2.2e-6
+                end
+                @test peak(a.values .- interp_trace(b.t, b.values, a.t)) < 5e-3 * peak(b.values)
+            end
+        end
 
         # 2. SphericalPML against a larger ball without PML.
-        function run_spml(radii, pml_r0)
+        function run_spml(radii, pml_r0; alpha = 0.0)
             Rmax = radii[end]
             c = (Rmax + 0.1e-6, Rmax + 0.1e-6, Rmax + 0.1e-6)
             L = 2 * (Rmax + 0.1e-6)
             scene = Scene(size = (L, L, L))
             model = MaxwellModel(scene; terms = (LinearMaxwell(),),
                                  boundaries = pml_r0 === nothing ? () :
-                                     (SphericalPML(center = c, inner_radius = pml_r0, outer_radius = Rmax, reflection = 1e-6),),
+                                     (SphericalPML(; center = c, inner_radius = pml_r0, outer_radius = Rmax, reflection = 1e-6, alpha),),
                                  monitors = (probe = FieldTrace(position = (c[1] + 0.3e-6, c[2], c[3]), component = :Ey),))
             ws = discretize(model, NodalDGTD(; mesh = ball_mesh_3d(center = c, radii = radii, subdiv = 1), degree = 3,
                                              courant = 0.225); backend = BACKEND, verbose = false)  # as above
@@ -304,9 +300,12 @@ set_fields_3d!(ws, u) = MP.set_initial_field!(ws,
             end)
             return solve!(ws; tstop = 2.4e-6 / MP.c₀).probe
         end
-        s_pml = run_spml((0.25e-6, 0.50e-6, 0.75e-6, 1.00e-6, 1.25e-6), 0.75e-6)
-        s_ref = run_spml((0.25e-6, 0.50e-6, 0.75e-6, 1.00e-6, 1.25e-6, 1.50e-6, 1.75e-6, 2.00e-6), nothing)
-        @test peak(s_pml.values .- interp_trace(s_ref.t, s_ref.values, s_pml.t)) < 1e-2 * peak(s_ref.values)
+        radii = (0.25e-6, 0.50e-6, 0.75e-6, 0.875e-6, 1.00e-6, 1.125e-6, 1.25e-6)
+        s_ref = run_spml((radii..., 1.50e-6, 1.75e-6, 2.00e-6), nothing)
+        for alpha in (0.0, 0.1 * MP.c₀ / 1e-6)
+            s_pml = run_spml(radii, 0.75e-6; alpha)
+            @test peak(s_pml.values .- interp_trace(s_ref.t, s_ref.values, s_pml.t)) < 1e-2 * peak(s_ref.values)
+        end
     end
 
     @testset "2.2-G what 3D NodalDGTD refuses" begin

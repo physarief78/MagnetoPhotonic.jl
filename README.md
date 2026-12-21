@@ -8,7 +8,24 @@
 > Include `DispersivePoles()` for dispersive media. For an instantaneous control,
 > construct a separate `Medium` with only `eps_inf`. DG supports Drude, Lorentz and
 > critical-point laws. Absorbed-power coupling and damping feedback currently require Yee.
-> DG absorbing layers require nondispersive material and unit κ with zero α.
+> DG absorbing layers require nondispersive material and unit κ. Both `CPML` and
+> `SphericalPML` accept a constant `alpha` in rad/s. The default `alpha = 0` keeps the
+> original equations. For example, `CPML(thickness = 0.8e-6, axes = (:x,), alpha = 3e13)`
+> enables a shift for an optical DG channel. Use `alpha_max` for graded Yee layers.
+>
+> A shift can suppress late-time growth and weaken absorption at low frequencies.
+> Start with fields confined to the physical interior and keep sources outside the
+> absorber. Arbitrary static fields in a layer can be strongly amplified. For a field
+> already present in a single-axis Cartesian DG layer with a positive shift, use
+> `set_initial_field!(ws, E; H = H, pml_initialization = :normal)` to equilibrate the
+> normal memory. The default `:zero` keeps the usual zero-history startup. The
+> `:normal` option leaves the specified fields intact and assumes a pre-existing
+> normal component. It is unavailable for spherical or overlapping layers.
+>
+> For cubic grading, start with degree × thickness / largest projected element width ≥ 8.
+> For orders above three, the warning scales this estimate by (order + 1) / 4.
+> Check reflections with a thicker layer and a finer mesh, including the lowest
+> frequencies and most oblique waves of interest.
 >
 > DG estimates the step from the curl operator, material rates and absorbing layers.
 > Check both spatial and temporal convergence. The mesh must resolve all visible

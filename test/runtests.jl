@@ -26,5 +26,7 @@ include("dg_meshes3d.jl")
     include("dgtd.jl")          # checks 2.1-A to 2.1-G: nodal DGTD on triangles
     include("dgtd3d.jl")        # checks 2.2-A to 2.2-G: nodal DGTD on tetrahedra
     include("dg_safety.jl")
+    include("dg_cfs.jl")
+    include("dg_cfs_bias.jl")
     ON_CUDA || include("quality.jl")   # check 7: allocations, JET, Aqua (CPU only)
 end

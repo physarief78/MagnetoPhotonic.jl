@@ -20,6 +20,8 @@ end
 
 "Bytes in the arrays held by a state, directly or in tuples of arrays or of states."
 array_bytes(x::AbstractArray) = sizeof(x)
+# PermutedDimsArray stores a reference to the layer memory in its parent.
+array_bytes(x::PermutedDimsArray) = array_bytes(parent(x))
 array_bytes(x::Tuple) = sum(array_bytes, x; init = 0)
 function array_bytes(state)
     total = 0

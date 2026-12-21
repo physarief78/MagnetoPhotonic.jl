@@ -237,7 +237,7 @@ end
 # The long LSRK14 step can also be too coarse for the signal on a mesh that is coarse for
 # the wavelength: with a PlaneWavePulse, take at most 0.3 rad per step at its highest
 # significant frequency ω₀ + 4/σ (where its spectrum has fallen to e⁻⁸).
-# An absorbing layer damps at rates up to σ_max: keep σ_max Δt below 0.75 courant. Stepping
+# Include the CFS shift in the layer rate. Keep (σ_max + α) Δt below 0.75 courant. Stepping
 # random fields through a thin SphericalPML blows up from 0.74 on, with LSRK5 and LSRK14 alike.
 # This is a step estimate. Coupled, nonnormal operators still need convergence tests.
 function dg_step_limits(model, mesh, units, maxwell, courant, method)

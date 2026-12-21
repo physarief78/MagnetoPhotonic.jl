@@ -1,5 +1,5 @@
 @doc raw"""
-    SphericalPML(; center, inner_radius, outer_radius, reflection = 1e-6, order = 3)
+    SphericalPML(; center, inner_radius, outer_radius, reflection = 1e-6, order = 3, alpha = 0.0)
 
 A spherical radial absorbing layer for 3D [`NodalDGTD`](@ref) scattering problems, spanning
 `inner_radius` ≤ r ≤ `outer_radius` (m) around `center` (m). With radial stretching
@@ -12,8 +12,10 @@ where ``\bar{σ}(r) = r^{-1} \int_{r_0}^{r} σ(r')\,dr'`` and
 \qquad ∂_t P_U = U_r - σ P_U,
 ```
 
-with ``d = \bar{σ} - σ`` and ``U_r = \hat{\mathbf r} \cdot \mathbf U``. Only two scalar
-auxiliary variables ``(P_E, P_H)`` are stored per node.
+with ``d = \bar{σ} - σ`` and ``U_r = \hat{\mathbf r} \cdot \mathbf U``. At the default shift of zero only two scalar
+auxiliary variables ``(P_E, P_H)`` are stored per node. A positive `alpha` (rad/s) shifts both stretches by the
+same constant in the Laplace domain. Each field then uses one scalar radial memory and
+a three-component memory for the shifted correction.
 """
 struct SphericalPML <: AbstractTerm
     center::NTuple{3,Float64}
@@ -21,16 +23,19 @@ struct SphericalPML <: AbstractTerm
     outer_radius::Float64
     reflection::Float64
     order::Float64
+    alpha::Float64
 end
 
-function SphericalPML(; center, inner_radius, outer_radius, reflection = 1e-6, order = 3)
+SphericalPML(c, r0, r1, reflection, order) = SphericalPML(c, r0, r1, reflection, order, 0.0)
+
+function SphericalPML(; center, inner_radius, outer_radius, reflection = 1e-6, order = 3, alpha = 0.0)
     length(center) == 3 || throw(ArgumentError("SphericalPML is 3D: give center = (x, y, z)"))
     c = (to_si(center[1], Length()), to_si(center[2], Length()), to_si(center[3], Length()))
     r0, r1 = to_si(inner_radius, Length()), to_si(outer_radius, Length())
     0 < r0 < r1 || throw(ArgumentError("SphericalPML needs 0 < inner_radius < outer_radius"))
     isfinite(order) && order ≥ 0 || throw(ArgumentError("PML order must be finite and nonnegative"))
     0 < reflection < 1 || throw(ArgumentError("SphericalPML reflection must lie between 0 and 1"))
-    return SphericalPML(c, r0, r1, Float64(reflection), Float64(order))
+    return SphericalPML(c, r0, r1, Float64(reflection), Float64(order), pml_shift(alpha))
 end
 
 acts_on(::SphericalPML) = ()
@@ -63,16 +68,17 @@ function spherical_pml_profile(p::SphericalPML, x, y, z, u::OpticalUnits)
     return (dx / r, dy / r, dz / r, σ, σbar)
 end
 
-struct SphericalPMLDGState{L,S,I,V,K}
+struct SphericalPMLDGState{L,S,I,V,K,F}
     layout::L
     vnp::S
     elements::I         # host Int32 list kept in elements_host; device Int32 list here
     elements_host::Vector{Int32}
     slot::I             # position of each element among PML elements, or 0
     prof::V             # npad × Kp × 5: rx, ry, rz, σ, σbar
-    aux::V              # npad × Kp × 2: P_E, P_H
+    aux::V              # npad × Kp × (2 or 8)
     r::V                # Runge–Kutta register for aux
     starts_stage::Base.RefValue{Bool}
+    shift::F
     update!::K
 end
 
@@ -114,11 +120,13 @@ function instantiate_term(p::SphericalPML, m::DGMesh3D, ctx)
     for (e, k) in enumerate(elements)
         slot[k] = Int32(e)
     end
+    shift = iszero(p.alpha) ? nothing : RadialShift(internal_shift(p, u, T))
+    naux = isnothing(shift) ? 2 : 8
+    kernel = isnothing(shift) ? dg3d_spherical_pml!(backend, 256) : dg3d_cfs!(backend, 256)
     return SphericalPMLDGState(dg_layout(backend), Val(m.npad), to_device(backend, elements), elements,
                                to_device(backend, slot), to_device(backend, T.(prof)),
-                               device_zeros(backend, T, m.npad, Kp, 2),
-                               device_zeros(backend, T, m.npad, Kp, 2), Ref(false),
-                               dg3d_spherical_pml!(backend, 256))
+                               device_zeros(backend, T, m.npad, Kp, naux),
+                               device_zeros(backend, T, m.npad, Kp, naux), Ref(false), shift, kernel)
 end
 
 @inline function spherical_pml_rates(rx, ry, rz, σ, σbar, u1, u2, u3, P)
@@ -136,7 +144,8 @@ struct SphericalPMLLocal{I,V}
 end
 Adapt.@adapt_structure SphericalPMLLocal
 
-dg_local(s::SphericalPMLDGState{ElementKernels}) = SphericalPMLLocal(s.slot, s.prof, s.aux, s.r)
+dg_local(s::SphericalPMLDGState{ElementKernels}) =
+    isnothing(s.shift) ? SphericalPMLLocal(s.slot, s.prof, s.aux, s.r) : cfs_local(s)
 
 @inline function local_rates_3d!(v::SphericalPMLLocal, f1, f2, f3, f4, f5, f6, q, k, ie, a, b, dt, t, ::Val{NP}) where {NP}
     @inbounds begin
@@ -192,6 +201,7 @@ end
 
 function apply_term!(s::SphericalPMLDGState{NodeKernels}, ws, ::RKStage, info)
     isempty(s.elements) && return nothing
+    isnothing(s.shift) || return apply_cfs!(s, ws, info)
     T = eltype(ws.q)
     a = T(info.a)
     a_res = s.starts_stage[] ? a : one(T)

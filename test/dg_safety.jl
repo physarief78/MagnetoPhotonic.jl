@@ -99,7 +99,12 @@
             model = MaxwellModel(Scene(size = (a,a)); terms = (LinearMaxwell(),),
                                  boundaries = (CPML(thickness = 0.2a, axes = axes),))
             traces = map((0.9, 0.45)) do courant
-                ws = discretize(model, NodalDGTD(; mesh, degree = 2, courant); backend = BACKEND, verbose = false)
+                build() = discretize(model, NodalDGTD(; mesh, degree = 2, courant); backend = BACKEND, verbose = false)
+                ws = if length(axes) == 1
+                    @test_logs (:warn, r"CPML layer along :x .*4.0 nodes") build()
+                else
+                    @test_logs (:warn, r"CPML layer along :x .*4.0 nodes") (:warn, r"CPML layer along :y .*4.0 nodes") build()
+                end
                 pulse(x) = max(0., 1 - ((x-a/2)/(0.24a))^2)^4
                 set_initial_field!(ws, (x,y) -> (0., pulse(x) * (length(axes) == 1 ? 1. : pulse(y)), 0.))
                 steps = ceil(Int, 3.75163e-15 / MP.si(ws.units, ws.mesh.dt * (0.9/courant), MP.Time()))

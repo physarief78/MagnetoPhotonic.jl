@@ -183,10 +183,10 @@ function pml_sigma_peak(model, units::OpticalUnits)
         if t isa CPML
             d = internal(units, t.thickness, Length())
             nax = isempty(t.axes) ? dimension(model.scene) : length(t.axes)
-            smax = max(smax, min(2, nax) * (-(t.order + 1) * log(t.reflection) / (2d)))
+            smax = max(smax, min(2, nax) * (-(t.order + 1) * log(t.reflection) / (2d)) + internal(units, t.alpha, Rate()))
         elseif t isa SphericalPML
             W = internal(units, t.outer_radius - t.inner_radius, Length())
-            smax = max(smax, -(t.order + 1) * log(t.reflection) / (2W))
+            smax = max(smax, -(t.order + 1) * log(t.reflection) / (2W) + internal(units, t.alpha, Rate()))
         end
     end
     return smax

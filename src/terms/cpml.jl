@@ -1,9 +1,9 @@
 @doc raw"""
-    CPML(; thickness, axes = (), reflection = 1e-8, order = 3, kappa_max = 1.0, alpha_max = 0.0)
+    CPML(; thickness, axes = (), reflection = 1e-8, order = 3, kappa_max = 1.0, alpha_max = 0.0, alpha = 0.0)
 
 Convolutional perfectly matched layers (the CFS-PML of Roden and Gedney, 2000) of the
 given `thickness` (m) at both ends of each axis in `axes` (`:x`, `:y`, `:z`; by default
-every axis that is not periodic). Inside a layer the derivative along its axis a is
+every axis that is not periodic). On a Yee grid, inside a layer the derivative along its axis a is
 stretched,
 
 ```math
@@ -18,6 +18,12 @@ layer of thickness d. `alpha_max` is in rad/s. The layers end on perfect conduct
 
 The stretching is a change of the curl: the curl kernels of [`LinearMaxwell`](@ref) apply it
 in the same sweep, so it works inside any medium, dispersive ones included. One CPML per axis.
+
+With `NodalDGTD`, use one CPML for all absorbing axes and nondispersive media in the
+layers. The stretch is ``s_a(s) = 1 + σ_a/(s + α)`` with a common, constant `alpha` (rad/s).
+Zero retains the original unshifted DG equations. A positive shift can suppress late-time
+growth but reduces attenuation at low frequencies. Resolve the grading on the mesh and
+check convergence in your band. `alpha_max` and `kappa_max` are Yee parameters.
 """
 struct CPML <: AbstractTerm
     thickness::Float64
@@ -26,16 +32,26 @@ struct CPML <: AbstractTerm
     order::Float64
     kappa_max::Float64
     alpha_max::Float64
+    alpha::Float64
 end
 
-function CPML(; thickness, axes = (), reflection = 1e-8, order = 3, kappa_max = 1.0, alpha_max = 0.0)
+# Preserve the original positional constructor.
+CPML(d, axes, reflection, order, κ, αmax) = CPML(d, axes, reflection, order, κ, αmax, 0.0)
+
+function pml_shift(alpha)
+    α = to_si(alpha, Rate())
+    isfinite(α) && α ≥ 0 || throw(ArgumentError("PML alpha must be a finite nonnegative rate in rad/s"))
+    return α
+end
+
+function CPML(; thickness, axes = (), reflection = 1e-8, order = 3, kappa_max = 1.0, alpha_max = 0.0, alpha = 0.0)
     d = to_si(thickness, Length())
     d > 0 || throw(ArgumentError("a CPML needs a positive thickness"))
     isfinite(order) && order ≥ 0 || throw(ArgumentError("PML order must be finite and nonnegative"))
     0 < reflection < 1 || throw(ArgumentError("the CPML reflection must lie between 0 and 1"))
     kappa_max ≥ 1 || throw(ArgumentError("kappa_max must be at least 1"))
     return CPML(d, sort!(unique!([axis_index(a) for a in axes])), Float64(reflection), Float64(order),
-                Float64(kappa_max), to_si(alpha_max, Rate()))
+                Float64(kappa_max), to_si(alpha_max, Rate()), pml_shift(alpha))
 end
 
 # The stretching is applied inside the curl kernels of LinearMaxwell, in both half steps.
@@ -55,6 +71,7 @@ function inside_cpml(model, grid, a, x)
 end
 
 function validate_term(p::CPML, model, grid::YeeGrid{N}) where {N}
+    iszero(p.alpha) || throw(ArgumentError("constant alpha is for NodalDGTD only; use alpha_max with YeeFDTD"))
     for a in covered_axes(p, grid)
         name = AXIS_NAMES[a]
         a ≤ N || throw(ArgumentError("a CPML along :$name needs a scene with that axis"))
@@ -178,7 +195,7 @@ end
 #     ∂ₜHᶻ = … − (σₓ + σ_y) Hᶻ − σₓσ_y Qᶻ,  ∂ₜQᶻ = Hᶻ,
 #
 # which is ε∞ (s_y/sₓ) ∂ₜEˣ = ∂_y Hᶻ (and the like) with sₐ = 1 + σₐ/(−iω). The layers end
-# on the perfect conductors at the boundary of the mesh.
+# at an absorbing outer face by default. For α > 0 see cfs_pml.jl.
 
 "σ (internal units) at the internal coordinate x on an axis of internal length L, or 0."
 function pml_sigma(p::CPML, x, L, units)
@@ -190,9 +207,41 @@ end
 
 covered_axes(p::CPML, ::DGMesh) = isempty(p.axes) ? [1, 2] : p.axes
 
+"""
+    check_layer_resolution(p::CPML, m, coords, axes_, L, units)
+
+Estimate layer resolution by degree times thickness divided by the largest projected
+element width. Start at eight for cubic grading. At fixed thickness and reflection,
+σ_max scales with order + 1. Scale the estimate likewise for steeper profiles.
+This heuristic cannot certify stability or absorption.
+"""
+function check_layer_resolution(p::CPML, m, coords, axes_, L, units)
+    d = internal(units, p.thickness, Length())
+    Np = nnodes(m)
+    target = max(8.0, 2 * (p.order + 1))
+    for a in axes_
+        h = 0.0
+        for k in 1:nelements(m)
+            lo = minimum(coords[a][n, k] for n in 1:Np)
+            hi = maximum(coords[a][n, k] for n in 1:Np)
+            (lo < d || hi > L[a] - d) && (h = max(h, hi - lo))
+        end
+        h > 0 || continue
+        across = m.ref.N * d / h
+        if across < target * (1 - 1e-10)
+            width = format_length(si(units, h, Length()))
+            @warn "The CPML layer along :$(AXIS_NAMES[a]) has about $(round(across; digits = 1)) nodes across " *
+                  "its thickness (degree $(m.ref.N), elements up to $width along the axis). " *
+                  "Under-resolved grading can cause growing modes. Try at least $(ceil(target)) nodes " *
+                  "for order $(p.order) and check convergence."
+        end
+    end
+    return nothing
+end
+
 function validate_term(p::CPML, model, m::DGMesh)
     p.kappa_max == 1 && p.alpha_max == 0 || throw(ArgumentError(
-        "with NodalDGTD a CPML has kappa_max = 1 and alpha_max = 0 so far"))
+        "NodalDGTD requires kappa_max = 1 and alpha_max = 0; set alpha for a constant shift"))
     for a in covered_axes(p, m)
         a ≤ 2 || throw(ArgumentError("a CPML along :$(AXIS_NAMES[a]) needs a scene with that axis"))
         2p.thickness < model.scene.size[a] || throw(ArgumentError(
@@ -202,13 +251,14 @@ function validate_term(p::CPML, model, m::DGMesh)
     return nothing
 end
 
-struct CPMLDGState{L,I,V,K}
+struct CPMLDGState{L,I,V,K,F}
     layout::L
     elements::I         # elements with a node inside a layer
     slot::I             # position of each element among them, or 0
     σ::V                # Np × 2 × elements: σₓ, σ_y at each node
-    aux::V              # Np × 3 × elements: Pˣ, Pʸ, Qᶻ
+    aux::V              # npad × (3 or 4) × elements
     r::V                # their Runge–Kutta register
+    shift::F
     update!::K
 end
 
@@ -227,13 +277,17 @@ function instantiate_term(p::CPML, m::DGMesh, ctx)
         push!(elements, k)
         append!(profile, vec(s))
     end
+    check_layer_resolution(p, m, (m.x, m.y), axes_, L, u)
+    shift = cartesian_shift(p, u, T, length(axes_) > 1)
     Kp = length(elements)
     σ = zeros(m.npad, 2, Kp)
     σ[1:nnodes(m), :, :] .= reshape(profile, nnodes(m), 2, Kp)
     slot = zeros(Int32, nelements(m))
     slot[elements] = eachindex(elements)
+    naux = p.alpha > 0 && length(axes_) > 1 ? 4 : 3
+    kernel = isnothing(shift) ? dg_pml!(backend) : dg_cfs!(backend)
     return CPMLDGState(dg_layout(backend), to_device(backend, Int32.(elements)), to_device(backend, slot), to_device(backend, T.(σ)),
-                       device_zeros(backend, T, m.npad, 3, Kp), device_zeros(backend, T, m.npad, 3, Kp), dg_pml!(backend))
+                       device_zeros(backend, T, m.npad, naux, Kp), device_zeros(backend, T, m.npad, naux, Kp), shift, kernel)
 end
 
 """
@@ -267,7 +321,8 @@ struct PMLLocal{I,V}
 end
 Adapt.@adapt_structure PMLLocal
 
-dg_local(s::CPMLDGState{ElementKernels}) = PMLLocal(s.slot, s.σ, s.aux, s.r)
+dg_local(s::CPMLDGState{ElementKernels}) =
+    isnothing(s.shift) ? PMLLocal(s.slot, s.σ, s.aux, s.r) : cfs_local(s)
 
 @inline function local_rates!(v::PMLLocal, fx, fy, fH, q, k, ie, a, b, dt, t, ::Val{NP}) where {NP}
     @inbounds begin
@@ -302,6 +357,7 @@ end
 
 function apply_term!(s::CPMLDGState{NodeKernels}, ws, ::RKStage, info)
     isempty(s.elements) && return nothing
+    isnothing(s.shift) || return apply_cfs!(s, ws, info)
     T = eltype(ws.q)
     s.update!(ws.res, s.aux, s.r, ws.q, s.elements, s.σ, T(info.a), T(info.b), T(info.dt);
               ndrange = (size(ws.q, 1), length(s.elements)))
@@ -336,7 +392,7 @@ covered_axes(p::CPML, ::DGMesh3D) = isempty(p.axes) ? [1, 2, 3] : p.axes
 
 function validate_term(p::CPML, model, m::DGMesh3D)
     p.kappa_max == 1 && p.alpha_max == 0 || throw(ArgumentError(
-        "with NodalDGTD a CPML has kappa_max = 1 and alpha_max = 0 so far"))
+        "NodalDGTD requires kappa_max = 1 and alpha_max = 0; set alpha for a constant shift"))
     for a in covered_axes(p, m)
         a ≤ 3 || throw(ArgumentError("a CPML along :$(AXIS_NAMES[a]) needs a scene with that axis"))
         2p.thickness < model.scene.size[a] || throw(ArgumentError(
@@ -346,16 +402,17 @@ function validate_term(p::CPML, model, m::DGMesh3D)
     return nothing
 end
 
-struct CPMLDG3DState{L,S,I,V,K}
+struct CPMLDG3DState{L,S,I,V,K,F,A}
     layout::L
     vnp::S
     elements::I
     elements_host::Vector{Int32}
     slot::I
     σ::V                # npad × Kp × 3: σₓ, σ_y, σ_z at each node
-    aux::V              # npad × Kp × 6: Pˣ, Pʸ, Pᶻ, Qˣ, Qʸ, Qᶻ
-    r::V                # Runge–Kutta register for aux
+    aux::A              # npad × Kp × (6 or 12)
+    r::A                # Runge–Kutta register for aux
     starts_stage::Base.RefValue{Bool}
+    shift::F
     update!::K
 end
 
@@ -390,6 +447,8 @@ function instantiate_term(p::CPML, m::DGMesh3D, ctx)
             push!(profile, σ_at(1, m.x[n, k]), σ_at(2, m.y[n, k]), σ_at(3, m.z[n, k]))
         end
     end
+    check_layer_resolution(p, m, (m.x, m.y, m.z), axes_, L, u)
+    shift = cartesian_shift(p, u, T, length(axes_) > 1)
     Kp = length(elements)
     σ = zeros(m.npad, Kp, 3)
     if Kp > 0
@@ -402,9 +461,21 @@ function instantiate_term(p::CPML, m::DGMesh3D, ctx)
     for (e, k) in enumerate(elements)
         slot[k] = Int32(e)
     end
-    return CPMLDG3DState(dg_layout(backend), Val(m.npad), to_device(backend, elements), elements, to_device(backend, slot),
-                         to_device(backend, T.(σ)), device_zeros(backend, T, m.npad, Kp, 6),
-                         device_zeros(backend, T, m.npad, Kp, 6), Ref(false), dg3d_pml!(backend, 256))
+    naux = p.alpha > 0 && length(axes_) > 1 ? 12 : 6
+    kernel = isnothing(shift) ? dg3d_pml!(backend, 256) : dg3d_cfs!(backend, 256)
+    layout = dg_layout(backend)
+    # Pack short CPU rows by element to avoid streaming 12 distant component
+    # planes at once. Longer rows showed no consistent gain in the degree-3
+    # benchmark. Logical indices stay (node, element, component) on both backends.
+    function memories()
+        if layout isa ElementKernels && naux == 12 && m.npad ≤ 16
+            data = device_zeros(backend, T, m.npad, naux, Kp)
+            return PermutedDimsArray(data, (1, 3, 2))
+        end
+        return device_zeros(backend, T, m.npad, Kp, naux)
+    end
+    return CPMLDG3DState(layout, Val(m.npad), to_device(backend, elements), elements, to_device(backend, slot),
+                         to_device(backend, T.(σ)), memories(), memories(), Ref(false), shift, kernel)
 end
 
 @inline function uniaxial_pml_component(σa, σb, σc, U, P)
@@ -421,7 +492,8 @@ struct PMLLocal3D{I,V}
 end
 Adapt.@adapt_structure PMLLocal3D
 
-dg_local(s::CPMLDG3DState{ElementKernels}) = PMLLocal3D(s.slot, s.σ, s.aux, s.r)
+dg_local(s::CPMLDG3DState{ElementKernels}) =
+    isnothing(s.shift) ? PMLLocal3D(s.slot, s.σ, s.aux, s.r) : cfs_local(s)
 
 @inline function local_rates_3d!(v::PMLLocal3D, f1, f2, f3, f4, f5, f6, q, k, ie, a, b, dt, t, ::Val{NP}) where {NP}
     @inbounds begin
@@ -487,6 +559,7 @@ end
 
 function apply_term!(s::CPMLDG3DState{NodeKernels}, ws, ::RKStage, info)
     isempty(s.elements) && return nothing
+    isnothing(s.shift) || return apply_cfs!(s, ws, info)
     T = eltype(ws.q)
     a = T(info.a)
     a_res = s.starts_stage[] ? a : one(T)
