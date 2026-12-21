@@ -31,6 +31,7 @@ end
 function CPML(; thickness, axes = (), reflection = 1e-8, order = 3, kappa_max = 1.0, alpha_max = 0.0)
     d = to_si(thickness, Length())
     d > 0 || throw(ArgumentError("a CPML needs a positive thickness"))
+    isfinite(order) && order ≥ 0 || throw(ArgumentError("PML order must be finite and nonnegative"))
     0 < reflection < 1 || throw(ArgumentError("the CPML reflection must lie between 0 and 1"))
     kappa_max ≥ 1 || throw(ArgumentError("kappa_max must be at least 1"))
     return CPML(d, sort!(unique!([axis_index(a) for a in axes])), Float64(reflection), Float64(order),

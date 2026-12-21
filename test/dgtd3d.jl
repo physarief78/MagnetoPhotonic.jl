@@ -244,37 +244,26 @@ set_fields_3d!(ws, u) = MP.set_initial_field!(ws,
     end
 
     @testset "2.2-F 3D absorbing layers: Cartesian CPML (vacuum + dielectric waveguide) and SphericalPML" begin
-        # Cubic Lagrange interpolation of reference trace onto target timestamps (in case PML caps dt).
-        function interp_trace(t_ref, v_ref, t_eval)
-            n = length(t_ref)
-            out = zeros(length(t_eval))
-            for (i, t) in enumerate(t_eval)
-                j = clamp(searchsortedlast(t_ref, t) - 1, 1, n - 3)
-                s = 0.0
-                for a in 0:3
-                    L = 1.0
-                    ta = t_ref[j + a]
-                    for b in 0:3
-                        b == a && continue
-                        L *= (t - t_ref[j + b]) / (ta - t_ref[j + b])
-                    end
-                    s += L * v_ref[j + a]
-                end
-                out[i] = s
-            end
-            return out
-        end
-
         # 1. Cartesian CPML in vacuum (PEC-compatible sin(π z / Lz) mode along x) vs long waveguide.
-        function run_cpml_channel(Lx, nx, pml_d; dielectric = false)
+        function run_cpml_channel(Lx, nx, pml_d; dielectric = false, split = false)
             Ly = Lz = 0.4e-6
             scene = Scene(size = (Lx, Ly, Lz)) do s
-                dielectric && add!(s, Box(Medium("core"; eps_inf = 4.0); from = (0.0, 0.0, 0.0), to = (Lx, Ly, Lz)))
+                if dielectric || split
+                    add!(s, Box(Medium("core"; eps_inf = 4.0); from = (0.0, 0.0, 0.0),
+                                to = (Lx, Ly, split ? Lz / 2 : Lz)))
+                end
             end
             c = Lx / 2
-            ws = dg_workspace(scene, box_mesh_3d(size = (Lx, Ly, Lz), n = (nx, 2, 2)); degree = 3,
+            factor = split ? 2 : 1
+            probe_x = c + (split ? 0.2e-6 : 0.25e-6)
+            mesh = box_mesh_3d(size = (Lx, Ly, Lz), n = (nx, 2, 2) .* factor)
+            ws = dg_workspace(scene, mesh; degree = 3,
                               boundaries = pml_d === nothing ? () : (CPML(thickness = pml_d, axes = (:x,), reflection = 1e-6),),
-                              monitors = (probe = FieldTrace(position = (c + 0.25e-6, Ly / 2, Lz / 2), component = :Ey),))
+                              monitors = (probe = FieldTrace(position = (probe_x, Ly / 2, Lz / 2), component = :Ey),))
+            if split && pml_d !== nothing
+                ids = ws.mesh.medium[ws.states[2].elements_host]
+                @test length(unique(ids)) == 2
+            end
             set_fields_3d!(ws, (x, y, z) -> (0.0, exp(-((x - c) / 0.12e-6)^2) * sin(π * z / Lz), 0.0, 0.0, 0.0, 0.0))
             return solve!(ws; tstop = 2.6e-6 / MP.c₀).probe
         end
@@ -282,10 +271,17 @@ set_fields_3d!(ws, u) = MP.set_initial_field!(ws,
         v_ref = run_cpml_channel(4.0e-6, 20, nothing; dielectric = false)
         @test peak(v_pml.values .- interp_trace(v_ref.t, v_ref.values, v_pml.t)) < 5e-3 * peak(v_ref.values)
 
-        # Inhomogeneous dielectric (ε∞ = 4) penetrating the Cartesian CPML layer cleanly.
+        # Uniform dielectric (ε∞ = 4).
         d_pml = run_cpml_channel(1.6e-6, 8, 0.4e-6; dielectric = true)
         d_ref = run_cpml_channel(4.0e-6, 20, nothing; dielectric = true)
         @test peak(d_pml.values .- interp_trace(d_ref.t, d_ref.values, d_pml.t)) < 5e-3 * peak(d_ref.values)
+
+        # Same physical vertex and core-side trace in the short and extended domains.
+        a = run_cpml_channel(1.6e-6, 8, 0.4e-6; split = true)
+        b = run_cpml_channel(4.0e-6, 20, nothing; split = true)
+        @test a.medium == b.medium == "core"
+        @test a.position[1] ≈ 1.0e-6 && b.position[1] ≈ 2.2e-6
+        @test peak(a.values .- interp_trace(b.t, b.values, a.t)) < 5e-3 * peak(b.values)
 
         # 2. SphericalPML against a larger ball without PML.
         function run_spml(radii, pml_r0)

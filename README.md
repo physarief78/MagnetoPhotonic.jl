@@ -1,14 +1,22 @@
 # MagnetoPhotonic.jl
 
-> **Branch `v1-dev`: the v1.0 rewrite, in progress.** The rest of this README describes
-> v0.3.0, which stays on `main`. So far this branch holds stops 1.1 and 1.2: one Yee FDTD
-> solver for 1D, 2D and 3D on uniform or graded grids, built on the term protocol. Slabs,
-> boxes, spheres and cylinders are averaged onto the grid, or smoothed at interfaces with an
-> anisotropic ε̃ (`AnisotropicSubpixel`, recommended for dielectric waveguides and resonators); media have Drude and Lorentz poles;
-> boundaries are CPML, periodic, perfectly conducting walls or (1D) Mur; sources are a
-> plane-wave pulse and a point dipole; monitors record flux spectra, field traces and the
-> energy balance of any box, closed or open. Inputs are SI or Unitful, in Float64 or mixed
-> precision, on the CPU or CUDA. Start with `examples/drude_slab_1d.jl`; the checks are in `test/`.
+> **Branch `v1-dev` through Stop 2.2.** Use one `MaxwellModel` with `YeeFDTD` on
+> Cartesian grids in 1D–3D or `NodalDGTD` on supplied 2D triangles or 3D tetrahedra.
+> See [the same cavity in both solvers](examples/compare_cavity_2d.jl) and
+> [the Yee slab example](examples/drude_slab_1d.jl). Both support CPU and CUDA.
+>
+> Include `DispersivePoles()` for dispersive media. For an instantaneous control,
+> construct a separate `Medium` with only `eps_inf`. DG supports Drude, Lorentz and
+> critical-point laws. Absorbed-power coupling and damping feedback currently require Yee.
+> DG absorbing layers require nondispersive material and unit κ with zero α.
+>
+> DG estimates the step from the curl operator, material rates and absorbing layers.
+> Check both spatial and temporal convergence. The mesh must resolve all visible
+> interfaces. Preflight can detect some missed regions but cannot certify a mesh.
+> `FieldTrace` returns the sampled position and truncation flag, plus the element and
+> medium on DG meshes. Compare samples at matching physical sites and times.
+>
+> The following documentation describes v0.3.0 on `main`.
 
 A Julia package for **magneto-photonic time-domain electromagnetics**: a general,
 Meep-like **1-D / 2-D / 3-D FDTD** engine *coupled* to a tunable, **dynamical magneto-optic**

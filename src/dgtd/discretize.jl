@@ -30,6 +30,7 @@ set_starts_stage!(state, ::Bool) = nothing
 
 function _build_dg_workspace(model, mesh, settings, backend, precision, units, verbose, free; report = true)
     terms = all_terms(model)
+    check_pole_terms(terms, mesh.media)
     for t in terms
         supports_dg(t) || throw(ArgumentError("$(term_name(t)) is not available with NodalDGTD yet"))
         clock(t) isa EveryStep || throw(ArgumentError("NodalDGTD runs every term at every stage; $(term_name(t)) has $(clock(t))"))
@@ -38,6 +39,10 @@ function _build_dg_workspace(model, mesh, settings, backend, precision, units, v
     for m in model.monitors
         supports_dg(m) || throw(ArgumentError("the monitor $(nameof(typeof(m))) is not available with NodalDGTD yet"))
         validate_monitor(m, model, mesh)
+    end
+    for t in terms, need in needs(t)
+        need_name(need) === :absorbed_power && any(x -> x isa DispersivePoles, terms) &&
+            throw(ArgumentError("DispersivePoles supplies absorbed_power on Yee grids only"))
     end
     order = execution_order(model)
     ordered = [terms[i] for i in order]
@@ -127,6 +132,8 @@ function discretize(model::MaxwellModel{<:Scene{2}}, settings::NodalDGTD{Triangl
                     verbose::Bool = true)
     free = free_memory(backend)
     mesh = dg_mesh(model.scene, settings, units)
+    limits = dg_step_limits(model, mesh, units, mesh.dt_limit, settings.courant)
+    mesh = with_time_step(mesh, mesh.dt_limit, limits.dt)
     return _build_dg_workspace(model, mesh, settings, backend, precision, units, verbose, free)
 end
 
@@ -136,7 +143,7 @@ function pml_sigma_peak(model, units::OpticalUnits)
     for t in all_terms(model)
         if t isa CPML
             d = internal(units, t.thickness, Length())
-            nax = isempty(t.axes) ? 3 : length(t.axes)
+            nax = isempty(t.axes) ? dimension(model.scene) : length(t.axes)
             smax = max(smax, min(2, nax) * (-(t.order + 1) * log(t.reflection) / (2d)))
         elseif t isa SphericalPML
             W = internal(units, t.outer_radius - t.inner_radius, Length())
@@ -153,11 +160,8 @@ function discretize(model::MaxwellModel{<:Scene{3}}, settings::NodalDGTD{Tetrahe
     mesh = dg_mesh(model.scene, settings, units; pad = dg_layout(backend) isa ElementKernels)
     ws = _build_dg_workspace(model, mesh, settings, backend, precision, units, verbose, free; report = false)
     limit = stable_time_step(ws)
-    dt = settings.courant * limit
-    # A strongly graded absorbing layer adds rates up to σ_max; keep σ_max Δt below 0.75 courant.
-    σ = pml_sigma_peak(model, units)
-    σ > 0 && (dt = min(dt, 0.75 * settings.courant / σ))
-    ws = with_mesh(ws, with_time_step(mesh, limit, dt))
+    limits = dg_step_limits(model, mesh, units, limit, settings.courant)
+    ws = with_mesh(ws, with_time_step(mesh, limit, limits.dt))
     verbose && preflight(stdout, ws, settings, free)
     warn_memory(ws, free)
     return ws

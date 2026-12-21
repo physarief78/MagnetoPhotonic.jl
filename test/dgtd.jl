@@ -174,10 +174,11 @@ peak(v) = maximum(abs, v)
                               boundaries = d === nothing ? () : (CPML(thickness = d, reflection = 1e-6),),
                               monitors = (probe = FieldTrace(position = (c + 0.35e-6, c), component = :Hz),))
             set_fields!(ws, (x, y) -> (0.0, 0.0, exp(-((x - c)^2 + (y - c)^2) / (0.1e-6)^2)))
-            solve!(ws; tstop = 3e-6 / MP.c₀).probe.values
+            solve!(ws; tstop = 3e-6 / MP.c₀).probe
         end
-        @test length(traces[1]) == length(traces[2])
-        @test peak(traces[1] .- traces[2]) < 3e-3 * peak(traces[2])
+        a, b = traces
+        @test a.t[end] ≥ 3e-6 / MP.c₀ && b.t[end] ≥ 3e-6 / MP.c₀
+        @test peak(a.values .- interp_trace(b.t, b.values, a.t)) < 3e-3 * peak(b.values)
     end
 
     @testset "2.1-G what NodalDGTD refuses" begin

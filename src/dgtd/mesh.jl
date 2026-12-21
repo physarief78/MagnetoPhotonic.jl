@@ -16,20 +16,20 @@ electric conductors. Where both ends of an edge lie on the circle of a 2D
 struct TriangleMesh <: DGGeometryMesh
     points::Vector{NTuple{2,Float64}}
     triangles::Vector{NTuple{3,Int}}
-end
-
-function TriangleMesh(points::AbstractVector, triangles::AbstractVector)
-    p = [(to_si(q[1], Length()), to_si(q[2], Length())) for q in points]
-    t = NTuple{3,Int}[]
-    for (k, v) in enumerate(triangles)
-        length(v) == 3 || throw(ArgumentError("triangle $k has $(length(v)) vertices"))
-        a, b, c = Int(v[1]), Int(v[2]), Int(v[3])
-        all(i -> 1 ≤ i ≤ length(p), (a, b, c)) || throw(ArgumentError("triangle $k refers to a point that does not exist"))
-        area = signed_area(p[a], p[b], p[c])
-        area == 0 && throw(ArgumentError("triangle $k has no area"))
-        push!(t, area > 0 ? (a, b, c) : (a, c, b))          # counterclockwise
+    function TriangleMesh(points::AbstractVector, triangles::AbstractVector)
+        p = [(to_si(q[1], Length()), to_si(q[2], Length())) for q in points]
+        t = NTuple{3,Int}[]
+        for (k, v) in enumerate(triangles)
+            length(v) == 3 || throw(ArgumentError("triangle $k has $(length(v)) vertices"))
+            a, b, c = Int(v[1]), Int(v[2]), Int(v[3])
+            all(i -> 1 ≤ i ≤ length(p), (a, b, c)) || throw(ArgumentError("triangle $k refers to a point that does not exist"))
+            area = signed_area(p[a], p[b], p[c])
+            area == 0 && throw(ArgumentError("triangle $k has no area"))
+            push!(t, area > 0 ? (a, b, c) : (a, c, b))          # counterclockwise
+        end
+        isempty(t) && throw(ArgumentError("a mesh needs at least one triangle"))
+        return new(p, t)
     end
-    return TriangleMesh(p, t)
 end
 
 signed_area(a, b, c) = ((b[1] - a[1]) * (c[2] - a[2]) - (c[1] - a[1]) * (b[2] - a[2])) / 2
@@ -47,19 +47,18 @@ method of Carpenter and Kennedy (1994). Elements touching a curved interface are
 (isoparametric) and use energy-stable weight-adjusted mass inverses (WADG, Chan, Hewett
 and Warburton 2017).
 
-The time step is `courant` times a stable step:
-
-- in 2D, ⅔ Δr × min r, with Δr the smallest gap between Lobatto points on [−1, 1] and r the
-  inscribed radius of each element (for a curved element, 2 min J / Σ max sJ over its
-  faces); with media of ε∞ < 1 it shrinks by √(min ε∞);
-- in 3D, the largest stable step of the assembled Maxwell operator, measured by
-  [`discretize`](@ref) with [`stable_time_step`](@ref), so `courant = 1` sits at the
-  stability limit of that mesh. An absorbing layer can lower it further (Δt ≤ 0.75 courant / σ_max).
+The Courant factor scales a Maxwell step estimate from the inscribed radii and
+Lobatto spacing in 2D, or an Arnoldi iteration in 3D. Dispersive media and absorbing
+layers can reduce this step in both dimensions. See the preflight summary for the
+limiting mechanism. Check temporal convergence for the observable of interest.
 """
 struct NodalDGTD{M<:DGGeometryMesh}
     mesh::M
     degree::Int
     courant::Float64
+    function NodalDGTD(mesh::M, degree::Integer, courant::Real) where {M<:DGGeometryMesh}
+        new{M}(mesh, Int(degree), checked_courant(courant))
+    end
 end
 NodalDGTD(; mesh::DGGeometryMesh, degree::Integer = 4, courant = 0.9) = NodalDGTD(mesh, Int(degree), Float64(courant))
 
@@ -121,8 +120,14 @@ struct DGMesh <: AbstractDGMesh{2}
     nq::Array{Float64,3}
     sJq::Matrix{Float64}
     size::Vector{Float64}
+    dt_limit::Float64
     dt::Float64
 end
+
+with_time_step(m::DGMesh, limit, dt) =
+    DGMesh(m.ref, m.mesh, m.npad, m.x, m.y, m.medium, m.media, m.exterior, m.rx, m.sx, m.ry,
+           m.sy, m.J, m.nx, m.ny, m.fscale, m.curved, m.curved_id, m.Gq, m.Wk, m.nq, m.sJq,
+           m.size, limit, dt)
 
 """
     padded_nodes(Np)
@@ -253,12 +258,12 @@ function dg_mesh(scene::Scene{2}, settings::NodalDGTD, units::OpticalUnits)
     for (edge, faces) in owners
         length(faces) ≤ 2 || throw(ArgumentError("the edge between points $(edge[1]) and $(edge[2]) belongs to $(length(faces)) triangles"))
     end
+    check_face_sides(mesh.points, mesh.triangles, owners)
     check_conforming(mesh, owners)
 
     # Media, from the straight centroid; checked below at the quadrature points.
     names = Dict{String,Medium}()
-    centroid(t) = ntuple(a -> sum(mesh.points[i][a] for i in t) / 3, 2)
-    element_medium = [medium_at(scene, centroid(t)) for t in mesh.triangles]
+    element_medium = element_media(scene, mesh.points, mesh.triangles)
     for m in element_medium
         haskey(names, m.name) && names[m.name] != m && throw(ArgumentError("two different media are named \"$(m.name)\""))
         names[m.name] = m
@@ -348,9 +353,9 @@ function dg_mesh(scene::Scene{2}, settings::NodalDGTD, units::OpticalUnits)
 
     lobatto = lobatto_points(ref.N)
     ε_min = minimum(m.eps_inf for m in media)
-    dt = settings.courant * 2 / 3 * (lobatto[2] - lobatto[1]) * minimum(size_k) * sqrt(min(1.0, ε_min))
+    limit = 2 / 3 * (lobatto[2] - lobatto[1]) * minimum(size_k) * sqrt(min(1.0, ε_min))
     return DGMesh(ref, mesh, npad, x, y, medium, media, exterior, rx, sx, ry, sy, Jk, nx, ny, fscale,
-                  curved, curved_id, Gq, Wk, nq, sJq, size_k, dt)
+                  curved, curved_id, Gq, Wk, nq, sJq, size_k, limit, settings.courant * limit)
 end
 
 """

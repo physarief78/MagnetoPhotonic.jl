@@ -1,5 +1,26 @@
 # Shared media, models and helpers for the tests.
 
+# Cubic Lagrange interpolation of reference trace onto target timestamps (in case PML caps dt).
+function interp_trace(t_ref, v_ref, t_eval)
+    n = length(t_ref)
+    out = zeros(length(t_eval))
+    for (i, t) in enumerate(t_eval)
+        j = clamp(searchsortedlast(t_ref, t) - 1, 1, n - 3)
+        s = 0.0
+        for a in 0:3
+            L = 1.0
+            ta = t_ref[j + a]
+            for b in 0:3
+                b == a && continue
+                L *= (t - t_ref[j + b]) / (ta - t_ref[j + b])
+            end
+            s += L * v_ref[j + a]
+        end
+        out[i] = s
+    end
+    return out
+end
+
 const c0 = 299_792_458.0
 
 # The backend of every test: the CPU, or CUDA when MP_TEST_BACKEND=cuda and the active

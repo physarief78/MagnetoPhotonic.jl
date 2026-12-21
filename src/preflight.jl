@@ -148,8 +148,9 @@ function preflight(io::IO, ws::DGWorkspace, settings::NodalDGTD, free = nothing)
     sizes = [si(u, r, Length()) for r in m.size]
     println(io, "  mesh      ", K, " ", noun, " of degree ", m.ref.N, " (", Np, " nodes each, ", K * Np, " in all), ",
             length(m.curved), " curved; inscribed radius ", format_length(minimum(sizes)), "–", format_length(maximum(sizes)))
-    limit = is3d ? string(" × the largest stable step ", format_time(si(u, m.dt_limit, Time())), ", measured on this mesh") : ""
-    println(io, "  time step Δt = ", format_time(si(u, m.dt, Time())), " (courant ", settings.courant, limit,
+    limits = dg_step_limits(ws.model, m, u, m.dt_limit, settings.courant)
+    println(io, "  time step Δt = ", format_time(si(u, m.dt, Time())), " (courant ", settings.courant,
+            ", limited by ", limits.reason, ", Maxwell estimate ", format_time(si(u, m.dt_limit, Time())),
             "), five-stage low-storage Runge–Kutta")
     counts = [count(==(i), m.medium) for i in eachindex(m.media)]
     media = join(("$(md.name): ε∞ $(md.eps_inf), $(length(md.poles)) pole$(length(md.poles) == 1 ? "" : "s"), $(n) $(noun)"

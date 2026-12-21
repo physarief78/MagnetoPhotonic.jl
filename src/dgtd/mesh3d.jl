@@ -33,6 +33,7 @@ struct TetrahedronMesh <: DGGeometryMesh
             vol6 == 0 && throw(ArgumentError("tetrahedron $k has no volume"))
             push!(t, vol6 > 0 ? (a, b, c, d) : (a, b, d, c))
         end
+        isempty(t) && throw(ArgumentError("a mesh needs at least one tetrahedron"))
         return new(p, t)
     end
 end
@@ -58,7 +59,7 @@ The 3D tetrahedral mesh of a [`NodalDGTD`](@ref) workspace in internal units:
 - `nq` (3 × 4Nfq × Kc) and `sJq` (4Nfq × Kc): outward unit normals and surface Jacobians
   at the S₃-symmetric face quadrature points;
 - `size` (K): inscribed radius (for curved elements, min_q J_q / Σ_f max_q sJ_{f,q});
-- `dt_limit`: the largest stable time step of the Maxwell operator on this mesh, which
+- `dt_limit`: the estimated Maxwell time step on this mesh, which
   [`discretize`](@ref) measures ([`stable_time_step`](@ref)); `dt`, the time step used.
   [`dg_mesh`](@ref) leaves both at 0.
 """
@@ -318,12 +319,12 @@ function dg_mesh(scene::Scene{3}, settings::NodalDGTD{TetrahedronMesh}, units::O
         push!(inc, (k, f))
         length(inc) ≤ 2 || throw(ArgumentError("face $fkey belongs to more than two tetrahedra"))
     end
+    check_face_sides(mesh.points, mesh.tetrahedra, owners)
     check_conforming_3d(mesh, owners)
 
     # Media from straight centroid; verified below at all volume quadrature points.
     names = Dict{String,Medium}()
-    centroid(t) = ntuple(a -> (mesh.points[t[1]][a] + mesh.points[t[2]][a] + mesh.points[t[3]][a] + mesh.points[t[4]][a]) / 4, 3)
-    element_medium = [medium_at(scene, centroid(t)) for t in mesh.tetrahedra]
+    element_medium = element_media(scene, mesh.points, mesh.tetrahedra)
     for m in element_medium
         haskey(names, m.name) && names[m.name] != m && throw(ArgumentError("two different media are named \"$(m.name)\""))
         names[m.name] = m

@@ -4,7 +4,9 @@
 The time trace of one field component, `:Ex`, `:Ey`, `:Ez`, `:Hx`, `:Hy` or `:Hz`, at the
 site nearest to `position` (m), recorded on the device every `every` steps, at most
 `capacity` samples. The result holds the times (s; H is taken half a step before E) and
-the values in V/m or A/m.
+the values in V/m or A/m. Both fields share the same timestamp on DG meshes.
+`position` is the actual sampled site (m). On DG meshes `element` and `medium`
+identify the chosen trace at a shared node. `truncated` flags dropped samples.
 """
 struct FieldTrace <: AbstractMonitor
     position::Vector{Float64}
@@ -12,6 +14,11 @@ struct FieldTrace <: AbstractMonitor
     component::Int
     every::Int
     capacity::Int
+    function FieldTrace(position, field, component, every, capacity)
+        every > 0 || throw(ArgumentError("FieldTrace every must be positive"))
+        capacity > 0 || throw(ArgumentError("FieldTrace capacity must be positive"))
+        new(position, field, component, every, capacity)
+    end
 end
 
 function FieldTrace(; position, component::Symbol, every::Integer = 1, capacity::Integer = 2^17)
@@ -58,18 +65,22 @@ end
 function sample!(s::FieldTraceState, ws)
     ws.n % s.every == 0 || return nothing
     k = ws.n ÷ s.every + 1
-    k ≤ length(s.values) || return nothing
+    1 ≤ k ≤ length(s.values) || return nothing
     s.record!(s.values, s.field === :E ? ws.E : ws.H, s.site, k; ndrange = 1)
     return nothing
 end
 
-function result(s::FieldTraceState, ws)
+function result(s::FieldTraceState, ws::YeeWorkspace{N}) where {N}
     u = ws.units
     count = min(ws.n ÷ s.every + 1, length(s.values))
     shift = s.field === :E ? 0.0 : ws.grid.dt / 2
     t = [si(u, (k - 1) * s.every * ws.grid.dt - shift, Time()) for k in 1:count]
     scale = unit_scale(u, s.field === :E ? ElectricField() : MagneticField())
-    return (; t, values = Float64.(Array(s.values)[1:count]) .* scale)
+    index = Tuple(CartesianIndices((array_size(ws.grid)..., 3))[s.site])
+    r = site_position(ws.grid, s.field, index[4], index)
+    position = ntuple(a -> si(u, r[a], Length()), N)
+    truncated = ws.n ÷ s.every ≥ length(s.values)
+    return (; t, values = Float64.(Array(s.values)[1:count]) .* scale, position, truncated)
 end
 
 # Nodal DGTD: the node nearest to the position, of the first element that has it. E and H
@@ -111,7 +122,7 @@ end
 function sample!(s::FieldTraceState, ws::DGWorkspace)
     ws.n % s.every == 0 || return nothing
     k = ws.n ÷ s.every + 1
-    k ≤ length(s.values) || return nothing
+    1 ≤ k ≤ length(s.values) || return nothing
     s.record!(s.values, ws.q, s.site, k; ndrange = 1)
     return nothing
 end
@@ -121,5 +132,13 @@ function result(s::FieldTraceState, ws::DGWorkspace)
     count = min(ws.n ÷ s.every + 1, length(s.values))
     t = [si(u, (k - 1) * s.every * ws.mesh.dt, Time()) for k in 1:count]
     scale = unit_scale(u, s.field === :E ? ElectricField() : MagneticField())
-    return (; t, values = Float64.(Array(s.values)[1:count]) .* scale)
+    m = ws.mesh
+    n = mod1(s.site, m.npad)
+    element = cld(s.site, m.npad * ncomponents(m))
+    medium = m.media[m.medium[element]].name
+    r = m isa DGMesh ? (m.x[n, element], m.y[n, element]) :
+                       (m.x[n, element], m.y[n, element], m.z[n, element])
+    position = map(x -> si(u, x, Length()), r)
+    truncated = ws.n ÷ s.every ≥ length(s.values)
+    return (; t, values = Float64.(Array(s.values)[1:count]) .* scale, position, element, medium, truncated)
 end

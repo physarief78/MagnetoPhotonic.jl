@@ -42,6 +42,15 @@ struct YeeFDTD{D,S}
     dx::D
     courant::Float64
     subpixel::S
+    function YeeFDTD(dx::D, courant::Real, subpixel::S) where {D,S}
+        new{D,S}(dx, checked_courant(courant), subpixel)
+    end
+end
+
+function checked_courant(courant)
+    c = Float64(courant)
+    isfinite(c) && c > 0 || throw(ArgumentError("courant must be positive and finite"))
+    return c
 end
 YeeFDTD(; dx, courant = 0.99, subpixel::Union{VolumeAverage,AnisotropicSubpixel} = VolumeAverage()) =
     YeeFDTD(spacing_si(dx), Float64(courant), subpixel)

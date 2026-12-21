@@ -28,6 +28,7 @@ function SphericalPML(; center, inner_radius, outer_radius, reflection = 1e-6, o
     c = (to_si(center[1], Length()), to_si(center[2], Length()), to_si(center[3], Length()))
     r0, r1 = to_si(inner_radius, Length()), to_si(outer_radius, Length())
     0 < r0 < r1 || throw(ArgumentError("SphericalPML needs 0 < inner_radius < outer_radius"))
+    isfinite(order) && order ≥ 0 || throw(ArgumentError("PML order must be finite and nonnegative"))
     0 < reflection < 1 || throw(ArgumentError("SphericalPML reflection must lie between 0 and 1"))
     return SphericalPML(c, r0, r1, Float64(reflection), Float64(order))
 end

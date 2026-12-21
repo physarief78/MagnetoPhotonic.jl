@@ -13,10 +13,11 @@ On an E site that a medium fills to the fraction ``f``, its currents enter Ampè
 as ``ε_∞ ∂_t E = ∇ × H - \sum f J``.
 
 Stored energy ``\sum f (J^2 + ω_0^2 P^2) / 2S``; dissipated power ``\sum f γ J^2 / S``,
-which other terms can read as `:absorbed_power`, one value per (site, medium) entry.
+which other terms on the Yee grid can read as `:absorbed_power`, one value per (site, medium) entry.
 
 `damping_scale = :name` multiplies the damping γ of every pole of an entry by a factor that
-another term provides as `:name`, taken from the previous step.
+another term provides as `:name`, taken from the previous step. This coupling and the
+absorbed-power output are available on Yee grids only.
 """
 Base.@kwdef struct DispersivePoles <: AbstractTerm
     damping_scale::Union{Nothing,Symbol} = nothing
@@ -26,6 +27,20 @@ acts_on(::DispersivePoles) = (EStep(),)
 
 "The media of a scene: the background and those of its shapes."
 scene_media(scene) = unique!([scene.background; [s.medium for s in scene.shapes]])
+
+function check_pole_terms(terms, media)
+    any(t -> t isa DispersivePoles, terms) && return nothing
+    for m in media
+        is_dispersive(m) && throw(ArgumentError(
+            "$m has poles. Include DispersivePoles() in terms or use an explicit pole-free Medium for ε∞ alone."))
+    end
+    return nothing
+end
+
+function validate_term(t::DispersivePoles, model, ::AbstractDGMesh)
+    isnothing(t.damping_scale) || throw(ArgumentError("damping_scale requires a Yee grid"))
+    return nothing
+end
 
 function validate_term(::DispersivePoles, model, grid::YeeGrid)
     for m in scene_media(model.scene), law in m.poles

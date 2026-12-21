@@ -1,4 +1,4 @@
-# The largest stable time step of a 3D NodalDGTD workspace, measured on its Maxwell operator.
+# Estimate of the stable time step of a 3D NodalDGTD workspace, measured on its Maxwell operator.
 #
 # A step Δt is stable when Δt λ lies in the stability region of the Runge–Kutta method for
 # every eigenvalue λ of the semi-discrete operator. A rule of the form Δt = C × (smallest
@@ -86,13 +86,12 @@ end
 """
     stable_time_step(ws::DGWorkspace{DGMesh3D}; krylov = 40) -> Δt (internal units)
 
-The largest stable time step of the Maxwell operator of `ws`, rounded down to three
+Estimate of the stable time step of the Maxwell operator of `ws`, rounded down to three
 significant digits. `krylov` Arnoldi steps run in the energy inner product (ε∞|E|² + |H|²
 weighted by each element's mass matrix), where all eigenvalues have Re λ ≤ 0; the Ritz
 values of largest magnitude stand in for the extreme eigenvalues. The Krylov basis is held
 on the host in Float32: `6 Np K (krylov + 1)` numbers, about 2.3 GB for 66,000 tetrahedra
-at N = 4. Poles and absorbing layers are left out: their rates are far below those of the
-curl on the smallest elements (`discretize` caps Δt separately for the layers).
+at N = 4. Poles and absorbing layers are handled separately by `dg_step_limits`.
 
 The fields and the Runge–Kutta register of `ws` are zero afterwards.
 """
@@ -194,4 +193,53 @@ function stable_time_step(ws::DGWorkspace{DGMesh3D}; krylov::Int = 40)
     fill!(ws.res, 0)
     ws.q_next === nothing || fill!(ws.q_next, 0)
     return floor(limit; sigdigits = 3)
+end
+
+"""
+    material_rate(m, units)
+
+Fastest local electric-field and pole mode in inverse internal time. The matrix
+is the zero-curl restriction of Ampère's law and `pole_rates`, in coordinates
+(E, P₁, J̃₁, …). All poles of one medium feed back into the same E.
+"""
+function material_rate(m::Medium, units)
+    isempty(m.poles) && return 0.0
+    T₀ = unit_scale(units, Time())
+    A = zeros(1 + 2length(m.poles), 1 + 2length(m.poles))
+    for (i, law) in enumerate(m.poles)
+        (; S, S₁, ω₀², γ) = pole_parameters(law)
+        p, j = 2i, 2i + 1
+        A[p, 1] = S₁ * T₀
+        A[p, j] = 1
+        A[j, 1] = (S - γ * S₁) * T₀^2
+        A[j, p] = -ω₀² * T₀^2
+        A[j, j] = -γ * T₀
+        A[1, 1] -= A[p, 1] / m.eps_inf
+        A[1, j] = -1 / m.eps_inf
+    end
+    all(isfinite, A) || throw(ArgumentError("nonfinite pole coefficients in $m"))
+    return maximum(abs, eigvals(A))
+end
+
+# The LSRK imaginary-axis reach exceeds 3. Reserve part of that budget for the
+# material frequency even on fine meshes. On coarse meshes resolve each fastest
+# oscillation with at least 39 steps at courant 1 to control accumulated phase error.
+# This is a step estimate. Coupled, nonnormal operators still need convergence tests.
+function dg_step_limits(model, mesh, units, maxwell, courant)
+    rate = maximum(m -> material_rate(m, units), mesh.media)
+    limit, reason = maxwell, "Maxwell"
+    if rate > 0
+        limit = inv(inv(maxwell) + rate / 3)
+        reason = "curl and material rates"
+        if 0.16 / rate < limit
+            limit, reason = 0.16 / rate, "pole resolution"
+        end
+    end
+    σ = pml_sigma_peak(model, units)
+    if σ > 0 && 0.75 / σ < limit
+        limit, reason = 0.75 / σ, "PML damping"
+    end
+    dt = courant * limit
+    isfinite(dt) && dt > 0 || throw(ArgumentError("invalid DG time step $dt"))
+    return (; dt, reason)
 end
