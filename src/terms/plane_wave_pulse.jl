@@ -252,7 +252,7 @@ function instantiate_term(p::PlaneWavePulse, m::DGMesh, ctx)
         sides = zeros(Int8, 3)
         for f in 1:3
             e = m.exterior[(f-1)*Nfp+1, k]
-            e == 0 && continue
+            e ≤ 0 && continue
             k2 = (e - 1) ÷ (3npad) + 1
             inside[k] == inside[k2] && continue
             for kk in (k, k2)
@@ -436,7 +436,7 @@ function instantiate_term(p::PlaneWavePulse, m::DGMesh3D, ctx)
         sides = zeros(Int8, 4)
         for f in 1:4
             e = m.exterior[(f - 1) * Nfp + 1, k]
-            e == 0 && continue
+            e ≤ 0 && continue
             k2 = (e - 1) ÷ (6npad) + 1
             inside[k] == inside[k2] && continue
             for kk in (k, k2)

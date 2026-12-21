@@ -132,9 +132,48 @@ function discretize(model::MaxwellModel{<:Scene{2}}, settings::NodalDGTD{Triangl
                     verbose::Bool = true)
     free = free_memory(backend)
     mesh = dg_mesh(model.scene, settings, units)
-    limits = dg_step_limits(model, mesh, units, mesh.dt_limit, settings.courant)
+    set_outer_boundary!(mesh, model, settings, units)
+    limits = dg_step_limits(model, mesh, units, mesh.dt_limit, settings.courant, rk_method(mesh, precision))
     mesh = with_time_step(mesh, mesh.dt_limit, limits.dt)
     return _build_dg_workspace(model, mesh, settings, backend, precision, units, verbose, free)
+end
+
+"""
+    set_outer_boundary!(mesh, model, settings, units)
+
+Mark outer faces of `mesh` absorbing (exterior index −1 instead of 0) as the `boundary`
+setting of [`NodalDGTD`](@ref) asks: all of them for `:absorbing`, none for `:conductor`,
+and for `:auto` those behind an absorbing layer: faces whose outward normal lies along an
+axis of a [`CPML`](@ref) (|n_a| > 1/2), and faces at or beyond the inner radius of a
+[`SphericalPML`](@ref). The other outer faces stay conductors, as the side walls of a
+waveguide must.
+"""
+function set_outer_boundary!(mesh, model, settings::NodalDGTD, units)
+    b = settings.boundary
+    b === :conductor && return mesh
+    layers = [t for t in all_terms(model) if t isa CPML || t isa SphericalPML]
+    b === :auto && isempty(layers) && return mesh
+    D = dimension(mesh)
+    Nfp = nface_nodes(mesh.ref)
+    coords = D == 2 ? (mesh.x, mesh.y) : (mesh.x, mesh.y, mesh.z)
+    for k in 1:nelements(mesh), f in 1:D+1
+        rows = (f - 1) * Nfp + 1:f * Nfp
+        mesh.exterior[first(rows), k] == 0 || continue
+        if b === :auto
+            nodes = @view mesh.ref.face_nodes[:, f]
+            centre = ntuple(a -> sum(coords[a][n, k] for n in nodes) / Nfp, D)
+            normal = D == 2 ? (mesh.nx[f, k], mesh.ny[f, k]) : ntuple(a -> mesh.face_n[a, f, k], 3)
+            any(l -> behind_layer(l, centre, normal, D, units), layers) || continue
+        end
+        mesh.exterior[rows, k] .= -1
+    end
+    return mesh
+end
+
+behind_layer(l::CPML, centre, normal, D, units) = any(a -> abs(normal[a]) > 0.5, isempty(l.axes) ? (1:D) : l.axes)
+function behind_layer(l::SphericalPML, centre, normal, D, units)
+    r = sqrt(sum((centre[a] - internal(units, l.center[a], Length()))^2 for a in 1:D))
+    return r ≥ internal(units, l.inner_radius, Length()) * (1 - 1e-9)
 end
 
 "Largest effective PML damping rate (internal units) of any CPML or SphericalPML in `model`."
@@ -158,9 +197,10 @@ function discretize(model::MaxwellModel{<:Scene{3}}, settings::NodalDGTD{Tetrahe
                     verbose::Bool = true)
     free = free_memory(backend)
     mesh = dg_mesh(model.scene, settings, units; pad = dg_layout(backend) isa ElementKernels)
+    set_outer_boundary!(mesh, model, settings, units)
     ws = _build_dg_workspace(model, mesh, settings, backend, precision, units, verbose, free; report = false)
     limit = stable_time_step(ws)
-    limits = dg_step_limits(model, mesh, units, limit, settings.courant)
+    limits = dg_step_limits(model, mesh, units, limit, settings.courant, rk_method(ws))
     ws = with_mesh(ws, with_time_step(mesh, limit, limits.dt))
     verbose && preflight(stdout, ws, settings, free)
     warn_memory(ws, free)

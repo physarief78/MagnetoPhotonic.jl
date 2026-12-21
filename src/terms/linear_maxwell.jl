@@ -269,13 +269,16 @@ upwind_weights(Z⁻, Z⁺) = (1 / (Z⁻ + Z⁺), Z⁺ / (Z⁻ + Z⁺))
 """
     face_jump(q, n, k, e, stride) -> (ΔEx, ΔEy, ΔHz)
 
-The jump at node n of element k, whose exterior node has the linear index e in q (0 on a
-perfect conductor, which mirrors the tangential E and keeps Hᶻ); `stride` = size(q, 1).
+The jump at node n of element k, whose exterior node has the linear index e in q. On the
+outer boundary e is 0 for a perfect conductor, which mirrors the tangential E and keeps Hᶻ,
+and −1 for an absorbing boundary, where the field outside is zero (first-order
+Silver–Müller); see [`NodalDGTD`](@ref). `stride` = size(q, 1).
 """
 @inline function face_jump(q, n, k, e, stride)
     @inbounds begin
         Ex, Ey, Hz = q[n, 1, k], q[n, 2, k], q[n, 3, k]
         e == 0 && return (-2Ex, -2Ey, zero(Hz))
+        e < 0 && return (-Ex, -Ey, -Hz)
         return (q[e] - Ex, q[e + stride] - Ey, q[e + 2stride] - Hz)
     end
 end
@@ -334,7 +337,7 @@ function instantiate_term(::LinearMaxwell, m::DGMesh, ctx)
     upwind, face = zeros(2, 3, K), zeros(5, 3, K)
     for k in 1:K, f in 1:3
         e = m.exterior[(f-1)*Nfp+1, k]
-        Y, ZY = upwind_weights(Z[k], e == 0 ? Z[k] : Z[(e - 1) ÷ (3Np) + 1])
+        Y, ZY = upwind_weights(Z[k], e ≤ 0 ? Z[k] : Z[(e - 1) ÷ (3Np) + 1])
         upwind[:, f, k] .= (Y, ZY)
         nx, ny, sc = m.nx[f, k], m.ny[f, k], m.fscale[f, k]
         face[:, f, k] .= (nx, ny, sc * Y * nx, sc * Y * ny, sc * ZY)
@@ -741,8 +744,9 @@ end
 """
     face_jump_3d(q, n, k, e, stride) -> (ΔE1, ΔE2, ΔE3, ΔH1, ΔH2, ΔH3)
 
-Jump `(exterior − interior)` at node `n` of tetrahedron `k`; `e == 0` is a perfect
-electric conductor (`ΔE = −2 E⁻`, `ΔH = 0`). `stride = size(q, 1)`.
+Jump `(exterior − interior)` at node `n` of tetrahedron `k`. On the outer boundary `e == 0`
+is a perfect electric conductor (`ΔE = −2 E⁻`, `ΔH = 0`) and `e == −1` an absorbing boundary
+with zero field outside (`ΔE = −E⁻`, `ΔH = −H⁻`). `stride = size(q, 1)`.
 """
 @inline function face_jump_3d(q, n, k, e, stride)
     @inbounds begin
@@ -751,6 +755,8 @@ electric conductor (`ΔE = −2 E⁻`, `ΔH = 0`). `stride = size(q, 1)`.
         if e == 0
             z = zero(H1)
             return (-2 * E1, -2 * E2, -2 * E3, z, z, z)
+        elseif e < 0
+            return (-E1, -E2, -E3, -H1, -H2, -H3)
         end
         return (q[e] - E1, q[e + stride] - E2, q[e + 2stride] - E3,
                 q[e + 3stride] - H1, q[e + 4stride] - H2, q[e + 5stride] - H3)
@@ -863,7 +869,7 @@ function instantiate_term(::LinearMaxwell, m::DGMesh3D, ctx)
     face = zeros(6, 4, K)
     for k in 1:K, f in 1:4
         e = m.exterior[(f - 1) * Nfp + 1, k]
-        Zp = e == 0 ? Z[k] : Z[(e - 1) ÷ (6Np) + 1]
+        Zp = e ≤ 0 ? Z[k] : Z[(e - 1) ÷ (6Np) + 1]
         α = 1 / (Z[k] + Zp)
         upwind[1, f, k], upwind[2, f, k], upwind[3, f, k] = α, Z[k], Zp
         face[1, f, k], face[2, f, k], face[3, f, k] = m.face_n[1, f, k], m.face_n[2, f, k], m.face_n[3, f, k]

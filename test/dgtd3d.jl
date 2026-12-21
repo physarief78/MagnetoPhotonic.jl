@@ -257,9 +257,12 @@ set_fields_3d!(ws, u) = MP.set_initial_field!(ws,
             factor = split ? 2 : 1
             probe_x = c + (split ? 0.2e-6 : 0.25e-6)
             mesh = box_mesh_3d(size = (Lx, Ly, Lz), n = (nx, 2, 2) .* factor)
-            ws = dg_workspace(scene, mesh; degree = 3,
-                              boundaries = pml_d === nothing ? () : (CPML(thickness = pml_d, axes = (:x,), reflection = 1e-6),),
-                              monitors = (probe = FieldTrace(position = (probe_x, Ly / 2, Lz / 2), component = :Ey),))
+            # The 0.12 µm pulse is narrow for this mesh: at the full 3D step its top frequencies
+            # take about 1 rad per step. A quarter step keeps the time error below the layer's.
+            model = MaxwellModel(scene; terms = (LinearMaxwell(),),
+                                 boundaries = pml_d === nothing ? () : (CPML(thickness = pml_d, axes = (:x,), reflection = 1e-6),),
+                                 monitors = (probe = FieldTrace(position = (probe_x, Ly / 2, Lz / 2), component = :Ey),))
+            ws = discretize(model, NodalDGTD(; mesh, degree = 3, courant = 0.225); backend = BACKEND, verbose = false)
             if split && pml_d !== nothing
                 ids = ws.mesh.medium[ws.states[2].elements_host]
                 @test length(unique(ids)) == 2
@@ -289,10 +292,12 @@ set_fields_3d!(ws, u) = MP.set_initial_field!(ws,
             c = (Rmax + 0.1e-6, Rmax + 0.1e-6, Rmax + 0.1e-6)
             L = 2 * (Rmax + 0.1e-6)
             scene = Scene(size = (L, L, L))
-            ws = dg_workspace(scene, ball_mesh_3d(center = c, radii = radii, subdiv = 1); degree = 3,
-                              boundaries = pml_r0 === nothing ? () :
-                                  (SphericalPML(center = c, inner_radius = pml_r0, outer_radius = Rmax, reflection = 1e-6),),
-                              monitors = (probe = FieldTrace(position = (c[1] + 0.3e-6, c[2], c[3]), component = :Ey),))
+            model = MaxwellModel(scene; terms = (LinearMaxwell(),),
+                                 boundaries = pml_r0 === nothing ? () :
+                                     (SphericalPML(center = c, inner_radius = pml_r0, outer_radius = Rmax, reflection = 1e-6),),
+                                 monitors = (probe = FieldTrace(position = (c[1] + 0.3e-6, c[2], c[3]), component = :Ey),))
+            ws = discretize(model, NodalDGTD(; mesh = ball_mesh_3d(center = c, radii = radii, subdiv = 1), degree = 3,
+                                             courant = 0.225); backend = BACKEND, verbose = false)  # as above
             set_fields_3d!(ws, (x, y, z) -> begin
                 g = exp(-((x - c[1])^2 + (y - c[2])^2 + (z - c[3])^2) / (0.14e-6)^2)
                 (0.0, g, 0.0, 0.0, 0.0, 0.0)
@@ -356,12 +361,15 @@ set_fields_3d!(ws, u) = MP.set_initial_field!(ws,
     end
 
     @testset "2.2-H the time step is measured on the mesh" begin
-        # The region where u′ = λu stays bounded: LSRK4 reaches 4.66 along −1 and 3.34 along i.
-        @test 4.6 < MP.lsrk_reach(complex(-1.0)) < 4.7
-        @test 3.3 < MP.lsrk_reach(complex(0.0, 1.0)) < 3.4
+        # The region where u′ = λu stays bounded: the 3D Float64 method (LSRK14) reaches 18.5
+        # along −1 and 6.08 along i; the one for 2D and Float32 fields (LSRK5) 4.66 and 3.34.
+        @test 18.4 < MP.lsrk_reach(complex(-1.0)) < 18.6
+        @test 6.0 < MP.lsrk_reach(complex(0.0, 1.0)) < 6.2
+        @test 4.6 < MP.lsrk_reach(complex(-1.0), MP.LSRK5) < 4.7
+        @test 3.3 < MP.lsrk_reach(complex(0.0, 1.0), MP.LSRK5) < 3.4
         # A box of straight tetrahedra and a ball of curved ones have very different limits per
-        # inscribed radius r. Stepping random fields put the true edges (N = 3) at 0.447–0.462 r
-        # (box) and 0.758–0.773 r (ball).
+        # inscribed radius r. Stepping random fields put the true edges (N = 3) at 1.776–1.793 r
+        # (box) and 3.038–3.066 r (ball).
         R, c = 1e-6, (1.1e-6, 1.1e-6, 1.1e-6)
         box = Scene(size = (1e-6, 1e-6, 1e-6))
         boxm = box_mesh_3d(size = (1e-6, 1e-6, 1e-6), n = (3, 3, 3))
@@ -370,11 +378,17 @@ set_fields_3d!(ws, u) = MP.set_initial_field!(ws,
             add!(s, Sphere(Medium("core"; eps_inf = 2.0); center = c, radius = R / 2))
         end
         ballm = ball_mesh_3d(center = c, radii = (R / 2, R), subdiv = 1)
-        for (scene, msh, lo, hi) in ((box, boxm, 0.44, 0.462), (ball, ballm, 0.75, 0.773))
+        for (scene, msh, lo, hi) in ((box, boxm, 1.75, 1.793), (ball, ballm, 3.0, 3.066))
             ws = dg_workspace(scene, msh; degree = 3)
             r = minimum(ws.mesh.size)
             @test lo < ws.mesh.dt_limit / r < hi
             @test ws.mesh.dt ≈ 0.9 * ws.mesh.dt_limit
+            @test MP.rk_method(ws) === MP.LSRK14
+            # Float32 fields keep the five-stage method and its 4 times shorter step.
+            ws32 = discretize(MaxwellModel(scene; terms = (LinearMaxwell(),)), NodalDGTD(; mesh = msh, degree = 3);
+                              backend = BACKEND, precision = MixedPrecision(), verbose = false)
+            @test MP.rk_method(ws32) === MP.LSRK5
+            @test 3.9 < ws.mesh.dt_limit / ws32.mesh.dt_limit < 4.05
         end
         # Rough fields on the box: the energy falls at courant 0.95 and blows up at 1.1, so the
         # measured limit is neither far too small nor too large.
@@ -395,5 +409,39 @@ set_fields_3d!(ws, u) = MP.set_initial_field!(ws,
         end
         @test !grows(0.95)
         @test grows(1.1)
+    end
+
+    @testset "2.2-I outer boundary: conductor or absorbing" begin
+        L = 1e-6
+        box = Scene(size = (L, L, L))
+        boxm = box_mesh_3d(size = (L, L, L), n = (3, 3, 3))
+        @test_throws ArgumentError NodalDGTD(mesh = boxm, boundary = :open)
+        settings(b) = NodalDGTD(; mesh = boxm, degree = 3, boundary = b)
+        # :auto is absorbing exactly when the model has an absorbing layer.
+        plain = MaxwellModel(box; terms = (LinearMaxwell(),))
+        layered = MaxwellModel(box; terms = (LinearMaxwell(),),
+                               boundaries = (SphericalPML(center = (L / 2, L / 2, L / 2), inner_radius = 0.3L, outer_radius = 0.45L),))
+        outer(model, b) = extrema(discretize(model, settings(b); backend = BACKEND, verbose = false).mesh.exterior)[1]
+        @test outer(plain, :auto) == 0
+        @test outer(layered, :auto) == -1
+        @test outer(plain, :absorbing) == -1
+        @test outer(layered, :conductor) == 0
+        # A pulse in the middle leaves through an absorbing boundary and stays inside a conductor.
+        # The Gaussian Eʸ has a divergence, whose static field (about a quarter of the energy)
+        # cannot leave; the propagating rest is gone after two crossings.
+        function energy_left(b)
+            ws = discretize(plain, settings(b); backend = BACKEND, verbose = false)
+            g(x, y, z) = exp(-((x - L / 2)^2 + (y - L / 2)^2 + (z - L / 2)^2) / (0.25L)^2)
+            set_initial_field!(ws, (x, y, z) -> (0.0, g(x, y, z), 0.0); H = (x, y, z) -> (0.0, 0.0, g(x, y, z) / 376.730313))
+            W0 = MP.field_energy(ws)
+            solve!(ws; tstop = 2L / 299792458)
+            W2 = MP.field_energy(ws) / W0
+            solve!(ws; tstop = 3L / 299792458)
+            return W2, MP.field_energy(ws) / W0
+        end
+        a2, a3 = energy_left(:absorbing)
+        @test a3 < 0.3
+        @test abs(a3 - a2) < 1e-3
+        @test energy_left(:conductor)[2] > 0.95
     end
 end

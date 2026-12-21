@@ -9,7 +9,8 @@ dimension(::AbstractDGMesh{D}) where {D} = D
 A 2D mesh of triangles: `points` are the vertices (x, y) in m, `triangles` the vertex
 indices of each triangle, in either orientation. The mesh must follow the interfaces of the
 scene: no triangle may straddle two media. Edges on the boundary of the mesh are perfect
-electric conductors. Where both ends of an edge lie on the circle of a 2D
+electric conductors, or absorbing behind an absorbing layer (see the `boundary` setting of
+[`NodalDGTD`](@ref)). Where both ends of an edge lie on the circle of a 2D
 [`Sphere`](@ref) and the edge is an interface (or on the boundary of the mesh),
 [`NodalDGTD`](@ref) bends it onto the circle.
 """
@@ -37,13 +38,16 @@ signed_area(a, b, c) = ((b[1] - a[1]) * (c[2] - a[2]) - (c[1] - a[1]) * (b[2] - 
 Base.show(io::IO, m::TriangleMesh) = print(io, "TriangleMesh(", length(m.points), " points, ", length(m.triangles), " triangles)")
 
 """
-    NodalDGTD(; mesh, degree = 4, courant = 0.9)
+    NodalDGTD(; mesh, degree = 4, courant = 0.9, boundary = :auto)
 
 Nodal discontinuous Galerkin time domain on `mesh`: a [`TriangleMesh`](@ref) for 2D scenes
 (Eˣ, Eʸ, Hᶻ) or a [`TetrahedronMesh`](@ref) for 3D scenes (Eˣ, Eʸ, Eᶻ, Hˣ, Hʸ, Hᶻ). Each
 element holds Lagrange polynomials of the given `degree`; neighbours couple through the
-upwind flux, and time advances with the five-stage, fourth-order low-storage Runge–Kutta
-method of Carpenter and Kennedy (1994). Elements touching a curved interface are curved
+upwind flux, and time advances with a fourth-order low-storage Runge–Kutta method: in 3D
+with [`Float64Precision`](@ref) the fourteen-stage method of Niegemann, Diehl and Busch
+(2012), whose larger stability region allows a step about four times longer on these
+spectra; otherwise the five-stage method of Carpenter and Kennedy (1994), whose small
+coefficients keep the rounding of Float32 fields low. Elements touching a curved interface are curved
 (isoparametric) and use energy-stable weight-adjusted mass inverses (WADG, Chan, Hewett
 and Warburton 2017).
 
@@ -51,16 +55,26 @@ The Courant factor scales a Maxwell step estimate from the inscribed radii and
 Lobatto spacing in 2D, or an Arnoldi iteration in 3D. Dispersive media and absorbing
 layers can reduce this step in both dimensions. See the preflight summary for the
 limiting mechanism. Check temporal convergence for the observable of interest.
+
+`boundary` sets the outer faces of the mesh: `:conductor` (a perfect electric conductor),
+`:absorbing` (zero field outside, the first-order Silver–Müller condition) or `:auto`:
+absorbing behind a [`CPML`](@ref) or [`SphericalPML`](@ref), a conductor elsewhere (for
+example the side walls of a waveguide). Behind a layer the absorbing condition removes the
+part of the wave that crosses it; a conductor would reflect that part back.
 """
 struct NodalDGTD{M<:DGGeometryMesh}
     mesh::M
     degree::Int
     courant::Float64
-    function NodalDGTD(mesh::M, degree::Integer, courant::Real) where {M<:DGGeometryMesh}
-        new{M}(mesh, Int(degree), checked_courant(courant))
+    boundary::Symbol
+    function NodalDGTD(mesh::M, degree::Integer, courant::Real, boundary::Symbol = :auto) where {M<:DGGeometryMesh}
+        boundary in (:auto, :absorbing, :conductor) ||
+            throw(ArgumentError("boundary must be :auto, :absorbing or :conductor; got :$boundary"))
+        new{M}(mesh, Int(degree), checked_courant(courant), boundary)
     end
 end
-NodalDGTD(; mesh::DGGeometryMesh, degree::Integer = 4, courant = 0.9) = NodalDGTD(mesh, Int(degree), Float64(courant))
+NodalDGTD(; mesh::DGGeometryMesh, degree::Integer = 4, courant = 0.9, boundary::Symbol = :auto) =
+    NodalDGTD(mesh, Int(degree), Float64(courant), boundary)
 
 """
     medium_at(scene, p) -> Medium
@@ -87,7 +101,8 @@ of factors; curved ones carry their factors at the quadrature points of the
   ([`padded_nodes`](@ref)), the extra ones staying zero;
 - `medium`: index of each element's medium in `media` (sorted by name);
 - `exterior`: for each face node, the linear index n + 3 npad (k′ − 1) of the matching node of
-  the neighbouring element k′ in a (Np, 3, K) field array, 0 on the boundary;
+  the neighbouring element k′ in a (Np, 3, K) field array; on the outer boundary 0 for a
+  conductor and −1 for an absorbing boundary;
 - `rx, sx, ry, sy`, `J`: metric of each straight element; `nx`, `ny`, `fscale` = sJ/J of
   its faces (3 × K);
 - `curved`: the curved elements; `curved_id[k]` is the position of element k among them, or 0;

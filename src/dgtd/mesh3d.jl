@@ -13,9 +13,10 @@ end
 A 3D mesh of tetrahedra: `points` are the vertices (x, y, z) in m, `tetrahedra` the four
 vertex indices of each tetrahedron, in either orientation (reoriented to positive volume).
 The mesh must follow the interfaces of the scene: no tetrahedron may straddle two media.
-Faces on the outer boundary of the mesh are perfect electric conductors. Where an edge or
-face lies on the surface of a 3D [`Sphere`](@ref) and is a material interface or outer
-boundary, [`NodalDGTD`](@ref) bends it onto the sphere.
+Faces on the outer boundary of the mesh are perfect electric conductors, or absorbing behind
+an absorbing layer (see the `boundary` setting of [`NodalDGTD`](@ref)).
+Where an edge or face lies on the surface of a 3D [`Sphere`](@ref) and is a material
+interface or outer boundary, [`NodalDGTD`](@ref) bends it onto the sphere.
 """
 struct TetrahedronMesh <: DGGeometryMesh
     points::Vector{NTuple{3,Float64}}
@@ -50,7 +51,8 @@ The 3D tetrahedral mesh of a [`NodalDGTD`](@ref) workspace in internal units:
   `npad == Np` to keep memory traffic minimal;
 - `medium`: index of each tetrahedron's medium in `media` (sorted by name);
 - `exterior`: for each face node (4Nfp × K), the linear index n + 6 npad (k′ − 1) of the
-  matching Ex node of the neighbour k′ in a (npad, 6, K) field array, or 0 on a PEC wall;
+  matching Ex node of the neighbour k′ in a (npad, 6, K) field array; on the outer boundary
+  0 for a conductor and −1 for an absorbing boundary;
 - `vol` (10 × K): columns dx/dr, dx/ds, dx/dt and 1/J for straight elements;
 - `J` (K): volume Jacobian det(A) of each straight element;
 - `face_n` (3 × 4 × K) and `fscale` (4 × K): outward unit normal and sJ/J of straight faces;

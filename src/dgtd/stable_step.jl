@@ -9,30 +9,31 @@
 # the largest one that keeps them all inside the stability region.
 
 """
-    lsrk_amplification(z) -> |P(z)|
+    lsrk_amplification(z, method = LSRK14) -> |P(z)|
 
-Growth per step of the five-stage low-storage Runge–Kutta method (`LSRK_A`, `LSRK_B`) on
-u′ = λu, with z = Δt λ.
+Growth per step of a low-storage Runge–Kutta `method` (`LSRK5` or
+`LSRK14`) on u′ = λu, with z = Δt λ.
 """
-function lsrk_amplification(z::Complex)
+function lsrk_amplification(z::Complex, method = LSRK14)
     q, r = one(z), zero(z)
-    for i in 1:5
-        r = LSRK_A[i] * r + z * q
-        q += LSRK_B[i] * r
+    for i in eachindex(method.A)
+        r = method.A[i] * r + z * q
+        q += method.B[i] * r
     end
     return abs(q)
 end
 
 """
-    lsrk_reach(d) -> s
+    lsrk_reach(d, method = LSRK14) -> s
 
-How far the stability region of the Runge–Kutta method reaches from 0 along the unit
-complex direction `d` (Re d ≤ 0): the largest s found with |P(s d)| ≤ 1.
+How far the stability region of the Runge–Kutta `method` reaches from 0 along the unit
+complex direction `d` (Re d ≤ 0): the largest s found with |P(s d)| ≤ 1, marching out
+from 0 (the first exit counts).
 """
-function lsrk_reach(d::Complex)
+function lsrk_reach(d::Complex, method = LSRK14)
     s, ds = 0.0, 0.01
     while ds > 1e-7
-        if lsrk_amplification((s + ds) * d) ≤ 1 + 1e-12
+        if lsrk_amplification((s + ds) * d, method) ≤ 1 + 1e-12
             s += ds
         else
             ds /= 2
@@ -89,9 +90,10 @@ end
 Estimate of the stable time step of the Maxwell operator of `ws`, rounded down to three
 significant digits. `krylov` Arnoldi steps run in the energy inner product (ε∞|E|² + |H|²
 weighted by each element's mass matrix), where all eigenvalues have Re λ ≤ 0; the Ritz
-values of largest magnitude stand in for the extreme eigenvalues. The Krylov basis is held
-on the host in Float32: `6 Np K (krylov + 1)` numbers, about 2.3 GB for 66,000 tetrahedra
-at N = 4. Poles and absorbing layers are handled separately by `dg_step_limits`.
+values of largest magnitude stand in for the extreme eigenvalues, and the step is the
+largest that keeps them inside the stability region of `rk_method(ws)`. The Krylov basis
+is held on the host in Float32: `6 Np K (krylov + 1)` numbers, about 2.3 GB for 66,000
+tetrahedra at N = 4. Poles and absorbing layers are handled separately by `dg_step_limits`.
 
 The fields and the Runge–Kutta register of `ws` are zero afterwards.
 """
@@ -187,13 +189,19 @@ function stable_time_step(ws::DGWorkspace{DGMesh3D}; krylov::Int = 40)
     end
     θ = eigvals(H[1:steps, 1:steps])
     ρ = maximum(abs, θ)
-    limit = minimum(lsrk_reach(complex(min(real(t), 0.0), imag(t)) / abs(t)) / abs(t) for t in θ if abs(t) > 0.3ρ)
+    method = rk_method(ws)
+    limit = minimum(lsrk_reach(complex(min(real(t), 0.0), imag(t)) / abs(t), method) / abs(t) for t in θ if abs(t) > 0.3ρ)
 
     fill!(ws.q, 0)
     fill!(ws.res, 0)
     ws.q_next === nothing || fill!(ws.q_next, 0)
     return floor(limit; sigdigits = 3)
 end
+
+"Highest significant angular frequency ω₀ + 4/σ of a pulse term (internal units); 0 for other terms."
+pulse_top_frequency(t, units) = 0.0
+pulse_top_frequency(t::PlaneWavePulse, units) =
+    2π / internal(units, t.wavelength, Length()) + 4 * 2 * sqrt(log(2)) / internal(units, t.duration, Time())
 
 """
     material_rate(m, units)
@@ -221,19 +229,30 @@ function material_rate(m::Medium, units)
     return maximum(abs, eigvals(A))
 end
 
-# The LSRK imaginary-axis reach exceeds 3. Reserve part of that budget for the
-# material frequency even on fine meshes. On coarse meshes resolve each fastest
-# oscillation with at least 39 steps at courant 1 to control accumulated phase error.
+# The material modes are nearly undamped oscillations, so they sit near the imaginary axis:
+# reserve part of the method's imaginary-axis reach (3.3 for LSRK5, 6.1 for LSRK14, used
+# rounded down) for the fastest one even on fine meshes. On coarse meshes, where the
+# material rate rather than the curl sets the step, take at least 16 steps per period of
+# the fastest material mode (0.4 rad per step) to keep its phase error small.
+# The long LSRK14 step can also be too coarse for the signal on a mesh that is coarse for
+# the wavelength: with a PlaneWavePulse, take at most 0.3 rad per step at its highest
+# significant frequency ω₀ + 4/σ (where its spectrum has fallen to e⁻⁸).
+# An absorbing layer damps at rates up to σ_max: keep σ_max Δt below 0.75 courant. Stepping
+# random fields through a thin SphericalPML blows up from 0.74 on, with LSRK5 and LSRK14 alike.
 # This is a step estimate. Coupled, nonnormal operators still need convergence tests.
-function dg_step_limits(model, mesh, units, maxwell, courant)
+function dg_step_limits(model, mesh, units, maxwell, courant, method)
     rate = maximum(m -> material_rate(m, units), mesh.media)
     limit, reason = maxwell, "Maxwell"
     if rate > 0
-        limit = inv(inv(maxwell) + rate / 3)
+        limit = inv(inv(maxwell) + rate / floor(lsrk_reach(complex(0.0, 1.0), method)))
         reason = "curl and material rates"
-        if 0.16 / rate < limit
-            limit, reason = 0.16 / rate, "pole resolution"
+        if 0.4 / rate < limit
+            limit, reason = 0.4 / rate, "pole resolution"
         end
+    end
+    ω = method === LSRK14 ? maximum((pulse_top_frequency(t, units) for t in all_terms(model)); init = 0.0) : 0.0
+    if ω > 0 && 0.3 / ω < limit
+        limit, reason = 0.3 / ω, "source resolution"
     end
     σ = pml_sigma_peak(model, units)
     if σ > 0 && 0.75 / σ < limit

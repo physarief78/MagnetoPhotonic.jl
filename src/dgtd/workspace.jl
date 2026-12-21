@@ -25,13 +25,45 @@ struct StageInfo
     b::Float64
 end
 
-# Carpenter and Kennedy (1994), five stages, fourth order: the solution 3 of their table.
-const LSRK_A = (0.0, -567301805773 / 1357537059087, -2404267990393 / 2016746695238,
-                -3550918686646 / 2091501179385, -1275806237668 / 842570457699)
-const LSRK_B = (1432997174477 / 9575080441755, 5161836677717 / 13612068292357, 1720146321549 / 2090206949498,
-                3134564353537 / 4481467310338, 2277821191437 / 14882151754819)
-const LSRK_C = (0.0, 1432997174477 / 9575080441755, 2526269341429 / 6820363962896,
-                2006345519317 / 3224310063776, 2802321613138 / 2924317926251)
+# Low-storage Runge–Kutta methods in Williamson's 2N form: per stage the register
+# r ← A r + Δt L(q, t + C Δt) and the fields q ← q + B r.
+#
+# 2D: Carpenter and Kennedy (1994), five stages, fourth order (solution 3 of their table).
+const LSRK5 = (A = (0.0, -567301805773 / 1357537059087, -2404267990393 / 2016746695238,
+                    -3550918686646 / 2091501179385, -1275806237668 / 842570457699),
+               B = (1432997174477 / 9575080441755, 5161836677717 / 13612068292357, 1720146321549 / 2090206949498,
+                    3134564353537 / 4481467310338, 2277821191437 / 14882151754819),
+               C = (0.0, 1432997174477 / 9575080441755, 2526269341429 / 6820363962896,
+                    2006345519317 / 3224310063776, 2802321613138 / 2924317926251))
+
+# 3D in Float64: Niegemann, Diehl and Busch (2012), J. Comput. Phys. 231, 364, fourteen
+# stages, fourth order, with a stability region shaped for upwind DG Maxwell spectra. On the
+# gold-sphere meshes its stable step is 4.0 times that of the five-stage method for 2.8 times
+# the stages. Its coefficients are large (|A| up to 7.1) and the register values they build
+# nearly cancel; with Float32 fields that cancellation leaves rounding noise 100 times that of
+# the five-stage method, so MixedPrecision keeps the five-stage method.
+const LSRK14 = (A = (0.0, -0.718801210867241, -0.778533117342157, -0.0053282796654044, -0.8552979934029281,
+                     -3.9564138245774565, -1.5780575380587385, -2.0837094552574054, -0.748333418276161,
+                     -0.7032861106563359, 0.0013917096117681, -0.093207536963746, -0.9514200470875948,
+                     -7.1151571693922548),
+                B = (0.0367762454319673, 0.3136296607553959, 0.1531848691869027, 0.0030097086818182,
+                     0.332629379064611, 0.2440251405350864, 0.3718879239592277, 0.6204126221582444,
+                     0.1524043173028741, 0.0760894927419266, 0.0077604214040978, 0.0024647284755382,
+                     0.0780348340049386, 5.5059777270269628),
+                C = (0.0, 0.0367762454319673, 0.1249685262725025, 0.2446177702277698, 0.247614953107042,
+                     0.2969311120382472, 0.3978149645802642, 0.5270854589440328, 0.6981269994175695,
+                     0.8190890835352128, 0.8527059887098624, 0.8604711817462826, 0.8627060376969976,
+                     0.8734213127600976))
+
+"""
+    rk_method(mesh, precision)
+    rk_method(ws::DGWorkspace)
+
+The Runge–Kutta method of a DG workspace: `LSRK14` for 3D meshes with Float64 fields (as in
+[`Float64Precision`](@ref)), `LSRK5` otherwise.
+"""
+rk_method(::AbstractDGMesh, ::PrecisionPolicy) = LSRK5
+rk_method(::AbstractDGMesh{3}, ::PrecisionPolicy{Float64}) = LSRK14
 
 "One work-item per element (CPU) or per node/block (GPU); see [`dg_layout`](@ref)."
 struct ElementKernels end
@@ -123,17 +155,21 @@ end
     return nothing
 end
 
+rk_method(ws::DGWorkspace) = rk_method(ws.mesh, ws.precision)
+
 """
     step!(ws::DGWorkspace)
 
-Advance by one time step: five Runge–Kutta stages, each running the terms in execution
-order and updating the fields; then the monitors sample. Allocates nothing on the CPU.
+Advance by one time step: the stages of the low-storage Runge–Kutta method (14 in 3D with
+Float64 fields, 5 otherwise; `rk_method`), each running the terms in execution order and
+updating the fields; then the monitors sample. Allocates nothing on the CPU.
 """
 function step!(ws::DGWorkspace)
     ws.n == 0 && sample_all!(Tuple(ws.monitors), ws)
     dt = ws.mesh.dt
-    for stage in 1:5
-        info = StageInfo(ws.n, ws.t + LSRK_C[stage] * dt, dt, LSRK_A[stage], LSRK_B[stage])
+    (; A, B, C) = rk_method(ws)
+    for stage in eachindex(A)
+        info = StageInfo(ws.n, ws.t + C[stage] * dt, dt, A[stage], B[stage])
         run_stage!(ws.schedule, ws, info)
         finish_rk_stage!(ws, eltype(ws.q)(info.b))
     end

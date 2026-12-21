@@ -88,8 +88,8 @@
                                  terms = (LinearMaxwell(), DispersivePoles()))
             mesh = box_mesh_3d(size = scene.size, n = (1,1,1))
             ws = discretize(model, NodalDGTD(; mesh, degree = 2); backend = BACKEND, verbose = false)
-            @test ws.mesh.dt * rate ≤ 0.16
-            @test MP.lsrk_amplification(complex(0., rate * ws.mesh.dt)) ≤ 1
+            @test ws.mesh.dt * rate ≤ 0.4
+            @test MP.lsrk_amplification(complex(0., rate * ws.mesh.dt), MP.rk_method(ws)) ≤ 1
         end
     end
     @testset "thin CPML away from the initial pulse" begin
