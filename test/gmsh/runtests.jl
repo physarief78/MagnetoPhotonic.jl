@@ -114,6 +114,16 @@ end
         end
     end
 
+    @testset "Default curvature grading by dimension" begin
+        for (d, n) in ((2, 64), (3, 48))
+            s = Scene(size = ntuple(_ -> 1e-6, d))
+            add!(s, Sphere(glass; center = s.size ./ 2, radius = 0.22e-6))
+            points(; kwargs...) = generate_mesh(model(s), GmshMesher(; kwargs...)).points
+            @test points() == points(curvature_grading = n)
+            @test points() != points(curvature_grading = 112 - n)
+        end
+    end
+
     @testset "Spherical domain keeps a faceted outer boundary" begin
         s = Scene(size = ntuple(_ -> 1.8e-6, 3))
         c = s.size ./ 2

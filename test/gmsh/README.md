@@ -20,11 +20,11 @@ to `NodalDGTD`. The default maximum target is one eighth of the shortest scene
 side. The minimum target defaults to zero. Curvature grading requests elements
 per full circle where a disk, sphere or cylinder side meets another medium.
 From there the target grows by `growth` (0.3 by default) per unit distance, up to
-the maximum. The default 64 elements per circle resolves the near field of a small
-metal particle or a narrow gap. It costs little in 2D and much more in 3D: on a
-60 nm gold sphere, 48 ran in 43 % of the time with up to 1.8 times the error in E
-outside the gold. Choose mesh sizes for your wavelength, materials and smallest
-features, then check convergence. A target size is approximate.
+the maximum. The default is 64 elements per circle in 2D and 48 in 3D, where finer
+surfaces cost much more: on a 60 nm gold sphere, 64 took 2.3 times as long as 48
+and lowered the error in E outside the gold by up to 45 %. Choose mesh
+sizes for your wavelength, materials and smallest features, then check convergence.
+A target size is approximate.
 
 ## Geometry and units
 

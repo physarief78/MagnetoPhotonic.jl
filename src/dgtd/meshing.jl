@@ -9,30 +9,33 @@ struct MeshTags{D}
 end
 
 """
-    GmshMesher(; h_max = nothing, h_min = 0, curvature_grading = 64, growth = 0.3, refine_pml = true)
+    GmshMesher(; h_max = nothing, h_min = 0, curvature_grading = nothing, growth = 0.3, refine_pml = true)
 
 Host meshing options for [`NodalDGTD`](@ref). Lengths are in metres. The default
 maximum target is one eighth of the shortest side. Curvature grading requests
-elements per full circle on curved material interfaces. Set it to zero to disable
-curvature sizing. Away from such an interface of radius R the target grows with the
-distance d as min(h_max, 2πR / curvature_grading + growth d). A small `growth` resolves
-the near field with more elements. A large one makes poorly shaped elements.
+elements per full circle on curved material interfaces, by default 64 in 2D and 48
+in 3D. Set it to zero to disable curvature sizing. Away from such an interface of
+radius R the target grows with the distance d as
+min(h_max, 2πR / curvature_grading + growth d). A small `growth` resolves the near
+field with more elements. A large one makes poorly shaped elements.
 The PML target depends on the polynomial degree and layer grading order.
 """
 struct GmshMesher <: DGGeometryMesh
     h_max::Union{Nothing,Float64}
     h_min::Float64
-    curvature_grading::Int
+    curvature_grading::Union{Nothing,Int}
     growth::Float64
     refine_pml::Bool
-    function GmshMesher(; h_max = nothing, h_min = 0, curvature_grading::Integer = 64,
+    function GmshMesher(; h_max = nothing, h_min = 0,
+                        curvature_grading::Union{Nothing,Integer} = nothing,
                         growth::Real = 0.3, refine_pml::Bool = true)
         lo = to_si(h_min, Length())
         hi = isnothing(h_max) ? nothing : to_si(h_max, Length())
         isfinite(lo) && lo ≥ 0 || throw(ArgumentError("h_min must be finite and nonnegative"))
         isnothing(hi) || (isfinite(hi) && hi > 0 && hi ≥ lo) ||
             throw(ArgumentError("h_max must be finite, positive and at least h_min"))
-        curvature_grading ≥ 0 || throw(ArgumentError("curvature_grading must be nonnegative"))
+        isnothing(curvature_grading) || curvature_grading ≥ 0 ||
+            throw(ArgumentError("curvature_grading must be nonnegative"))
         isfinite(growth) && growth > 0 || throw(ArgumentError("growth must be finite and positive"))
         new(hi, lo, curvature_grading, growth, refine_pml)
     end

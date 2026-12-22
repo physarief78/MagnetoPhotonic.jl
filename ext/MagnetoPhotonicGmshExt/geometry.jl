@@ -113,16 +113,17 @@ function geometry(model, scale, h_max, options, degree)
     end
     groups(assigned, Dict(name => intersect(interior, cells(i)) for (i, name) in cuts), D)
     walls = Dict{Int,Float64}()
-    if options.curvature_grading > 0
+    grading = something(options.curvature_grading, D == 2 ? 64 : 48)
+    if grading > 0
         # One field per surface size: many equal particles share a distance field.
         entities = Dict{Float64,Vector{Int}}()
         for i in sort!(collect(keys(curved)))
             found = curved_walls(curved[i], intersect(interior, cells(i)), assigned, D)
-            h = clamp(2π * curved[i].radius / scale / options.curvature_grading, options.h_min / scale, h_max)
+            h = clamp(2π * curved[i].radius / scale / grading, options.h_min / scale, h_max)
             isempty(found) || append!(get!(entities, h, Int[]), found)
         end
         for h in sort!(collect(keys(entities)))
-            f = wall_field(unique!(entities[h]), options.curvature_grading, D)
+            f = wall_field(unique!(entities[h]), grading, D)
             set_wall_size(f, h, h_max, options.growth)
             walls[f] = h
         end
