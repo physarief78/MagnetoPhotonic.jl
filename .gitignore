@@ -6,6 +6,7 @@
 *.jl.mem
 /docs/build/
 /docs/Manifest.toml
+/test/gmsh/Manifest.toml
 deps/deps.jl
 
 # Generated example / study outputs (regenerable)

@@ -35,7 +35,7 @@ points in its overlap with individual simplices. Check the actual scene there, s
 overwritten shapes, same-material overlaps and regions outside the mesh are legal.
 This additional sampling check does not certify arbitrary clipped interfaces.
 """
-function element_media(scene::Scene{N}, points, cells) where {N}
+function element_media(scene::Scene{N}, points, cells, tags = nothing) where {N}
     seen = falses(length(scene.shapes))
     media = Vector{Medium}(undef, length(cells))
     for (k, cell) in enumerate(cells)
@@ -46,6 +46,14 @@ function element_media(scene::Scene{N}, points, cells) where {N}
         else
             seen[id] = true
             media[k] = scene.shapes[id].medium
+        end
+    end
+    if tags !== nothing
+        length(tags.regions) == length(cells) || throw(ArgumentError("missing mesh region IDs"))
+        for (k, id) in enumerate(tags.regions)
+            name = tags.names[id]
+            name == media[k].name || throw(ArgumentError(
+                "physical region $id ($name) disagrees with the scene in element $k ($(media[k].name))"))
         end
     end
     for id in findall(!, seen)
@@ -75,4 +83,26 @@ function check_unresolved_region(scene::Scene{N}, shape, id, points, cells, medi
         end
     end
     return nothing
+end
+
+# Check the incidence of imported facets before trusting labels. Other names
+# are user-defined and can denote either internal or external faces.
+function check_facet_tags(tags::MeshTags, owners)
+    for (name, facets) in tags.facets
+        for vertices in facets
+            key = length(vertices) == 2 ? minmax(vertices...) : sorted3(vertices...)
+            inc = get(owners, key, nothing)
+            isnothing(inc) && throw(ArgumentError("facet $key in $name has no adjacent element"))
+            if name == "outer"
+                length(inc) == 1 || throw(ArgumentError("outer facet $key is internal"))
+            elseif startswith(name, "interface/")
+                length(inc) == 2 || throw(ArgumentError("interface $key has only one side"))
+                a, b = minmax(tags.regions[inc[1][1]], tags.regions[inc[2][1]])
+                name == "interface/$a/$b" && a != b || throw(ArgumentError(
+                    "facet $key tagged $name separates physical regions $a and $b"))
+            elseif startswith(name, "source/") || startswith(name, "pml/")
+                length(inc) == 2 || throw(ArgumentError("cut $name lies on an exterior face"))
+            end
+        end
+    end
 end

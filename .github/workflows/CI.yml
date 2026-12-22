@@ -33,3 +33,8 @@ jobs:
       - uses: julia-actions/cache@v2
       - uses: julia-actions/julia-buildpkg@v1
       - uses: julia-actions/julia-runtest@v1
+      - name: Test optional Gmsh meshing
+        if: matrix.version == '1'
+        run: |
+          julia --project=test/gmsh -e 'using Pkg; Pkg.instantiate()'
+          julia --project=test/gmsh test/gmsh/runtests.jl

@@ -1,7 +1,10 @@
 # MagnetoPhotonic.jl
 
-> **Branch `v1-dev` through Stop 2.2.** Use one `MaxwellModel` with `YeeFDTD` on
-> Cartesian grids in 1D–3D or `NodalDGTD` on supplied 2D triangles or 3D tetrahedra.
+> **Branch `v1-dev` through Stop 2.3.** Use one `MaxwellModel` with `YeeFDTD` on
+> Cartesian grids in 1D–3D or `NodalDGTD` on supplied or generated triangles and tetrahedra.
+> Load Gmsh for [automatic DG meshing](test/gmsh/README.md). The
+> [disk example](examples/automatic_mesh.jl) builds both solvers from the same scene.
+> See the [open absorbing-layer checks](TODO.md) before planning a reflection study.
 > See [the same cavity in both solvers](examples/compare_cavity_2d.jl) and
 > [the Yee slab example](examples/drude_slab_1d.jl). Both support CPU and CUDA.
 >

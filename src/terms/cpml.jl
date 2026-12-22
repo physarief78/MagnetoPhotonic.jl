@@ -224,7 +224,8 @@ function check_layer_resolution(p::CPML, m, coords, axes_, L, units)
         for k in 1:nelements(m)
             lo = minimum(coords[a][n, k] for n in 1:Np)
             hi = maximum(coords[a][n, k] for n in 1:Np)
-            (lo < d || hi > L[a] - d) && (h = max(h, hi - lo))
+            # Match the normalized cutoff in pml_sigma at conformal layer interfaces.
+            (lo < d - 1e-9 * d || hi > L[a] - d + 1e-9 * d) && (h = max(h, hi - lo))
         end
         h > 0 || continue
         across = m.ref.N * d / h

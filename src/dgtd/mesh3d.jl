@@ -15,13 +15,14 @@ vertex indices of each tetrahedron, in either orientation (reoriented to positiv
 The mesh must follow the interfaces of the scene: no tetrahedron may straddle two media.
 Faces on the outer boundary of the mesh are perfect electric conductors, or absorbing behind
 an absorbing layer (see the `boundary` setting of [`NodalDGTD`](@ref)).
-Where an edge or face lies on the surface of a 3D [`Sphere`](@ref) and is a material
-interface or outer boundary, [`NodalDGTD`](@ref) bends it onto the sphere.
+Material interfaces and outer faces on a sphere or the side of a cylinder are
+elevated to the requested degree by projecting nodes onto the analytic surface.
 """
 struct TetrahedronMesh <: DGGeometryMesh
     points::Vector{NTuple{3,Float64}}
     tetrahedra::Vector{NTuple{4,Int}}
-    function TetrahedronMesh(points::AbstractVector, tetrahedra::AbstractVector)
+    tags::Union{Nothing,MeshTags{3}}
+    function TetrahedronMesh(points::AbstractVector, tetrahedra::AbstractVector; tags = nothing)
         p = [(to_si(q[1], Length()), to_si(q[2], Length()), to_si(q[3], Length())) for q in points]
         t = NTuple{4,Int}[]
         sizehint!(t, length(tetrahedra))
@@ -35,7 +36,7 @@ struct TetrahedronMesh <: DGGeometryMesh
             push!(t, vol6 > 0 ? (a, b, c, d) : (a, b, d, c))
         end
         isempty(t) && throw(ArgumentError("a mesh needs at least one tetrahedron"))
-        return new(p, t)
+        return new(p, t, tags)
     end
 end
 
@@ -124,23 +125,33 @@ end
 end
 
 """
-    curved_surfaces_3d(scene, mesh, owners, element_medium) -> (surf_edges, surf_faces)
+    curved_surfaces_3d(scene, mesh, owners, element_medium) -> (edges, faces, surfaces)
 
-Identify surface faces and edges lying on 3D `Sphere`s of `scene` that sit on a material
+Identify faces and edges on spheres or cylindrical walls that sit on a material
 interface or on the outer boundary of `mesh`.
 """
 function curved_surfaces_3d(scene::Scene{3}, mesh::TetrahedronMesh, owners, element_medium)
-    spheres = [(s.center, s.radius) for s in scene.shapes if s isa Sphere{3}]
+    surfaces = Tuple{NTuple{3,Float64},Float64,Int}[]
+    for s in scene.shapes
+        s isa Sphere && push!(surfaces, (s.center, s.radius, 0))
+        s isa Cylinder && push!(surfaces, (s.center, s.radius, s.axis))
+    end
     surf_faces = Dict{NTuple{3,Int},Int}()
     surf_edges = Dict{NTuple{2,Int},Int}()
-    isempty(spheres) && return surf_edges, surf_faces, spheres
-    on_sphere(p, (c, R)) = abs(sqrt((p[1] - c[1])^2 + (p[2] - c[2])^2 + (p[3] - c[3])^2) - R) ≤ 1e-7 * R
+    isempty(surfaces) && return surf_edges, surf_faces, surfaces
+    function on_surface(p, (c, R, axis))
+        r = sqrt(sum(i == axis ? 0.0 : (p[i] - c[i])^2 for i in 1:3))
+        return abs(r - R) ≤ 1e-7 * R
+    end
     for (fkey, inc) in owners
         interface = length(inc) == 1 || element_medium[inc[1][1]] != element_medium[inc[2][1]]
         interface || continue
         a, b, c = mesh.points[fkey[1]], mesh.points[fkey[2]], mesh.points[fkey[3]]
-        for (sid, sph) in enumerate(spheres)
-            if on_sphere(a, sph) && on_sphere(b, sph) && on_sphere(c, sph)
+        for (sid, sph) in enumerate(surfaces)
+            axis = sph[3]
+            # A flat end cap can also have three vertices on the circular rim.
+            axis > 0 && maximum(abs, (a[axis]-b[axis], b[axis]-c[axis])) ≤ 1e-10 * sph[2] && continue
+            if on_surface(a, sph) && on_surface(b, sph) && on_surface(c, sph)
                 surf_faces[fkey] = sid
                 surf_edges[minmax(fkey[1], fkey[2])] = sid
                 surf_edges[minmax(fkey[2], fkey[3])] = sid
@@ -149,11 +160,11 @@ function curved_surfaces_3d(scene::Scene{3}, mesh::TetrahedronMesh, owners, elem
             end
         end
     end
-    return surf_edges, surf_faces, spheres
+    return surf_edges, surf_faces, surfaces
 end
 
-"Node positions (m) of every 3D tetrahedron, curving edges and faces on spheres."
-function element_nodes_3d(ref::ReferenceTetrahedron, mesh::TetrahedronMesh, surf_edges, surf_faces, spheres)
+"Node positions (m) of every 3D tetrahedron, curving edges and faces on surfaces."
+function element_nodes_3d(ref::ReferenceTetrahedron, mesh::TetrahedronMesh, surf_edges, surf_faces, surfaces)
     K, Np = length(mesh.tetrahedra), nnodes(ref)
     x, y, z = zeros(Np, K), zeros(Np, K), zeros(Np, K)
     is_curved = fill(false, K)
@@ -161,15 +172,17 @@ function element_nodes_3d(ref::ReferenceTetrahedron, mesh::TetrahedronMesh, surf
     pts = mesh.points
     tets = mesh.tetrahedra
 
-    @inline function lift_sphere(px, py, pz, (c, R))
-        dx, dy, dz = px - c[1], py - c[2], pz - c[3]
+    @inline function lift_surface(px, py, pz, (c, R, axis))
+        dx = axis == 1 ? 0.0 : px - c[1]
+        dy = axis == 2 ? 0.0 : py - c[2]
+        dz = axis == 3 ? 0.0 : pz - c[3]
         fac = R / sqrt(dx * dx + dy * dy + dz * dz) - 1.0
         return (dx * fac, dy * fac, dz * fac)
     end
     @inline function edge_disp(vi, vj, li, lj, sph)
         s = li + lj
         s < 1e-12 && return (0.0, 0.0, 0.0)
-        d = lift_sphere((li * vi[1] + lj * vj[1]) / s, (li * vi[2] + lj * vj[2]) / s,
+        d = lift_surface((li * vi[1] + lj * vj[1]) / s, (li * vi[2] + lj * vj[2]) / s,
                         (li * vi[3] + lj * vj[3]) / s, sph)
         s2 = s * s
         return (s2 * d[1], s2 * d[2], s2 * d[3])
@@ -201,7 +214,7 @@ function element_nodes_3d(ref::ReferenceTetrahedron, mesh::TetrahedronMesh, surf
             if is_curved[k]
                 lv = (l1, l2, l3, l4)
                 for (i, j, sid) in e_list
-                    d = edge_disp(v[i], v[j], lv[i], lv[j], spheres[sid])
+                    d = edge_disp(v[i], v[j], lv[i], lv[j], surfaces[sid])
                     px += d[1]; py += d[2]; pz += d[3]
                 end
                 for (i, j, m, sid) in f_list
@@ -209,8 +222,8 @@ function element_nodes_3d(ref::ReferenceTetrahedron, mesh::TetrahedronMesh, surf
                     s = li + lj + lm
                     s < 1e-12 && continue
                     a, b, c = li / s, lj / s, lm / s
-                    sph = spheres[sid]
-                    df = lift_sphere(a * v[i][1] + b * v[j][1] + c * v[m][1],
+                    sph = surfaces[sid]
+                    df = lift_surface(a * v[i][1] + b * v[j][1] + c * v[m][1],
                                      a * v[i][2] + b * v[j][2] + c * v[m][2],
                                      a * v[i][3] + b * v[j][3] + c * v[m][3], sph)
                     e1 = edge_disp(v[i], v[j], a, b, sph)
@@ -225,6 +238,7 @@ function element_nodes_3d(ref::ReferenceTetrahedron, mesh::TetrahedronMesh, surf
             x[n, k], y[n, k], z[n, k] = px, py, pz
         end
     end
+    isnothing(mesh.tags) || blend_interior!(ref, is_curved, x, y, z)
     return x, y, z, is_curved
 end
 
@@ -326,7 +340,8 @@ function dg_mesh(scene::Scene{3}, settings::NodalDGTD{TetrahedronMesh}, units::O
 
     # Media from straight centroid; verified below at all volume quadrature points.
     names = Dict{String,Medium}()
-    element_medium = element_media(scene, mesh.points, mesh.tetrahedra)
+    element_medium = element_media(scene, mesh.points, mesh.tetrahedra, mesh.tags)
+    isnothing(mesh.tags) || check_facet_tags(mesh.tags, owners)
     for m in element_medium
         haskey(names, m.name) && names[m.name] != m && throw(ArgumentError("two different media are named \"$(m.name)\""))
         names[m.name] = m
@@ -334,8 +349,8 @@ function dg_mesh(scene::Scene{3}, settings::NodalDGTD{TetrahedronMesh}, units::O
     media = sort!(collect(values(names)); by = m -> m.name)
     medium = [findfirst(==(m), media) for m in element_medium]
 
-    surf_edges, surf_faces, spheres = curved_surfaces_3d(scene, mesh, owners, element_medium)
-    x_si, y_si, z_si, is_curved = element_nodes_3d(ref, mesh, surf_edges, surf_faces, spheres)
+    surf_edges, surf_faces, surfaces = curved_surfaces_3d(scene, mesh, owners, element_medium)
+    x_si, y_si, z_si, is_curved = element_nodes_3d(ref, mesh, surf_edges, surf_faces, surfaces)
     inv_L0 = 1.0 / unit_scale(units, Length())
     x, y, z = x_si .* inv_L0, y_si .* inv_L0, z_si .* inv_L0
 
@@ -387,7 +402,7 @@ function dg_mesh(scene::Scene{3}, settings::NodalDGTD{TetrahedronMesh}, units::O
             asx, asy, asz = (p3[1] - p1[1]) * inv_L0, (p3[2] - p1[2]) * inv_L0, (p3[3] - p1[3]) * inv_L0
             atx, aty, atz = (p4[1] - p1[1]) * inv_L0, (p4[2] - p1[2]) * inv_L0, (p4[3] - p1[3]) * inv_L0
             g, J = jacobian_cofactors(arx, ary, arz, asx, asy, asz, atx, aty, atz)
-            if J ≤ 0
+            if !(isfinite(J) && J > 0)
                 Threads.atomic_cas!(inverted, 0, k)
                 continue
             end
@@ -413,7 +428,7 @@ function dg_mesh(scene::Scene{3}, settings::NodalDGTD{TetrahedronMesh}, units::O
             Jmin = Inf
             for q in 1:Nq
                 g, J = jacobian_cofactors(xr[q], yr[q], zr[q], xs[q], ys[q], zs[q], xt[q], yt[q], zt[q])
-                if J ≤ 0
+                if !(isfinite(J) && J > 0)
                     Threads.atomic_cas!(inverted, 0, k)
                     Jmin = 0.0
                     break
@@ -430,7 +445,11 @@ function dg_mesh(scene::Scene{3}, settings::NodalDGTD{TetrahedronMesh}, units::O
                 sJ_max = 0.0
                 for iq in 1:Nfq
                     q = (f - 1) * Nfq + iq
-                    g, _ = jacobian_cofactors(fxr[q], fyr[q], fzr[q], fxs[q], fys[q], fzs[q], fxt[q], fyt[q], fzt[q])
+                    g, Jface = jacobian_cofactors(fxr[q], fyr[q], fzr[q], fxs[q], fys[q], fzs[q], fxt[q], fyt[q], fzt[q])
+                    if !(isfinite(Jface) && Jface > 0)
+                        Threads.atomic_cas!(inverted, 0, k)
+                        break
+                    end
                     nx, ny, nz, sJ = tet_face_geometry(f, g...)
                     nq[1, q, c], nq[2, q, c], nq[3, q, c] = nx, ny, nz
                     sJq[q, c] = sJ

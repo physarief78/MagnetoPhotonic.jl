@@ -217,3 +217,8 @@ supports_dg(::PlaneWavePulse) = true
 supports_dg(::CPML) = true
 supports_dg(::SphericalPML) = true
 supports_dg(::FieldTrace) = true
+
+function discretize(model::MaxwellModel{<:Scene{N}}, settings::NodalDGTD{GmshMesher}; kwargs...) where {N}
+    mesh = generate_mesh(model, settings.mesh; degree = settings.degree)
+    return discretize(model, NodalDGTD(mesh, settings.degree, settings.courant, settings.boundary); kwargs...)
+end

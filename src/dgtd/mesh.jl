@@ -1,4 +1,3 @@
-abstract type DGGeometryMesh end
 abstract type AbstractDGMesh{D} end
 
 dimension(::AbstractDGMesh{D}) where {D} = D
@@ -17,7 +16,8 @@ electric conductors, or absorbing behind an absorbing layer (see the `boundary` 
 struct TriangleMesh <: DGGeometryMesh
     points::Vector{NTuple{2,Float64}}
     triangles::Vector{NTuple{3,Int}}
-    function TriangleMesh(points::AbstractVector, triangles::AbstractVector)
+    tags::Union{Nothing,MeshTags{2}}
+    function TriangleMesh(points::AbstractVector, triangles::AbstractVector; tags = nothing)
         p = [(to_si(q[1], Length()), to_si(q[2], Length())) for q in points]
         t = NTuple{3,Int}[]
         for (k, v) in enumerate(triangles)
@@ -29,7 +29,7 @@ struct TriangleMesh <: DGGeometryMesh
             push!(t, area > 0 ? (a, b, c) : (a, c, b))          # counterclockwise
         end
         isempty(t) && throw(ArgumentError("a mesh needs at least one triangle"))
-        return new(p, t)
+        return new(p, t, tags)
     end
 end
 
@@ -38,7 +38,10 @@ signed_area(a, b, c) = ((b[1] - a[1]) * (c[2] - a[2]) - (c[1] - a[1]) * (b[2] - 
 Base.show(io::IO, m::TriangleMesh) = print(io, "TriangleMesh(", length(m.points), " points, ", length(m.triangles), " triangles)")
 
 """
-    NodalDGTD(; mesh, degree = 4, courant = 0.9, boundary = :auto)
+    NodalDGTD(; mesh = GmshMesher(), degree = 4, courant = 0.9, boundary = :auto)
+
+Omit `mesh` with `using Gmsh` to generate a conformal mesh from the model.
+Pass a [`GmshMesher`](@ref) to control the grading.
 
 Nodal discontinuous Galerkin time domain on `mesh`: a [`TriangleMesh`](@ref) for 2D scenes
 (Eˣ, Eʸ, Hᶻ) or a [`TetrahedronMesh`](@ref) for 3D scenes (Eˣ, Eʸ, Eᶻ, Hˣ, Hʸ, Hᶻ). Each
@@ -73,7 +76,7 @@ struct NodalDGTD{M<:DGGeometryMesh}
         new{M}(mesh, Int(degree), checked_courant(courant), boundary)
     end
 end
-NodalDGTD(; mesh::DGGeometryMesh, degree::Integer = 4, courant = 0.9, boundary::Symbol = :auto) =
+NodalDGTD(; mesh::DGGeometryMesh = GmshMesher(), degree::Integer = 4, courant = 0.9, boundary::Symbol = :auto) =
     NodalDGTD(mesh, Int(degree), Float64(courant), boundary)
 
 """
@@ -216,6 +219,7 @@ function element_nodes(ref::ReferenceTriangle, mesh::TriangleMesh, bent)
             end
         end
     end
+    isnothing(mesh.tags) || blend_interior!(ref, curved, x, y)
     return x, y, curved
 end
 
@@ -278,7 +282,8 @@ function dg_mesh(scene::Scene{2}, settings::NodalDGTD, units::OpticalUnits)
 
     # Media, from the straight centroid; checked below at the quadrature points.
     names = Dict{String,Medium}()
-    element_medium = element_media(scene, mesh.points, mesh.triangles)
+    element_medium = element_media(scene, mesh.points, mesh.triangles, mesh.tags)
+    isnothing(mesh.tags) || check_facet_tags(mesh.tags, owners)
     for m in element_medium
         haskey(names, m.name) && names[m.name] != m && throw(ArgumentError("two different media are named \"$(m.name)\""))
         names[m.name] = m
@@ -347,6 +352,8 @@ function dg_mesh(scene::Scene{2}, settings::NodalDGTD, units::OpticalUnits)
             longest_f = 0.0
             for i in 1:Nfq
                 q = (f - 1) * Nfq + i
+                fxr[q] * fys[q] - fxs[q] * fyr[q] > 0 ||
+                    error("curved triangle $k is inverted on face $f")
                 a, b, l = face_geometry(f, fxr[q], fxs[q], fyr[q], fys[q])
                 nq[1, q, c], nq[2, q, c], sJq[q, c] = a, b, l
                 longest_f = max(longest_f, l)

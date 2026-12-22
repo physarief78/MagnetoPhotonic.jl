@@ -1,0 +1,10 @@
+[deps]
+Gmsh = "705231aa-382f-11e9-3f0c-b7cb4346fdeb"
+MagnetoPhotonic = "2f962f6e-6fd8-4fd2-a1e1-6c5d1a65d8a2"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[sources]
+MagnetoPhotonic = {path = "../.."}
+
+[compat]
+Gmsh = "0.3"

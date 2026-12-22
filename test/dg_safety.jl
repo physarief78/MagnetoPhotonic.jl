@@ -32,6 +32,10 @@
         @test_throws ArgumentError dg_workspace(disk, tri)
     end
     @testset "invalid inputs and missing terms" begin
+        if isnothing(Base.get_extension(MP, :MagnetoPhotonicGmshExt))
+            model = MaxwellModel(Scene(size = sz); terms = (LinearMaxwell(),))
+            @test_throws ArgumentError discretize(model, NodalDGTD(); verbose = false)
+        end
         for c in (0., -1., NaN, Inf)
             @test_throws ArgumentError NodalDGTD(mesh = tri, courant = c)
             @test_throws ArgumentError YeeFDTD(dx = 1e-9, courant = c)

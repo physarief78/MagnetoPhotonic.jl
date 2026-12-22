@@ -23,7 +23,7 @@ export MaxwellModel, LinearMaxwell, DispersivePoles, PlaneWavePulse, PointDipole
 export CPML, SphericalPML, Periodic, MurBoundary
 export FluxSpectrum, FieldTrace, EnergyLedger
 export YeeFDTD, VolumeAverage, AnisotropicSubpixel
-export NodalDGTD, TriangleMesh, TetrahedronMesh
+export NodalDGTD, TriangleMesh, TetrahedronMesh, GmshMesher, generate_mesh, read_msh
 export discretize, step!, solve!, results, fields, set_initial_field!
 
 # The protocol for writing new terms and monitors.
@@ -53,6 +53,7 @@ include("fdtd/subpixel.jl")
 include("fdtd/workspace.jl")
 include("dgtd/reference_triangle.jl")
 include("dgtd/reference_tetrahedron.jl")
+include("dgtd/meshing.jl")
 include("dgtd/validation.jl")
 include("dgtd/mesh.jl")
 include("dgtd/mesh3d.jl")
