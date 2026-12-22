@@ -150,14 +150,14 @@ peak(v) = maximum(abs, v)
         scene = Scene(size = (2.0e-6, 1.6e-6))
         box = ((0.6e-6, 0.5e-6), (1.4e-6, 1.1e-6))
         source = PlaneWavePulse(wavelength = 0.7e-6, duration = 4e-15, position = 1.0e-6, axis = :x, polarization = :y,
-                                delay = 3e-6 / MP.c₀, box = box)
+                                delay = 4.2e-6 / MP.c₀, box = box)
         ws = dg_workspace(scene, rectangle_mesh(size = (2.0e-6, 1.6e-6), n = (20, 16)); degree = 3,
                           sources = (source,), boundaries = (CPML(thickness = 0.3e-6),),
                           monitors = (inside = FieldTrace(position = (1.0e-6, 0.8e-6), component = :Ey),
                                       above = FieldTrace(position = (1.0e-6, 1.25e-6), component = :Ey),
                                       left = FieldTrace(position = (0.45e-6, 0.8e-6), component = :Ey),
                                       right = FieldTrace(position = (1.55e-6, 0.8e-6), component = :Hz)))
-        r = solve!(ws; tstop = 6.4e-6 / MP.c₀)
+        r = solve!(ws; tstop = 7.6e-6 / MP.c₀)
         @test peak(r.inside.values) > 0.9
         for name in (:above, :left)
             @test peak(r[name].values) < 1e-3 * peak(r.inside.values)
@@ -190,7 +190,6 @@ peak(v) = maximum(abs, v)
         mesh = rectangle_mesh(size = (L, L), n = (2, 2))
         @test_throws ArgumentError dg_workspace(Scene(size = (L, L, L)), mesh)
         @test_throws ArgumentError dg_workspace(scene, mesh; boundaries = (MurBoundary(),))
-        @test_throws ArgumentError dg_workspace(scene, mesh; monitors = (e = EnergyLedger(),))
         @test_throws ArgumentError dg_workspace(scene, mesh; monitors = (p = FieldTrace(position = (L / 2, L / 2), component = :Ez),))
         @test_throws ArgumentError dg_workspace(scene, mesh; boundaries = (CPML(thickness = 0.2e-6, kappa_max = 2.0),))
         @test_throws ArgumentError dg_workspace(scene, mesh; sources = (PlaneWavePulse(wavelength = 0.7e-6, duration = 4e-15,
@@ -201,15 +200,5 @@ peak(v) = maximum(abs, v)
         @test_throws ArgumentError dg_workspace(Scene(size = (L, L)), hanging)
         ws = dg_workspace(scene, mesh)
         @test_throws ArgumentError MP.set_initial_field!(ws, (x, y) -> (0.0, 0.0, 1.0))
-        # The Yee solver refuses what only NodalDGTD supports.
-        cp_scene = Scene(size = (L, L)) do s
-            add!(s, Sphere(gold_cp(); center = (L / 2, L / 2), radius = L / 4))
-        end
-        @test_throws ArgumentError discretize(MaxwellModel(cp_scene; terms = (LinearMaxwell(), DispersivePoles())),
-                                              YeeFDTD(dx = 20e-9); backend = BACKEND, verbose = false)
-        @test_throws ArgumentError discretize(MaxwellModel(scene; terms = (LinearMaxwell(),), sources = (PlaneWavePulse(wavelength = 0.7e-6,
-                                              duration = 4e-15, position = 0.5e-6, axis = :x, polarization = :y,
-                                              box = ((0.2e-6, 0.2e-6), (0.8e-6, 0.8e-6))),)),
-                                              YeeFDTD(dx = 20e-9); backend = BACKEND, verbose = false)
     end
 end

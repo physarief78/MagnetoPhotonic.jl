@@ -25,8 +25,7 @@ function FieldTrace(; position, component::Symbol, every::Integer = 1, capacity:
     name = string(component)
     length(name) == 2 && name[1] in "EH" && name[2] in "xyz" ||
         throw(ArgumentError("component must be one of :Ex, :Ey, :Ez, :Hx, :Hy, :Hz; got :$component"))
-    r = Float64[to_si(x, Length()) for x in (position isa Tuple || position isa AbstractVector ? position : (position,))]
-    return FieldTrace(r, Symbol(name[1]), axis_index(Symbol(name[2])), Int(every), Int(capacity))
+    return FieldTrace(point_si(position), Symbol(name[1]), axis_index(Symbol(name[2])), Int(every), Int(capacity))
 end
 
 "Array index of the site a trace records."

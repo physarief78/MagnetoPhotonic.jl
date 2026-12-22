@@ -317,7 +317,6 @@ set_fields_3d!(ws, u) = MP.set_initial_field!(ws,
         @test_throws ArgumentError dg_workspace(scene3, rectangle_mesh(size = (L, L), n = (2, 2)))
         # Unsupported terms/monitors
         @test_throws ArgumentError dg_workspace(scene3, mesh3; boundaries = (MurBoundary(),))
-        @test_throws ArgumentError dg_workspace(scene3, mesh3; monitors = (e = EnergyLedger(),))
         # SphericalPML refused on YeeFDTD and 2D DGTD
         spml = SphericalPML(center = (L / 2, L / 2, L / 2), inner_radius = 0.3L, outer_radius = 0.45L)
         @test_throws ArgumentError discretize(MaxwellModel(scene3; terms = (LinearMaxwell(),), boundaries = (spml,)),

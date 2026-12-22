@@ -14,7 +14,7 @@ using Adapt: Adapt
 using KernelAbstractions
 using LinearAlgebra: Diagonal, SymTridiagonal, Symmetric, UpperTriangular, cholesky, dot, eigen, eigvals, ldiv!, lmul!, mul!, norm
 using Printf
-using StaticArrays: MVector
+using StaticArrays: MMatrix, MVector
 
 export OpticalUnits, PrecisionPolicy, Float64Precision, MixedPrecision
 export Medium, Drude, Lorentz, CriticalPoint, permittivity, vacuum
@@ -55,12 +55,15 @@ include("dgtd/reference_triangle.jl")
 include("dgtd/reference_tetrahedron.jl")
 include("dgtd/meshing.jl")
 include("dgtd/validation.jl")
+include("dgtd/periodic.jl")
 include("dgtd/mesh.jl")
 include("dgtd/mesh3d.jl")
 include("dgtd/workspace.jl")
+include("dgtd/regions.jl")
 include("terms/linear_maxwell.jl")
 include("terms/dispersive_poles.jl")
 include("terms/plane_wave_pulse.jl")
+include("terms/total_field_box.jl")
 include("terms/point_dipole.jl")
 include("terms/periodic.jl")
 include("terms/cpml.jl")
@@ -70,6 +73,7 @@ include("terms/mur_boundary.jl")
 include("monitors/flux_spectrum.jl")
 include("monitors/field_trace.jl")
 include("monitors/energy_ledger.jl")
+include("monitors/energy_ledger_dg.jl")
 include("dgtd/stable_step.jl")
 include("fdtd/discretize.jl")
 include("dgtd/discretize.jl")

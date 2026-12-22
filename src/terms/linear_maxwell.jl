@@ -395,8 +395,6 @@ function apply_term!(s::LinearMaxwellDGState{NodeKernels}, ws, ::RKStage, info)
     return nothing
 end
 
-term_energetics(s::LinearMaxwellDGState, ws, box) = (; stored = field_energy(ws), dissipated = 0.0)
-
 # ---------------------------------------------------------------------------------------
 # CPU: one work-item per element.
 
@@ -947,8 +945,6 @@ function maxwell_3d_blocks!(s::LinearMaxwellDG3DState{NodeKernels}, ws, a, b, dt
 end
 
 @inline _val_int(::Val{X}) where {X} = X
-
-term_energetics(s::LinearMaxwellDG3DState, ws, box) = (; stored = field_energy(ws), dissipated = 0.0)
 
 # ---------------------------------------------------------------------------------------
 # 3D CPU: one work-item per tetrahedron, SIMD over padded nodes.

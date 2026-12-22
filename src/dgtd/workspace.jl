@@ -267,7 +267,8 @@ end
 Set the fields before the first step: `E(r...)` returns `(Eˣ, Eʸ, Eᶻ)` in V/m and `H(r...)`
 returns `(Hˣ, Hʸ, Hᶻ)` in A/m, both at time 0 and evaluated at every node. In 2D, `r` is
 `(x, y)` and only Eˣ, Eʸ and Hᶻ exist: the other components must be zero. In 3D, `r` is
-`(x, y, z)`.
+`(x, y, z)`. On an interface between two media the elements on both sides get the same
+value, so a field that jumps there, such as a guided mode, starts with a small error.
 
 By default the absorber starts with zero memory. For a pre-existing field that extends
 into a single-axis Cartesian CPML with `alpha > 0`, `pml_initialization = :normal`

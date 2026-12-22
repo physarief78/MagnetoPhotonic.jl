@@ -1,5 +1,5 @@
 """
-    EnergyLedger(; every = 10, box = nothing)
+    EnergyLedger(; every = 10, box = nothing, sphere = nothing)
 
 Before the first step and every `every` steps after it, the energy balance of a box: the
 energy stored and dissipated by each term inside it, the energy that has left it through
@@ -8,10 +8,11 @@ as negative dissipation. In 1D the energies are per unit area (J/m²), in 2D per
 length (J/m), in 3D in J.
 
 `box = (from, to)` gives two opposite corners (m), one coordinate per axis of the scene;
-along an axis that they cover whole, the box spans the scene. Without `box`, the box is
-the whole scene. Absorbing layers ([`CPML`](@ref), [`MurBoundary`](@ref)) do not report
-their energy, so they must lie outside the box; every other term must report its energy
-([`reports_energy`](@ref)).
+along an axis that they cover whole, the box spans the scene. With [`NodalDGTD`](@ref),
+`sphere = (center, radius)` (m), in 2D a circle, can replace the box. Without either, the box
+is the whole scene. Absorbing layers ([`CPML`](@ref), [`SphericalPML`](@ref),
+[`MurBoundary`](@ref)) do not report their energy, so they must lie outside the box; every
+other term must report its energy ([`reports_energy`](@ref)).
 
 The balance is exact on the Yee grid. Each site counts with its [`box_weight`](@ref):
 1 inside the box, ½ on a face. In each step the energy
@@ -22,19 +23,26 @@ leaves through the faces that are not perfectly conducting walls, with Ē the me
 the start and the end of the step, H̄ the mean of the two H values on either side of the
 face, n̂ the outward normal and dA the area of each site, weighted ½ on the edges of the
 face.
+
+On a DG mesh the box is the elements whose centres lie in it. The powers are exact there
+too, and their time integrals are as accurate as the time stepping, of fourth order in Δt.
+`LinearMaxwell` dissipates what the upwind flux removes at the jumps between elements, a
+measure of how well the mesh resolves the fields.
 """
 struct EnergyLedger <: AbstractMonitor
     every::Int
     box::Union{Nothing,NTuple{2,Vector{Float64}}}
+    sphere::Union{Nothing,Tuple{Vector{Float64},Float64}}
 end
 
-function EnergyLedger(; every::Integer = 10, box = nothing)
+function EnergyLedger(; every::Integer = 10, box = nothing, sphere = nothing)
     every ≥ 1 || throw(ArgumentError("EnergyLedger needs every ≥ 1"))
-    corner(c) = Float64[to_si(x, Length()) for x in (c isa Tuple || c isa AbstractVector ? c : (c,))]
-    return EnergyLedger(Int(every), box === nothing ? nothing : (corner(box[1]), corner(box[2])))
+    isnothing(box) || isnothing(sphere) || throw(ArgumentError("give an EnergyLedger either a box or a sphere"))
+    return EnergyLedger(Int(every), box_si(box), sphere_si(sphere))
 end
 
 function validate_monitor(m::EnergyLedger, model, grid::YeeGrid{N}) where {N}
+    m.sphere === nothing || throw(ArgumentError("YeeFDTD does not take an EnergyLedger sphere; use box = (from, to)"))
     m.box === nothing || (length(m.box[1]) == N && length(m.box[2]) == N) || throw(ArgumentError(
         "the corners of an EnergyLedger box in a $(N)D scene need $N coordinates each"))
     return nothing
@@ -87,19 +95,26 @@ struct EnergyLedgerState{F<:Tuple,K}
     outflow::Vector{Float64}              # per sample, energy that has left through the faces
 end
 
-function instantiate_monitor(m::EnergyLedger, grid::YeeGrid, ctx)
-    box = m.box === nothing ? whole_grid(grid) : balance_box(grid, m.box...)
-    check_tensor_box(ctx.material.tensor, box, grid, ctx.units)
+"The terms that a ledger lists. Throws if another one changes the fields inside the box."
+function reporting_terms(m::EnergyLedger, box, grid, ctx)
+    whole = m.box === nothing && m.sphere === nothing
     reporting = Int[]
     for (i, (term, state)) in enumerate(zip(ctx.terms, ctx.states))
         if reports_energy(term)
             push!(reporting, i)
         elseif changes_inside(state, box)
             throw(ArgumentError("EnergyLedger: $(term_name(term)) changes the fields inside the balance box" *
-                                (m.box === nothing ? ", here the whole scene; give box = (from, to)" : "") *
+                                (whole ? ", here the whole scene; give box = (from, to)" : "") *
                                 box_hint(state, grid, ctx.units)))
         end
     end
+    return reporting
+end
+
+function instantiate_monitor(m::EnergyLedger, grid::YeeGrid, ctx)
+    box = m.box === nothing ? whole_grid(grid) : balance_box(grid, m.box...)
+    check_tensor_box(ctx.material.tensor, box, grid, ctx.units)
+    reporting = reporting_terms(m, box, grid, ctx)
     T, Tacc, backend = field_type(ctx.precision), accum_type(ctx.precision), ctx.backend
     faces = Tuple(ledger_face(grid, box, f, T, Tacc, backend) for f in flux_faces(box))
     return EnergyLedgerState(m.every, box, reporting, faces, face_flux!(backend),
@@ -143,7 +158,10 @@ function sample!(s::EnergyLedgerState, ws)
     return nothing
 end
 
-function result(s::EnergyLedgerState, ws::YeeWorkspace{N}) where {N}
+result(s::EnergyLedgerState, ws::YeeWorkspace{N}) where {N} = ledger_table(s, ws, N)
+
+"The samples of a ledger in SI units, for an N-dimensional scene."
+function ledger_table(s, ws, N)
     W = unit_scale(ws.units, energy_dimension(N))
     table(rows) = isempty(rows) ? zeros(0, length(s.reporting)) : permutedims(reduce(hcat, rows)) .* W
     stored, dissipated, outflow = table(s.stored), table(s.dissipated), s.outflow .* W

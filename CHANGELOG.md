@@ -79,6 +79,29 @@ Stop 1.2 (Yee FDTD fast, smoothed interfaces):
   from a new CUDA extension (CUDA.jl 6, a weak dependency); the preflight prints it, and
   its memory line now also counts arrays held in tuples.
 
+Stop 2.4 (sources and monitors that Milestone 2 still needed):
+
+- `CriticalPoint` poles run on Yee grids, with the same trapezoidal update as the other
+  poles, so the discrete energy balance stays exact.
+- `PlaneWavePulse(; box)` works on Yee grids: the total field fills a box and the scattered
+  field the rest. The incident field comes from a plane wave of the grid itself, so an empty
+  box leaks no more than rounding errors.
+- `FluxSpectrum(; box)` measures the flux out of a box with both solvers, and
+  `FluxSpectrum(; sphere)` out of a sphere with `NodalDGTD`. A monitor in the scattered field
+  gives scattering, one in the total field absorption.
+- `NodalDGTD` takes `FluxSpectrum`, `EnergyLedger`, `PointDipole`, `Periodic` and a
+  `PlaneWavePulse` that enters at a plane, in 2D and 3D, on the CPU and on CUDA. The ledger
+  lists the work of each source, the energy stored and lost in each term, and the outflow. The
+  loss of the upwind flux counts for `LinearMaxwell`, and the sum drifts only by the error of
+  the time stepping.
+- `GmshMesher` cuts the mesh along the surfaces of sources and monitors, repeats it at the two
+  ends of a periodic axis, and says clearly when it cannot draw a shape.
+- An inverted element throws an `ArgumentError`, like the other faults of a mesh.
+- New example `rod_both_solvers.jl`: the scattering width of a rod from both solvers.
+- `discretize` warns about a curved metal on a Yee grid. The cells on its surface mix metal and
+  vacuum and absorb too much: a gold rod of radius 50 nm on cells of 2 nm absorbs up to five
+  times the exact power between 600 and 800 nm.
+
 ## v0.3.0 - 2026-12-07
 
 - Fixed (changes results): the magneto-optic probe update. In v0.2.0 the diagonal pole state

@@ -1,96 +1,174 @@
+"Samples per period of the shortest wavelength that a FluxSpectrum takes on a DG mesh."
+const FLUX_SAMPLES = 40
+
 @doc raw"""
     FluxSpectrum(; position, wavelengths, axis = :x, field_domain = :total)
+    FluxSpectrum(; box, wavelengths, field_domain = :total)
+    FluxSpectrum(; sphere, wavelengths, field_domain = :total)
 
-Spectrum of the energy flow through the plane at `position` (m) on `axis`, across the
-whole scene, at the given `wavelengths` (m). With b and c the next two axes in cyclic
-order,
+Spectrum of the energy flow, at the given `wavelengths` (m), through one surface:
+
+- the plane at `position` (m) on `axis`, across the whole scene;
+- a `box = (from, to)`: two opposite corners (m) with one coordinate per axis of the scene.
+  Along a periodic axis the box may span the scene;
+- with [`NodalDGTD`](@ref), a `sphere = (center, radius)` (m), in 2D a circle.
+
+For a surface with the normal n,
 
 ```math
-F(ω) = \sum_\text{plane} \mathrm{Re}\left[\tilde E_b(ω)\, \tilde H_c(ω)^*
-       - \tilde E_c(ω)\, \tilde H_b(ω)^*\right] ΔA , \qquad
+F(ω) = \int \mathrm{Re}\left[\tilde{\mathbf E}(ω) × \tilde{\mathbf H}(ω)^*\right] · \mathbf n \, dA , \qquad
 \tilde E(ω) = \sum_n E(t_n)\, e^{+iω t_n}\, Δt ,
 ```
 
-for fields varying as e^(−iωt). H is averaged from the two half nodes around the plane and
-transformed at its own times t − Δt/2. F > 0 flows towards +`axis`. Its unit is V A s²
-in 3D, per unit length (m⁻¹) in 2D and per unit area (m⁻²) in 1D.
+for fields varying as e^(−iωt). F > 0 flows towards +`axis`, or out of the box or sphere: in
+the scattered field it is the scattered energy, and minus F in the total field is the
+absorbed energy. The unit is V A s² in 3D, per unit length (m⁻¹) in 2D and per unit
+area (m⁻²) in 1D. Divided by the incident energy per unit area, |Ẽ_inc|²/Z₀, it is a cross section.
 
-`field_domain` states what the plane sees: `:total`, or `:scattered` on the
-scattered-field side of a [`PlaneWavePulse`](@ref). A mismatch is an error.
+`field_domain` states what the surface sees: `:total`, or `:scattered` in the
+scattered-field region of a [`PlaneWavePulse`](@ref). A mismatch, or a surface that
+crosses the boundary between the two, is an error.
+
+On a Yee grid the surface moves to the nearest nodes. H is averaged from the two half
+nodes around it and transformed at its own times t − Δt/2. On a DG mesh the surface
+consists of the element faces between the elements whose centres lie on either side of it,
+with the fields of the upwind flux; [`GmshMesher`](@ref) places element faces on it. These
+faces must be straight, and those of a plane that lie in an absorbing layer do not count.
+The time steps of a DG mesh are much shorter than a period, so the sum there takes only
+$FLUX_SAMPLES samples per period of the shortest wavelength; Δt is then the time between two
+samples.
 """
 struct FluxSpectrum <: AbstractMonitor
-    position::Float64
+    position::Union{Nothing,Float64}
     wavelengths::Vector{Float64}
     axis::Int
     field_domain::Symbol
+    box::Union{Nothing,NTuple{2,Vector{Float64}}}
+    sphere::Union{Nothing,Tuple{Vector{Float64},Float64}}
 end
 
-function FluxSpectrum(; position, wavelengths, axis::Symbol = :x, field_domain::Symbol = :total)
+function FluxSpectrum(; position = nothing, box = nothing, sphere = nothing, wavelengths, axis::Symbol = :x,
+                      field_domain::Symbol = :total)
     field_domain in (:total, :scattered) ||
         throw(ArgumentError("field_domain must be :total or :scattered, got :$field_domain"))
-    return FluxSpectrum(to_si(position, Length()), [to_si(λ, Length()) for λ in wavelengths],
-                        axis_index(axis), field_domain)
+    count(!isnothing, (position, box, sphere)) == 1 ||
+        throw(ArgumentError("give a FluxSpectrum one surface: a position, a box or a sphere"))
+    isempty(wavelengths) && throw(ArgumentError("a FluxSpectrum needs at least one wavelength"))
+    return FluxSpectrum(position === nothing ? nothing : to_si(position, Length()), [to_si(λ, Length()) for λ in wavelengths],
+                        axis_index(axis), field_domain, box_si(box), sphere_si(sphere))
 end
+
+"Where the surface of a flux monitor lies, for messages."
+flux_surface(m::FluxSpectrum) = m.position === nothing ? describe_region(m) : "$(AXIS_NAMES[m.axis]) = $(format_length(m.position))"
 
 flux_node(m::FluxSpectrum, grid::YeeGrid) = nearest_node(grid.axes[m.axis], m.position)
 
-function validate_monitor(m::FluxSpectrum, model, grid::YeeGrid{N}) where {N}
-    a = m.axis
-    a ≤ N || throw(ArgumentError("a FluxSpectrum along :$(AXIS_NAMES[a]) needs a scene with that axis"))
-    ax = grid.axes[a]
-    i = flux_node(m, grid)
-    (ax.periodic || 2 ≤ i ≤ ncells(ax)) || throw(ArgumentError(
-        "FluxSpectrum at $(AXIS_NAMES[a]) = $(m.position) m is outside the grid's interior"))
-    inside_cpml(model, grid, a, m.position) && throw(ArgumentError(
-        "FluxSpectrum at $(AXIS_NAMES[a]) = $(m.position) m lies inside a CPML layer; move it out"))
-    domain = :total
-    for p in model.sources
-        p isa PlaneWavePulse || continue
-        p.axis == a || throw(ArgumentError("a FluxSpectrum must be parallel to the PlaneWavePulse plane"))
+"""
+    field_domain(p::PlaneWavePulse, grid, lo, hi) -> :total, :scattered or :mixed
+
+Which field of the pulse the nodes lo[a]:hi[a] hold, with the half nodes next to them.
+"""
+function field_domain(p::PlaneWavePulse, grid::YeeGrid, lo, hi)
+    if p.box === nothing
         i0 = boundary_node(p, grid)
-        i == i0 && throw(ArgumentError(
-            "FluxSpectrum at $(AXIS_NAMES[a]) = $(m.position) m sits on the total-field/scattered-field plane; move it by a cell"))
-        i < i0 && (domain = :scattered)
+        return lo[p.axis] > i0 ? :total : hi[p.axis] < i0 ? :scattered : :mixed
     end
-    domain == m.field_domain || throw(ArgumentError(
-        "FluxSpectrum at $(AXIS_NAMES[a]) = $(m.position) m sees the $domain field; declare field_domain = :$domain"))
+    b = total_field_box(p, grid)
+    all(a -> b.spans[a] || (b.lo[a] < lo[a] && hi[a] < b.hi[a]), 1:3) && return :total
+    any(a -> !b.spans[a] && (hi[a] < b.lo[a] || lo[a] > b.hi[a]), 1:3) && return :scattered
+    return :mixed
+end
+
+"Check the declared field domain of a flux monitor against those of its surfaces."
+function check_field_domain(m::FluxSpectrum, domains)
+    :mixed in domains && throw(ArgumentError(
+        "the FluxSpectrum at $(flux_surface(m)) touches the boundary between total and scattered field of the PlaneWavePulse; move it away"))
+    seen = :scattered in domains ? :scattered : :total
+    seen == :scattered && :total in domains && throw(ArgumentError(
+        "the FluxSpectrum at $(flux_surface(m)) sees the total field in one part and the scattered field in another"))
+    seen == m.field_domain || throw(ArgumentError(
+        "the FluxSpectrum at $(flux_surface(m)) sees the $seen field; declare field_domain = :$seen"))
     return nothing
 end
 
-struct FluxSpectrumState{V,C,K}
+"The surfaces of a flux monitor on the grid, as (axis, node, sign, first and last node of each axis)."
+function flux_planes(m::FluxSpectrum, grid::YeeGrid)
+    all_lo, all_hi = (1, 1, 1), map(nsites, grid.axes)
+    if m.box === nothing
+        i = flux_node(m, grid)
+        return [(m.axis, i, 1.0, Base.setindex(all_lo, i, m.axis), Base.setindex(all_hi, i, m.axis))]
+    end
+    b = balance_box(grid, m.box...)
+    return [(a, g, sign, Base.setindex(b.lo, g, a), Base.setindex(b.hi, g, a)) for (a, g, sign) in flux_faces(b)]
+end
+
+function validate_monitor(m::FluxSpectrum, model, grid::YeeGrid{N}) where {N}
+    m.sphere === nothing || throw(ArgumentError("YeeFDTD does not take a FluxSpectrum sphere; use box = (from, to)"))
+    if m.box === nothing
+        a = m.axis
+        a ≤ N || throw(ArgumentError("a FluxSpectrum along :$(AXIS_NAMES[a]) needs a scene with that axis"))
+        ax = grid.axes[a]
+        (ax.periodic || 2 ≤ flux_node(m, grid) ≤ ncells(ax)) || throw(ArgumentError(
+            "the FluxSpectrum at $(flux_surface(m)) is outside the grid's interior"))
+        inside_cpml(model, grid, a, m.position) && throw(ArgumentError(
+            "the FluxSpectrum at $(flux_surface(m)) lies inside a CPML layer; move it out"))
+    else
+        length(m.box[1]) == length(m.box[2]) == N || throw(ArgumentError(
+            "the corners of a FluxSpectrum box in a $(N)D scene need $N coordinates each"))
+        b = balance_box(grid, m.box...)
+        isempty(flux_faces(b)) && throw(ArgumentError("the FluxSpectrum box covers the whole scene, so nothing can leave it"))
+        for a in 1:N, i in (b.lo[a], b.hi[a])
+            b.spans[a] || !inside_cpml(model, grid, a, grid.axes[a].nodes_si[i]) || throw(ArgumentError(
+                "the FluxSpectrum at $(flux_surface(m)) reaches into the CPML along :$(AXIS_NAMES[a]); make it smaller"))
+        end
+    end
+    check_field_domain(m, [field_domain(p, grid, lo, hi) for p in model.sources if p isa PlaneWavePulse
+                           for (_, _, _, lo, hi) in flux_planes(m, grid)])
+    return nothing
+end
+
+"One plane of a flux monitor: a rectangle of nodes normal to `axis`, and the DFTs of the fields on it."
+struct FluxPlane{C}
     axis::Int
     node::Int
-    ω::V             # internal angular frequencies
-    Eb::C            # running DFTs on the plane, frequencies × the two other axes
+    sign::Float64                # +1 for the normal along +axis
+    offset::NTuple{2,Int}        # index of the first site along the two other axes, minus 1
+    Eb::C                        # running DFTs, frequencies × the two other axes
     Ec::C
     Hb::C
     Hc::C
     weight_bc::Matrix{Float64}   # area of each (E_b, H_c) site on the plane (host)
     weight_cb::Matrix{Float64}
+end
+
+struct FluxSpectrumState{V,P<:Tuple,K}
+    ω::V                         # internal angular frequencies
+    planes::P
     accumulate!::K
 end
 
 function instantiate_monitor(m::FluxSpectrum, grid::YeeGrid, ctx)
     Tacc, backend = accum_type(ctx.precision), ctx.backend
-    a = m.axis
-    b, c = mod1(a + 1, 3), mod1(a + 2, 3)
     ω = [2π / internal(ctx.units, λ, Length()) for λ in m.wavelengths]
-    across = Tuple(t for t in 1:3 if t != a)               # the plane's axes, in index order
-    sizes = Tuple(nsites(grid.axes[t]) for t in across)
-    # E_b sits at half nodes along b and at nodes along c; E_c the other way round.
-    width(t, k, half) = half ? (k ≤ ncells(grid.axes[t]) ? grid.axes[t].widths[k] : 0.0) : dual_width(grid.axes[t], k)
-    area(halfaxis) = [width(across[1], u, across[1] == halfaxis) * width(across[2], v, across[2] == halfaxis)
+    box = m.box === nothing ? whole_grid(grid) : balance_box(grid, m.box...)
+    planes = map(flux_planes(m, grid)) do (a, node, sign, lo, hi)
+        across = Tuple(t for t in 1:3 if t != a)               # the plane's axes, in index order
+        first = map(t -> lo[t], across)
+        sizes = map(t -> hi[t] - lo[t] + 1, across)
+        # E_b sits at half nodes along b and at nodes along c; E_c the other way round.
+        area(comp) = [face_weight(grid, box, a, comp, place(a, node, u + first[1] - 1, v + first[2] - 1))
                       for u in 1:sizes[1], v in 1:sizes[2]]
-    dft() = device_zeros(backend, Complex{Tacc}, length(ω), sizes...)
-    return FluxSpectrumState(a, flux_node(m, grid), to_device(backend, Tacc.(ω)), dft(), dft(), dft(), dft(),
-                             area(b), area(c), plane_dft!(backend))
+        dft() = device_zeros(backend, Complex{Tacc}, length(ω), sizes...)
+        FluxPlane(a, node, sign, first .- 1, dft(), dft(), dft(), dft(), area(mod1(a + 1, 3)), area(mod1(a + 2, 3)))
+    end
+    return FluxSpectrumState(to_device(backend, Tacc.(ω)), Tuple(planes), plane_dft!(backend))
 end
 
-@kernel function plane_dft!(Ẽb, Ẽc, H̃b, H̃c, @Const(ω), @Const(E), @Const(H), a, i, t, dt)
+@kernel function plane_dft!(Ẽb, Ẽc, H̃b, H̃c, @Const(ω), @Const(E), @Const(H), a, i, i⁻, offset, t, dt)
     f, u, v = @index(Global, NTuple)
     b, c = mod1(a + 1, 3), mod1(a + 2, 3)
-    I = place(a, i, u, v)
-    I⁻ = place(a, i - 1, u, v)
+    I = place(a, i, u + offset[1], v + offset[2])
+    I⁻ = place(a, i⁻, u + offset[1], v + offset[2])
     @inbounds begin
         e_phase = cis(ω[f] * t) * dt
         h_phase = cis(ω[f] * (t - dt / 2)) * dt
@@ -102,24 +180,134 @@ end
 end
 
 function sample!(s::FluxSpectrumState, ws)
-    s.accumulate!(s.Eb, s.Ec, s.Hb, s.Hc, s.ω, ws.E, ws.H, s.axis, s.node, ws.t, ws.grid.dt;
-                  ndrange = size(s.Eb))
+    foreach(s.planes) do p
+        s.accumulate!(p.Eb, p.Ec, p.Hb, p.Hc, s.ω, ws.E, ws.H, p.axis, p.node, prev_index(p.node, size(ws.H, p.axis)),
+                      p.offset, ws.t, ws.grid.dt; ndrange = size(p.Eb))
+    end
     return nothing
+end
+
+"The factor from internal units to V A s² per m^(3 − N) for the flux spectra of an N-dimensional scene."
+function flux_scale(u::OpticalUnits, N)
+    T₀ = unit_scale(u, Time())
+    return unit_scale(u, ElectricField()) * T₀ * unit_scale(u, MagneticField()) * T₀ * unit_scale(u, Length())^(N - 1)
+end
+
+"The flux through a plane at each frequency (internal units)."
+function plane_flux(p::FluxPlane)
+    Eb, Ec, Hb, Hc = Array(p.Eb), Array(p.Ec), Array(p.Hb), Array(p.Hc)
+    return map(axes(Eb, 1)) do f
+        F = 0.0
+        for v in axes(Eb, 3), w in axes(Eb, 2)
+            F += real(Eb[f, w, v] * conj(Hc[f, w, v])) * p.weight_bc[w, v] -
+                 real(Ec[f, w, v] * conj(Hb[f, w, v])) * p.weight_cb[w, v]
+        end
+        p.sign * F
+    end
 end
 
 function result(s::FluxSpectrumState, ws::YeeWorkspace{N}) where {N}
     u = ws.units
-    T₀ = unit_scale(u, Time())
-    scale = unit_scale(u, ElectricField()) * T₀ * unit_scale(u, MagneticField()) * T₀ * unit_scale(u, Length())^(N - 1)
-    Eb, Ec, Hb, Hc = Array(s.Eb), Array(s.Ec), Array(s.Hb), Array(s.Hc)
-    flux = map(axes(Eb, 1)) do f
-        F = 0.0
-        for v in axes(Eb, 3), w in axes(Eb, 2)
-            F += real(Eb[f, w, v] * conj(Hc[f, w, v])) * s.weight_bc[w, v] -
-                 real(Ec[f, w, v] * conj(Hb[f, w, v])) * s.weight_cb[w, v]
-        end
-        F * scale
-    end
+    flux = sum(plane_flux, s.planes) .* flux_scale(u, N)
     λ = [si(u, 2π / ω, Length()) for ω in Array(s.ω)]
     return (; wavelength = λ, flux)
+end
+
+# =======================================================================================
+# Nodal DGTD: the element faces between the two sides of the surface, each seen from the
+# element inside it, or before the plane. The tangential fields of the upwind flux have one
+# value on a face, so what leaves one element enters the next: every surface around a
+# scatterer in a lossless medium gives the same flux.
+
+function validate_monitor(m::FluxSpectrum, model, mesh::AbstractDGMesh{D}) where {D}
+    m.position === nothing || m.axis ≤ D || throw(ArgumentError(
+        "a FluxSpectrum along :$(AXIS_NAMES[m.axis]) needs a scene with that axis"))
+    check_region(m, D)
+    return nothing
+end
+
+"The faces (element, face) of the surface of a flux monitor, checked against the model."
+function flux_faces(m::FluxSpectrum, mesh::AbstractDGMesh, ctx)
+    (; model, units) = ctx
+    (; box, sphere, position) = m
+    in_layer(k) = inside_layer(model, mesh, k, units)
+    all_faces = position !== nothing ?
+                plane_faces(mesh, m.axis, internal(units, position, Length()), internal(units, model.scene.size[m.axis], Length())) :
+                surface_faces(mesh, box !== nothing ? inside_box(mesh, units, box) : inside_sphere(mesh, units, something(sphere)))
+    isempty(all_faces) && throw(ArgumentError("the FluxSpectrum at $(flux_surface(m)) has no element on one of its sides"))
+    # A plane crosses the layers along the other axes; what flows there is not the flux of the scene.
+    faces = filter(all_faces) do (k, f)
+        k2 = neighbour(mesh, k, f)
+        !(in_layer(k) && (k2 ≤ 0 || in_layer(k2)))
+    end
+    (isempty(faces) || (position === nothing && length(faces) < length(all_faces))) && throw(ArgumentError(
+        "the FluxSpectrum at $(flux_surface(m)) reaches into an absorbing layer; move it out"))
+    any(((k, f),) -> straight_face(mesh, k, f) === nothing, faces) && throw(ArgumentError(
+        "the FluxSpectrum at $(flux_surface(m)) follows a curved interface; move it off the interface"))
+    check_field_domain(m, reduce(vcat, (field_domain(p, mesh, faces, units) for p in model.sources if p isa PlaneWavePulse);
+                                 init = Symbol[]))
+    return faces
+end
+
+"Which field of the pulse each of the faces sees: :total, :scattered, or :mixed on the boundary between them."
+function field_domain(p::PlaneWavePulse, mesh::AbstractDGMesh, faces, units)
+    total = total_field_elements(p, mesh, units)
+    return map(faces) do (k, f)
+        k2 = neighbour(mesh, k, f)
+        k2 > 0 && total[k2] != total[k] ? :mixed : total[k] ? :total : :scattered
+    end
+end
+
+struct FluxSpectrumDGState{F,V,A,C,D,K1,K2,K3}
+    ω::V                     # internal angular frequencies
+    period::Float64          # of the highest one
+    faces::F
+    u::A                     # tangential fields at the current sample, Nfp × faces × (2 or 4)
+    phase::C                 # e^{+iωt} Δt of the current sample
+    dft::D                   # running DFTs of u, frequencies × length(u)
+    mass::Matrix{Float64}    # mass matrix of the reference face (host)
+    sJ::Vector{Float64}      # size of each face over that of the reference face (host)
+    face_fields!::K1
+    phases!::K2
+    accumulate!::K3
+end
+
+function instantiate_monitor(m::FluxSpectrum, mesh::AbstractDGMesh{D}, ctx) where {D}
+    T, Tacc, backend = field_type(ctx.precision), accum_type(ctx.precision), ctx.backend
+    faces = flux_faces(m, mesh, ctx)
+    ω = [2π / internal(ctx.units, λ, Length()) for λ in m.wavelengths]
+    u = device_zeros(backend, T, nface_nodes(mesh.ref), length(faces), D == 2 ? 2 : 4)
+    return FluxSpectrumDGState(to_device(backend, Tacc.(ω)), 2π / maximum(ω), FaceSet(mesh, faces, T, backend), u,
+                               device_zeros(backend, Complex{Tacc}, length(ω)),
+                               device_zeros(backend, Complex{Tacc}, length(ω), length(u)), face_mass(mesh.ref),
+                               [straight_face(mesh, k, f)[2] for (k, f) in faces],
+                               dg_face_fields!(backend), dft_phases!(backend), add_to_dft!(backend))
+end
+
+@kernel function dft_phases!(phase, @Const(ω), t, dt)
+    w = @index(Global)
+    @inbounds phase[w] = cis(ω[w] * t) * dt
+end
+
+@kernel function add_to_dft!(dft, @Const(phase), @Const(u))
+    w, i = @index(Global, NTuple)
+    @inbounds dft[w, i] += phase[w] * u[i]
+end
+
+function sample!(s::FluxSpectrumDGState, ws)
+    dt = ws.mesh.dt
+    every = max(1, floor(Int, s.period / (FLUX_SAMPLES * dt)))
+    ws.n % every == 0 || return nothing
+    s.face_fields!(s.u, ws.q, s.faces, Val(dimension(ws)); ndrange = (size(s.u, 1), size(s.u, 2)))
+    s.phases!(s.phase, s.ω, ws.t, every * dt; ndrange = length(s.phase))
+    s.accumulate!(s.dft, s.phase, s.u; ndrange = size(s.dft))
+    return nothing
+end
+
+function result(s::FluxSpectrumDGState, ws::DGWorkspace)
+    U = reshape(Array(s.dft), length(s.ω), size(s.u)...)
+    flux = [sum(sign * s.sJ[j] * real(dot(view(U, w, :, j, b), s.mass, view(U, w, :, j, a)))
+                for (a, b, sign) in poynting_products(ws.mesh), j in axes(U, 3)) for w in axes(U, 1)]
+    λ = [si(ws.units, 2π / ω, Length()) for ω in Array(s.ω)]
+    return (; wavelength = λ, flux = flux .* flux_scale(ws.units, dimension(ws)))
 end

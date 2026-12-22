@@ -1,7 +1,7 @@
-"A 1D line with Mur ends, a pulse entering at 1 µm, an optional gold film, and a ledger of `box`."
-function open_line(box; film = true, tstop = 60e-15, boundaries = (MurBoundary(),))
+"A 1D line with Mur ends, a pulse entering at 1 µm, a 20 nm film of the medium `film` or none, and a ledger of `box`."
+function open_line(box; film = gold_drude(), tstop = 60e-15, boundaries = (MurBoundary(),))
     scene = Scene1D(length = 4e-6) do s
-        film && add!(s, Slab(gold_drude(); from = 2.0013e-6, to = 2.0213e-6))
+        film === nothing || add!(s, Slab(film; from = 2.0013e-6, to = 2.0213e-6))
     end
     model = MaxwellModel(scene; terms = (LinearMaxwell(), DispersivePoles()),
         sources = (PlaneWavePulse(wavelength = 800e-9, duration = 5e-15, position = 1e-6),), boundaries,
@@ -43,10 +43,15 @@ injected(ledger) = -sum(ledger.dissipated[end, k] for k in eachindex(ledger.term
     @test ledger_drift(ledger) < 1e-13
     @test ledger.outflow[end] > 0.9 * injected(ledger)            # most of the pulse has left again
 
+    # Critical-point poles: the ledger counts their whole work E·J as dissipated.
+    critical = open_line((0.3e-6, 3.7e-6); film = gold_cp())
+    @test ledger_drift(critical) < 1e-13
+    @test 0 < critical.dissipated[end, findfirst(==("DispersivePoles"), critical.terms)] < 0.1 * injected(critical)
+
     # In vacuum, once the pulse has left the box, it carried out exactly the energy the
     # source put in. That is the energy of the incident pulse, A²σ√π/2Z₀ per unit area for
     # ω₀σ ≫ 1, times 1 − (Δt/2)²⟨ω²⟩ because the Yee energy pairs H at t ± Δt/2.
-    vacuum_line = open_line((0.3e-6, 3.7e-6); film = false)
+    vacuum_line = open_line((0.3e-6, 3.7e-6); film = nothing)
     σ, ω₀, Δt = 5e-15 / (2 * sqrt(log(2))), 2π * c0 / 800e-9, 2e-9 / c0
     pulse_energy = σ * sqrt(π) / (2 * 376.730313412) * (1 - (Δt / 2)^2 * (ω₀^2 + 1 / (2σ^2)))
     @test injected(vacuum_line) ≈ pulse_energy rtol = 1e-6

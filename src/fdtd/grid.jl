@@ -3,6 +3,15 @@
 
 Each E site holds the volume average ⟨ε∞⟩ of the media in its box: exact for E along a
 flat interface, first order for E across an interface and at curved ones. The default.
+
+Curved metals are its weak point, with either way of averaging. A cell at the surface that
+mixes metal and vacuum across the field has a mean ε near zero at some wavelength, and it
+absorbs too much there, the more so the lower the loss of the metal. On cells of 2 nm a gold
+rod of radius 50 nm absorbs 1.4 to 5 times the exact power, depending on the wavelength between
+600 and 800 nm; a rod with ε = −1.4 + 26i, close to GdFeCo, 1.07 times. Use
+[`NodalDGTD`](@ref) with a mesh that follows the surface. On a Yee grid, build the shape from
+boxes of whole cells: for the gold rod that leaves an error of 9 % at 2 nm, which halves with
+the cell size.
 """
 struct VolumeAverage end
 

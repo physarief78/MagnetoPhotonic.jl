@@ -54,13 +54,29 @@ function smoothed_3d()
     return discretize(model, YeeFDTD(dx = 25e-9, courant = 0.95, subpixel = AnisotropicSubpixel()); backend = BACKEND, verbose = false)
 end
 
+"A gold rod under a pulse from a total-field box on a Yee grid, with CPML layers, box fluxes and a trace."
+function yee_rod()
+    scene = Scene(size = (1.2e-6, 1.0e-6)) do s
+        add!(s, Sphere(gold_cp(); center = (0.6e-6, 0.5e-6), radius = 0.08e-6))
+    end
+    model = MaxwellModel(scene; terms = (LinearMaxwell(), DispersivePoles()),
+        sources = (PlaneWavePulse(wavelength = 700e-9, duration = 4e-15, position = 0.6e-6, axis = :x, polarization = :y,
+                                  box = ((0.4e-6, 0.3e-6), (0.8e-6, 0.7e-6))),),
+        boundaries = (CPML(thickness = 0.2e-6),),
+        monitors = (scattered = FluxSpectrum(box = ((0.3e-6, 0.25e-6), (0.9e-6, 0.75e-6)), wavelengths = [700e-9],
+                                             field_domain = :scattered),
+                    absorbed = FluxSpectrum(box = ((0.45e-6, 0.35e-6), (0.75e-6, 0.65e-6)), wavelengths = [700e-9]),
+                    probe = FieldTrace(position = (0.6e-6, 0.5e-6), component = :Ey)))
+    return discretize(model, YeeFDTD(dx = 10e-9, courant = 0.99); backend = BACKEND, verbose = false)
+end
+
 "A gold square under a pulse from a total-field box, with CPML layers and a trace: every NodalDGTD term."
 function dg_square(; alpha = 0.0)
     scene = Scene(size = (2.0e-6, 1.6e-6)) do s
         add!(s, Box(gold_cp(); from = (0.9e-6, 0.7e-6), to = (1.1e-6, 0.9e-6)))
     end
     source = PlaneWavePulse(wavelength = 0.7e-6, duration = 4e-15, position = 1.0e-6, axis = :x, polarization = :y,
-                            delay = 3e-6 / MP.c₀, box = ((0.6e-6, 0.5e-6), (1.4e-6, 1.1e-6)))
+                            delay = 4.2e-6 / MP.c₀, box = ((0.6e-6, 0.5e-6), (1.4e-6, 1.1e-6)))
     return dg_workspace(scene, rectangle_mesh(size = (2.0e-6, 1.6e-6), n = (20, 16)); terms = (LinearMaxwell(), DispersivePoles()),
                         sources = (source,), boundaries = (CPML(; thickness = 0.3e-6, alpha),),
                         monitors = (p = FieldTrace(position = (1.0e-6, 0.8e-6), component = :Ey),))
@@ -83,7 +99,7 @@ function dg_box_3d(; alpha = 0.0)
         add!(s, Box(gold_cp(); from = (0.6e-6, 0.6e-6, 0.6e-6), to = (1.0e-6, 1.0e-6, 1.0e-6)))
     end
     source = PlaneWavePulse(wavelength = 0.7e-6, duration = 4e-15, position = 0.8e-6,
-                            axis = :z, polarization = :x, delay = 2.8e-6 / MP.c₀,
+                            axis = :z, polarization = :x, delay = 4.2e-6 / MP.c₀,
                             box = ((0.4e-6, 0.4e-6, 0.4e-6), (1.2e-6, 1.2e-6, 1.2e-6)))
     # This small allocation fixture has just one element across the layer.
     build() = dg_workspace(scene, box_mesh_3d(size = (L, L, L), n = (8, 8, 8)); degree = 3,
@@ -101,7 +117,7 @@ function dg_sphere_3d(; alpha = 0.0)
     end
     mesh = ball_mesh_3d(center = c, radii = (0.25e-6, 0.40e-6, 0.55e-6, 0.80e-6, 1.00e-6), subdiv = 1)
     src = PlaneWavePulse(wavelength = 0.7e-6, duration = 4e-15, position = c[3],
-                         axis = :z, polarization = :x, delay = 2.8e-6 / MP.c₀,
+                         axis = :z, polarization = :x, delay = 4.2e-6 / MP.c₀,
                          sphere = (c, 0.55e-6))
     return dg_workspace(scene, mesh; degree = 3,
                         terms = (LinearMaxwell(), DispersivePoles()),
@@ -124,9 +140,10 @@ step_allocation(ws) = minimum(_ -> @allocated(step!(ws)), 1:5)
     alpha = 0.1 * MP.c₀ / 1e-6
     # step! allocates nothing, on small and large grids, in 1D and 3D, with smoothing too,
     # and on triangles.
-    for ws in (slab_line(4e-6), slab_line(400e-6), coupled_line(), spheres_3d(1), spheres_3d(3), smoothed_3d(),
+    for ws in (slab_line(4e-6), slab_line(400e-6), coupled_line(), spheres_3d(1), spheres_3d(3), smoothed_3d(), yee_rod(),
                dg_square(), dg_rod(), dg_box_3d(), dg_sphere_3d(),
-               dg_square(; alpha), dg_box_3d(; alpha), dg_sphere_3d(; alpha))
+               dg_square(; alpha), dg_box_3d(; alpha), dg_sphere_3d(; alpha),
+               first(dg_cell()), first(dg_cavity()), first(dg_cell_3d()), first(dg_ball()))
         for _ in 1:20
             step!(ws)
         end
@@ -134,8 +151,9 @@ step_allocation(ws) = minimum(_ -> @allocated(step!(ws)), 1:5)
     end
 
     # No runtime dispatch and no possible method errors inside step!.
-    for ws in (slab_line(4e-6), coupled_line(), spheres_3d(1), smoothed_3d(), dg_square(), dg_rod(), dg_box_3d(), dg_sphere_3d(),
-               dg_square(; alpha), dg_box_3d(; alpha), dg_sphere_3d(; alpha))
+    for ws in (slab_line(4e-6), coupled_line(), spheres_3d(1), smoothed_3d(), yee_rod(), dg_square(), dg_rod(), dg_box_3d(), dg_sphere_3d(),
+               dg_square(; alpha), dg_box_3d(; alpha), dg_sphere_3d(; alpha),
+               first(dg_cell()), first(dg_cavity()), first(dg_cell_3d()), first(dg_ball()))
         @test_opt target_modules = (MagnetoPhotonic,) step!(ws)
         @test_call target_modules = (MagnetoPhotonic,) step!(ws)
     end

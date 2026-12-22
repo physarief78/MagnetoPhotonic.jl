@@ -15,6 +15,8 @@ default and validate any positive frequency shift for the intended band.
 - [ ] Measure low-frequency and grazing-incidence reflection under refinement.
   The 75° differential result was about −40 dB. Verify absolute reflection
   with calibrated 3D Si₃N₄/SiO₂ mode ports before claiming −60 dB across a band.
+  Stop 2.4 measured a 2D guide of the same materials from 1.3 to 1.7 µm: at most
+  −72 dB of the power comes back from layers of 0.32 to 1.5 µm (degree 4).
 - [ ] Recheck exterior magnetic-field errors in the sphere cluster against
   an independent converged solution. Separate geometry, propagation and
   truncation errors by varying one at a time.

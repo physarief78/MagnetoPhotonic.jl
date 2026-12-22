@@ -31,15 +31,25 @@ A target size is approximate.
 The OpenCASCADE model uses normalized lengths. The package accepts and returns
 SI coordinates. It fragments slabs, boxes, disks, spheres and axis-aligned
 cylinders together. Later shapes take precedence. A plane wave's total-field box
-or sphere creates a conformal cut. A `FieldTrace` embeds a point. These cuts
-do not enable additional types of DG sources or monitors. Keep the total-field
+or sphere creates a conformal cut, and so does the plane where a wave without a
+box enters. The surfaces of a `FluxSpectrum` (a plane, box or sphere) and the box
+or sphere of an `EnergyLedger` are cut in the same way, under the facet names
+`monitor/<name>`. A `FieldTrace` embeds a point. Keep the total-field
 boundary in vacuum, separated from curved material cells and absorbers.
+
+Along a `Periodic` axis the mesh at one end repeats the mesh at the other. A shape
+that crosses an end continues at the other end, so draw it once, for example a
+sphere centred on a corner of the cell. The box of a source or monitor must
+either stay clear of both ends or span the axis.
 
 A `SphericalPML` makes its outer sphere the mesh domain. It must fit inside the
 scene. A Cartesian layer covers both ends of each requested axis. Refinement
 checks projected vertex widths against the empirical Stop 2.2 guideline.
 The mesher makes up to six attempts, refining the layer or the curved interfaces
-when needed. The outer sphere stays faceted, because the layer hides it. Set `refine_pml = false` only for a controlled resolution study.
+when needed. A tiny change of a size can add an attempt: a 60 nm gold sphere in a
+`SphericalPML` got 32,364 or 40,333 tetrahedra when `h_max` changed in its last digit.
+Save the mesh to repeat a run exactly. The outer sphere stays faceted, because the
+layer hides it. Set `refine_pml = false` only for a controlled resolution study.
 The existing DG layer warning still applies. Fine layers on a large 3D surface
 can require many tetrahedra. Inspect the mesh before allocating device arrays.
 
@@ -65,7 +75,7 @@ in micrometres and an unnamed physical group, use
 `read_msh(path; scale = 1e-6, regions = Dict(17 => "guide"))`.
 Imported numeric IDs remain in `tags.regions`. The solver separately orders its
 medium table by name. The reserved facet names `outer`, `interface/i/j`,
-`source/i` and `pml/...` carry incidence checks. Custom facet labels remain
+`source/i`, `monitor/...` and `pml/...` carry incidence checks. Custom facet labels remain
 available in `tags.facets`. The model and `boundary` setting determine the
 physics. Higher-order file elements and mixed cell types are rejected.
 
@@ -80,6 +90,7 @@ julia --project=test/gmsh test/gmsh/energy.jl disk guide
 
 For CUDA, activate an environment with this checkout, Gmsh and CUDA. Run
 `test/gmsh/parity.jl` and set `MP_TEST_BACKEND=cuda` for
-`test/gmsh/energy.jl sphere`. The energy checks sample fields every 100
-steps. The guide checks bounded field energy because its PML has memory.
+`test/gmsh/energy.jl sphere ball` (`ball` takes about 25 minutes on an RTX 3050).
+The energy checks sample fields every 100
+steps. The guide and the ball check bounded field energy because a PML has memory.
 See [the Stop 2.2 TODO](../../TODO.md) for outstanding absorption measurements.

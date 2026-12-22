@@ -57,9 +57,10 @@ end
 # The stretching is applied inside the curl kernels of LinearMaxwell, in both half steps.
 acts_on(::CPML) = ()
 
-"The axes a CPML covers on a grid: its own list, or every bounded axis of the scene."
-covered_axes(p::CPML, grid::YeeGrid{N}) where {N} =
-    isempty(p.axes) ? [a for a in 1:N if !grid.axes[a].periodic] : p.axes
+"The axes that a CPML covers: its own list, or every axis of the scene that is not periodic."
+covered_axes(p::CPML, periodic::NTuple{N,Bool}) where {N} =
+    isempty(p.axes) ? [a for a in 1:N if !periodic[a]] : p.axes
+covered_axes(p::CPML, grid::YeeGrid{N}) where {N} = covered_axes(p, ntuple(a -> grid.axes[a].periodic, N))
 
 "Whether the coordinate x (m) along axis a lies inside a CPML layer of the model."
 function inside_cpml(model, grid, a, x)
@@ -205,7 +206,7 @@ function pml_sigma(p::CPML, x, L, units)
     return -(p.order + 1) * log(p.reflection) / (2d) * ρ^p.order
 end
 
-covered_axes(p::CPML, ::DGMesh) = isempty(p.axes) ? [1, 2] : p.axes
+covered_axes(p::CPML, m::AbstractDGMesh) = covered_axes(p, m.periodic)
 
 """
     check_layer_resolution(p::CPML, m, coords, axes_, L, units)
@@ -245,6 +246,7 @@ function validate_term(p::CPML, model, m::DGMesh)
         "NodalDGTD requires kappa_max = 1 and alpha_max = 0; set alpha for a constant shift"))
     for a in covered_axes(p, m)
         a ≤ 2 || throw(ArgumentError("a CPML along :$(AXIS_NAMES[a]) needs a scene with that axis"))
+        m.periodic[a] && throw(ArgumentError("the axis :$(AXIS_NAMES[a]) is periodic and cannot also have a CPML"))
         2p.thickness < model.scene.size[a] || throw(ArgumentError(
             "the CPML layers along :$(AXIS_NAMES[a]) ($(p.thickness) m each) do not fit in the scene"))
     end
@@ -366,10 +368,9 @@ function apply_term!(s::CPMLDGState{NodeKernels}, ws, ::RKStage, info)
 end
 
 "Whether the point lies inside a layer of the CPML of a DG model along axis `a`."
-function inside_cpml(model, ::AbstractDGMesh, a, x)
+function inside_cpml(model, m::AbstractDGMesh, a, x)
     for t in all_terms(model)
-        t isa CPML || continue
-        (isempty(t.axes) || a in t.axes) || continue
+        t isa CPML && a in covered_axes(t, m) || continue
         L = model.scene.size[a]
         (x < t.thickness || x > L - t.thickness) && return true
     end
@@ -389,13 +390,12 @@ end
 # Non-dispersive dielectrics (ε∞ > 1) are matched automatically because ε∞ divides only
 # ∇×H while coordinate stretching s_k = 1 + σ_k / (−iω) is identical for E and H.
 
-covered_axes(p::CPML, ::DGMesh3D) = isempty(p.axes) ? [1, 2, 3] : p.axes
-
 function validate_term(p::CPML, model, m::DGMesh3D)
     p.kappa_max == 1 && p.alpha_max == 0 || throw(ArgumentError(
         "NodalDGTD requires kappa_max = 1 and alpha_max = 0; set alpha for a constant shift"))
     for a in covered_axes(p, m)
         a ≤ 3 || throw(ArgumentError("a CPML along :$(AXIS_NAMES[a]) needs a scene with that axis"))
+        m.periodic[a] && throw(ArgumentError("the axis :$(AXIS_NAMES[a]) is periodic and cannot also have a CPML"))
         2p.thickness < model.scene.size[a] || throw(ArgumentError(
             "the CPML layers along :$(AXIS_NAMES[a]) ($(p.thickness) m each) do not fit in the scene"))
     end

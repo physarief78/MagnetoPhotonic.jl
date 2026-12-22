@@ -3,9 +3,8 @@
                    amplitude = 1.0, delay = 6duration, box = nothing, sphere = nothing)
 
 A Gaussian plane-wave pulse travelling towards +`axis` with E along `polarization`,
-injected through a total-field/scattered-field plane at `position` (m) on that axis: the
-grid holds the total field from the plane on and only the scattered field before it.
-The incident field is
+injected at the boundary between a total-field region, which holds the incident and the
+scattered field, and the rest, which holds only the scattered field. The incident field is
 
 ```math
 E_\mathrm{inc}(x, t) = A\, e^{-τ^2 / 2σ^2} \cos(ω_0 τ), \qquad
@@ -14,15 +13,19 @@ E_\mathrm{inc}(x, t) = A\, e^{-τ^2 / 2σ^2} \cos(ω_0 τ), \qquad
 
 with x the coordinate along `axis`, ω₀ = 2πc₀/`wavelength`, σ = `duration`/(2√ln 2)
 (`duration` is the full width at half maximum of the intensity), A = `amplitude` (V/m),
-x₀ = `position` and t₀ = `delay` (s). The plane moves to the nearest node. It spans the
-whole scene across `axis`, so the other axes of the scene must be periodic; the medium on
-both sides of the plane must be vacuum. The pulse reports the work its two corrections do
-on the field, so an [`EnergyLedger`](@ref) can follow it.
+x₀ = `position` and t₀ = `delay` (s). The pulse reports the work it does on the field, so an
+[`EnergyLedger`](@ref) can follow it. The total-field region is one of:
 
-With [`NodalDGTD`](@ref) the total field fills a `box = (from, to)` (m) or, in 3D, a
-`sphere = (center, radius)` (m): the elements whose centre lies in it. `position` then
-only fixes x₀, and the faces around the total-field region must be straight and in vacuum,
-outside any CPML or [`SphericalPML`](@ref). YeeFDTD does not take a box or sphere yet.
+- **From a plane on** (the default). The plane at `position` spans the whole scene across
+  `axis`, so the other axes of the scene must be periodic.
+- **A box** `(from, to)` (m), two opposite corners with one coordinate per axis of the scene.
+  Along a periodic axis the box may span the scene. `position` then only fixes x₀.
+- **A sphere** `(center, radius)` (m), with [`NodalDGTD`](@ref) in 3D.
+
+The boundary must lie in vacuum, outside any [`CPML`](@ref) or [`SphericalPML`](@ref). On a
+Yee grid it moves to the nearest nodes, and a box takes its incident field from a plane wave
+of the grid itself, so nothing leaks out of an empty box beyond rounding errors. On a DG
+mesh the region is the elements whose centre lies in it, and its faces must be straight.
 """
 struct PlaneWavePulse <: AbstractTerm
     wavelength::Float64
@@ -68,13 +71,10 @@ boundary_node(p::PlaneWavePulse, grid::YeeGrid) = nearest_node(grid.axes[p.axis]
 
 function validate_term(p::PlaneWavePulse, model, grid::YeeGrid{N}) where {N}
     scene, a = model.scene, p.axis
-    p.box === nothing || throw(ArgumentError("YeeFDTD does not take a PlaneWavePulse box yet; leave box = nothing"))
-    p.sphere === nothing || throw(ArgumentError("YeeFDTD does not take a PlaneWavePulse sphere; leave sphere = nothing"))
+    p.sphere === nothing || throw(ArgumentError("YeeFDTD does not take a PlaneWavePulse sphere; use box = (from, to)"))
+    p.box === nothing || return validate_total_field_box(p, model, grid)
     a ≤ N || throw(ArgumentError("a PlaneWavePulse along :$(AXIS_NAMES[a]) needs a scene with that axis"))
-    for b in 1:N
-        b == a || grid.axes[b].periodic || throw(ArgumentError(
-            "a PlaneWavePulse along :$(AXIS_NAMES[a]) needs periodic boundaries along :$(AXIS_NAMES[b]); add Periodic(:$(AXIS_NAMES[b]))"))
-    end
+    check_unbounded(p, periodic_axes(grid))
     inside_cpml(model, grid, a, p.position) && throw(ArgumentError(
         "PlaneWavePulse at $(AXIS_NAMES[a]) = $(p.position) m lies inside a CPML layer; move it out"))
     ax = grid.axes[a]
@@ -89,6 +89,14 @@ function validate_term(p::PlaneWavePulse, model, grid::YeeGrid{N}) where {N}
             "PlaneWavePulse at $(AXIS_NAMES[a]) = $(p.position) m must sit in vacuum; move it away from the $m"))
     end
     return nothing
+end
+
+"A pulse that enters at a plane fills the scene across its axis: the other axes must be periodic."
+function check_unbounded(p::PlaneWavePulse, periodic)
+    for b in eachindex(periodic)
+        b == p.axis || periodic[b] || throw(ArgumentError(
+            "a PlaneWavePulse along :$(AXIS_NAMES[p.axis]) needs periodic boundaries along :$(AXIS_NAMES[b]); add Periodic(:$(AXIS_NAMES[b])) or give box = (from, to)"))
+    end
 end
 
 struct PlaneWavePulseState{T,A,Acc,K,KW}
@@ -117,6 +125,7 @@ levi_civita(i, j, k) = (i, j, k) in ((1, 2, 3), (2, 3, 1), (3, 1, 2)) ? 1 :
                        (i, j, k) in ((3, 2, 1), (1, 3, 2), (2, 1, 3)) ? -1 : 0
 
 function instantiate_term(p::PlaneWavePulse, grid::YeeGrid, ctx)
+    p.box === nothing || return instantiate_total_field_box(p, grid, ctx)
     u, a, e = ctx.units, p.axis, p.polarization
     h = 6 - a - e
     ax = grid.axes[a]
@@ -208,20 +217,67 @@ function term_energetics(s::PlaneWavePulseState, ws, box)
 end
 
 # =======================================================================================
-# Nodal DGTD: a total-field box. The flux at a face between a total-field element and a
-# scattered-field one uses the stored exterior value, so the term adds the flux of the
-# incident field, lifted into each element: +U_inc on the total-field side (its exterior
-# lacks the incident field) and −U_inc on the scattered-field side.
+# Nodal DGTD: the total-field elements are those whose centre lies in the box or the sphere,
+# or beyond the plane. The flux at a face between a total-field element and a scattered-field
+# one uses the stored exterior value, so the term adds the flux of the incident field, lifted
+# into each element: +U_inc on the total-field side (its exterior lacks the incident field)
+# and −U_inc on the scattered-field side.
 
-function validate_term(p::PlaneWavePulse, model, m::DGMesh)
-    p.sphere === nothing || throw(ArgumentError("PlaneWavePulse sphere is 3D only; use box on 2D triangles"))
-    p.box === nothing && throw(ArgumentError("with NodalDGTD a PlaneWavePulse needs a total-field box = (from, to)"))
-    p.axis ≤ 2 || throw(ArgumentError("a PlaneWavePulse along :$(AXIS_NAMES[p.axis]) needs a scene with that axis"))
-    p.polarization ≤ 2 || throw(ArgumentError(
+function validate_term(p::PlaneWavePulse, model, m::AbstractDGMesh{D}) where {D}
+    p.axis ≤ D || throw(ArgumentError("a PlaneWavePulse along :$(AXIS_NAMES[p.axis]) needs a scene with that axis"))
+    D == 3 || p.polarization ≤ 2 || throw(ArgumentError(
         "NodalDGTD in 2D holds Eˣ, Eʸ and Hᶻ: polarize the PlaneWavePulse in the plane"))
-    all(length(c) == 2 for c in p.box) || throw(ArgumentError("the box of a PlaneWavePulse in 2D has two coordinates per corner"))
+    D == 3 || p.sphere === nothing || throw(ArgumentError("PlaneWavePulse sphere is 3D only; use box on 2D triangles"))
+    if p.box !== nothing
+        all(length(c) == D for c in p.box) || throw(ArgumentError(
+            "the corners of the total-field box of a PlaneWavePulse in a $(D)D scene need $D coordinates each"))
+    elseif p.sphere === nothing
+        check_unbounded(p, m.periodic)
+        m.periodic[p.axis] && throw(ArgumentError(
+            "the PlaneWavePulse travels along the periodic axis :$(AXIS_NAMES[p.axis]); end that axis with a CPML or give box = (from, to)"))
+    end
     return nothing
 end
+
+"Which elements hold the total field of a pulse."
+function total_field_elements(p::PlaneWavePulse, m::AbstractDGMesh, units)
+    p.box === nothing || return inside_box(m, units, p.box)
+    p.sphere === nothing || return inside_sphere(m, units, p.sphere)
+    x₀ = internal(units, p.position, Length())
+    return [element_centre(m, k)[p.axis] > x₀ for k in 1:nelements(m)]
+end
+
+"""
+    total_field_sides(p, m, k, inside, ctx) -> Vector{Int8}
+
+For each face of element k: +1 (−1) where the total field ends, seen from the total-field
+(scattered-field) side, and 0 elsewhere. `inside` marks the total-field elements.
+"""
+function total_field_sides(p::PlaneWavePulse, m::AbstractDGMesh{D}, k, inside, ctx) where {D}
+    sides = zeros(Int8, D + 1)
+    for f in 1:D+1
+        k2 = neighbour(m, k, f)
+        k2 > 0 && inside[k] != inside[k2] || continue
+        for kk in (k, k2)
+            md = m.media[m.medium[kk]]
+            is_vacuum(md) || throw(ArgumentError(
+                "the boundary of the total field of the PlaneWavePulse crosses the $md; it must lie in vacuum"))
+            m.curved_id[kk] == 0 || throw(ArgumentError(
+                "the boundary of the total field of the PlaneWavePulse touches a curved element; move it away"))
+        end
+        for n in @view m.ref.face_nodes[:, f]
+            inside_layer(ctx.model, m, map(x -> si(ctx.units, x[n, k], Length()), coordinates(m))) && throw(ArgumentError(
+                "the boundary of the total field of the PlaneWavePulse reaches into an absorbing layer; move it out"))
+        end
+        sides[f] = inside[k] ? 1 : -1
+    end
+    return sides
+end
+
+"Check the start of a pulse that enters a DG mesh through faces at the coordinates x along its axis."
+warn_early_pulse(p::PlaneWavePulse, x, u) =
+    warn_early_pulse((internal(u, p.delay, Time()) + minimum(x) - internal(u, p.position, Length())) /
+                     (internal(u, p.duration, Time()) / (2 * sqrt(log(2)))))
 
 struct PlaneWavePulseDGState{L,T,I,Ib,Fa,F,M,K}
     layout::L
@@ -243,29 +299,12 @@ end
 
 function instantiate_term(p::PlaneWavePulse, m::DGMesh, ctx)
     T, backend, u = field_type(ctx.precision), ctx.backend, ctx.units
-    ref, Np, Nfp = m.ref, nnodes(m), nface_nodes(m.ref)
+    ref, Nfp = m.ref, nface_nodes(m.ref)
     npad = m.npad
-    lo, hi = (internal.(Ref(u), c, Ref(Length())) for c in p.box)
-    inside = [lo[1] < sum(m.x[:, k]) / Np < hi[1] && lo[2] < sum(m.y[:, k]) / Np < hi[2] for k in 1:nelements(m)]
+    inside = total_field_elements(p, m, u)
     elements, side, face, coordinate = Int32[], Int8[], Float64[], Float64[]
     for k in 1:nelements(m)
-        sides = zeros(Int8, 3)
-        for f in 1:3
-            e = m.exterior[(f-1)*Nfp+1, k]
-            e ≤ 0 && continue
-            k2 = (e - 1) ÷ (3npad) + 1
-            inside[k] == inside[k2] && continue
-            for kk in (k, k2)
-                md = m.media[m.medium[kk]]
-                is_vacuum(md) || throw(ArgumentError("the total-field box of the PlaneWavePulse crosses the $md; it must lie in vacuum"))
-                m.curved_id[kk] == 0 || throw(ArgumentError("the total-field box of the PlaneWavePulse touches a curved triangle; make it larger or smaller"))
-            end
-            for n in ref.face_nodes[:, f], a in 1:2
-                inside_cpml(ctx.model, m, a, si(u, (a == 1 ? m.x : m.y)[n, k], Length())) &&
-                    throw(ArgumentError("the total-field box of the PlaneWavePulse reaches into the CPML"))
-            end
-            sides[f] = inside[k] ? 1 : -1
-        end
+        sides = total_field_sides(p, m, k, inside, ctx)
         any(!iszero, sides) || continue
         push!(elements, k)
         append!(side, sides)
@@ -276,7 +315,8 @@ function instantiate_term(p::PlaneWavePulse, m::DGMesh, ctx)
             append!(coordinate, (p.axis == 1 ? m.x : m.y)[ref.face_nodes[:, f], k])
         end
     end
-    isempty(elements) && throw(ArgumentError("the total-field box of the PlaneWavePulse holds no element, or all of them"))
+    isempty(elements) && throw(ArgumentError("the total-field region of the PlaneWavePulse holds no element, or all of them"))
+    warn_early_pulse(p, reshape(coordinate, Nfp, 3, :)[:, reshape(side, 3, :) .!= 0], u)
     ne = length(elements)
     layout = dg_layout(backend)
     slot = zeros(Int32, nelements(m))
@@ -289,6 +329,12 @@ function instantiate_term(p::PlaneWavePulse, m::DGMesh, ctx)
                                  internal(u, p.delay, Time()), dg_incident_flux!(backend))
 end
 
+"E_inc at the coordinate x along the axis of the pulse at the time t."
+@inline function incident_pulse(x, A, x0, ω₀, σ, t₀, t)
+    τ = t - t₀ - (x - x0)
+    return A * exp(-τ^2 / (2σ^2)) * cos(ω₀ * τ)
+end
+
 """
     incident_correction(side, nx, ny, fscale, x, polarization, sign_H, A, x0, ω₀, σ, t₀, t) -> c
 
@@ -296,8 +342,7 @@ The upwind correction (times sJ/J) of the jump ±U_inc at a face node at the coo
 along the axis, at the time t: the pulse E_inc = A e^{−τ²/2σ²} cos(ω₀τ), τ = t − t₀ − (x − x₀).
 """
 @inline function incident_correction(side, nx, ny, fscale, x, polarization, sign_H, A, x0, ω₀, σ, t₀, t)
-    τ = t - t₀ - (x - x0)
-    E = oftype(nx, side * A * exp(-τ^2 / (2σ^2)) * cos(ω₀ * τ))
+    E = oftype(nx, side * incident_pulse(x, A, x0, ω₀, σ, t₀, t))
     Ex, Ey = polarization == 1 ? (E, zero(E)) : (zero(E), E)
     half = one(E) / 2                        # upwind_weights(1, 1): both sides are vacuum
     return fscale * upwind_correction(nx, ny, Ex, Ey, sign_H * E, half, half)
@@ -320,7 +365,8 @@ struct IncidentLocal{T,I,Ib,Fa,F,M}
 end
 Adapt.@adapt_structure IncidentLocal
 
-dg_local(s::PlaneWavePulseDGState{ElementKernels}) =
+dg_local(s::PlaneWavePulseDGState{ElementKernels}) = incident_view(s)
+incident_view(s::PlaneWavePulseDGState) =
     IncidentLocal(s.slot, s.side, s.face, s.coordinate, s.lift, s.polarization, s.sign_H, s.A, s.x0, s.ω₀, s.σ, s.t₀)
 
 @inline function local_rates!(v::IncidentLocal, fx, fy, fH, q, k, ie, a, b, dt, t, ::Val{NP}) where {NP}
@@ -376,15 +422,7 @@ function apply_term!(s::PlaneWavePulseDGState{NodeKernels}, ws, ::RKStage, info)
     return nothing
 end
 
-# 3D Nodal DGTD: total-field box or total-field sphere on tetrahedra.
-
-function validate_term(p::PlaneWavePulse, model, m::DGMesh3D)
-    p.box === nothing && p.sphere === nothing &&
-        throw(ArgumentError("with 3D NodalDGTD a PlaneWavePulse needs a total-field box = (from, to) or sphere = (center, radius)"))
-    p.box !== nothing && (all(length(c) == 3 for c in p.box) ||
-        throw(ArgumentError("the box of a PlaneWavePulse in 3D has three coordinates per corner")))
-    return nothing
-end
+# 3D Nodal DGTD: the same on tetrahedra.
 
 struct PlaneWavePulseDG3DState{L,S,T,I,Ib,Fa,F,M,K}
     layout::L
@@ -414,46 +452,13 @@ set_starts_stage!(s::PlaneWavePulseDG3DState, flag::Bool) = (s.starts_stage[] = 
 
 function instantiate_term(p::PlaneWavePulse, m::DGMesh3D, ctx)
     T, backend, u = field_type(ctx.precision), ctx.backend, ctx.units
-    ref, Np, Nfp = m.ref, nnodes(m), nface_nodes(m.ref)
+    ref, Nfp = m.ref, nface_nodes(m.ref)
     npad = m.npad
-    inside = if p.box !== nothing
-        lo = (internal(u, p.box[1][1], Length()), internal(u, p.box[1][2], Length()), internal(u, p.box[1][3], Length()))
-        hi = (internal(u, p.box[2][1], Length()), internal(u, p.box[2][2], Length()), internal(u, p.box[2][3], Length()))
-        [lo[1] < sum(@view(m.x[:, k])) / Np < hi[1] &&
-         lo[2] < sum(@view(m.y[:, k])) / Np < hi[2] &&
-         lo[3] < sum(@view(m.z[:, k])) / Np < hi[3] for k in 1:nelements(m)]
-    else
-        c, R = p.sphere
-        cx, cy, cz = internal(u, c[1], Length()), internal(u, c[2], Length()), internal(u, c[3], Length())
-        R2 = internal(u, R, Length())^2
-        [(sum(@view(m.x[:, k])) / Np - cx)^2 +
-         (sum(@view(m.y[:, k])) / Np - cy)^2 +
-         (sum(@view(m.z[:, k])) / Np - cz)^2 < R2 for k in 1:nelements(m)]
-    end
+    inside = total_field_elements(p, m, u)
     coord_arr = p.axis == 1 ? m.x : p.axis == 2 ? m.y : m.z
     elements, side, face, coordinate = Int32[], Int8[], Float64[], Float64[]
     for k in 1:nelements(m)
-        sides = zeros(Int8, 4)
-        for f in 1:4
-            e = m.exterior[(f - 1) * Nfp + 1, k]
-            e ≤ 0 && continue
-            k2 = (e - 1) ÷ (6npad) + 1
-            inside[k] == inside[k2] && continue
-            for kk in (k, k2)
-                md = m.media[m.medium[kk]]
-                is_vacuum(md) || throw(ArgumentError(
-                    "the total-field boundary of the PlaneWavePulse crosses the $md; it must lie in vacuum"))
-                m.curved_id[kk] == 0 || throw(ArgumentError(
-                    "the total-field boundary of the PlaneWavePulse touches a curved tetrahedron; adjust its size"))
-            end
-            for n in @view(ref.face_nodes[:, f])
-                xs, ys, zs = si(u, m.x[n, k], Length()), si(u, m.y[n, k], Length()), si(u, m.z[n, k], Length())
-                (inside_cpml(ctx.model, m, 1, xs) || inside_cpml(ctx.model, m, 2, ys) ||
-                 inside_cpml(ctx.model, m, 3, zs) || inside_spherical_pml(ctx.model, xs, ys, zs)) &&
-                    throw(ArgumentError("the total-field boundary of the PlaneWavePulse reaches into a PML"))
-            end
-            sides[f] = inside[k] ? 1 : -1
-        end
+        sides = total_field_sides(p, m, k, inside, ctx)
         any(!iszero, sides) || continue
         push!(elements, Int32(k))
         append!(side, sides)
@@ -464,7 +469,8 @@ function instantiate_term(p::PlaneWavePulse, m::DGMesh3D, ctx)
             append!(coordinate, @view(coord_arr[ref.face_nodes[:, f], k]))
         end
     end
-    isempty(elements) && throw(ArgumentError("the total-field region of the PlaneWavePulse holds no tetrahedron, or all of them"))
+    isempty(elements) && throw(ArgumentError("the total-field region of the PlaneWavePulse holds no element, or all of them"))
+    warn_early_pulse(p, reshape(coordinate, Nfp, 4, :)[:, reshape(side, 4, :) .!= 0], u)
     ne = length(elements)
     slot = zeros(Int32, nelements(m))
     for (e, k) in enumerate(elements)
@@ -486,8 +492,7 @@ function instantiate_term(p::PlaneWavePulse, m::DGMesh3D, ctx)
 end
 
 @inline function incident_flux_3d(side, nx, ny, nz, fscale, x, e_axis, h_axis, sign_H, A, x0, ω₀, σ, t₀, t)
-    τ = t - t₀ - (x - x0)
-    E = oftype(nx, side * A * exp(-τ^2 / (2σ^2)) * cos(ω₀ * τ))
+    E = oftype(nx, side * incident_pulse(x, A, x0, ω₀, σ, t₀, t))
     H = sign_H * E
     z = zero(E)
     dE1 = e_axis == 1 ? E : z
@@ -516,7 +521,8 @@ struct IncidentLocal3D{T,I,Ib,Fa,F,M}
 end
 Adapt.@adapt_structure IncidentLocal3D
 
-dg_local(s::PlaneWavePulseDG3DState{ElementKernels}) =
+dg_local(s::PlaneWavePulseDG3DState{ElementKernels}) = incident_view(s)
+incident_view(s::PlaneWavePulseDG3DState) =
     IncidentLocal3D(s.slot, s.side, s.face, s.coordinate, s.lift, s.e_axis, s.h_axis, s.sign_H, s.A, s.x0, s.ω₀, s.σ, s.t₀)
 
 @inline function local_rates_3d!(v::IncidentLocal3D, f1, f2, f3, f4, f5, f6, q, k, ie, a, b, dt, t, ::Val{NP}) where {NP}
@@ -605,3 +611,29 @@ function apply_term!(s::PlaneWavePulseDG3DState{NodeKernels}, ws, ::RKStage, inf
            ndrange = Np * NB * cld(ne, NB))
     return nothing
 end
+
+"""
+    incident_jump(v, k, f, l, t) -> NTuple{6}
+
+What a pulse adds to the jump of the six field components at node l of face f of element k:
+±U_inc on the boundary of its total field, zero elsewhere.
+"""
+@inline function incident_jump(v::Union{IncidentLocal,IncidentLocal3D}, k, f, l, t)
+    z = zero(v.sign_H)
+    @inbounds begin
+        e = Int(v.slot[k])
+        (e == 0 || v.side[f, e] == 0) && return (z, z, z, z, z, z)
+        E = oftype(z, v.side[f, e] * incident_pulse(v.coordinate[l, f, e], v.A, v.x0, v.ω₀, v.σ, v.t₀, t))
+    end
+    e_axis, h_axis = field_axes(v)
+    at(value, a, b) = ifelse(a == b, value, z)
+    H = v.sign_H * E
+    return (at(E, e_axis, 1), at(E, e_axis, 2), at(E, e_axis, 3), at(H, h_axis, 1), at(H, h_axis, 2), at(H, h_axis, 3))
+end
+@inline field_axes(v::IncidentLocal) = (v.polarization, 3)
+@inline field_axes(v::IncidentLocal3D) = (v.e_axis, v.h_axis)
+
+"The sum of `incident_jump` over the pulses of a model, as numbers of type T."
+@inline incident_jumps(::Tuple{}, k, f, l, t, ::Type{T}) where {T} = (z = zero(T); (z, z, z, z, z, z))
+@inline incident_jumps(v::Tuple, k, f, l, t, ::Type{T}) where {T} =
+    incident_jump(first(v), k, f, l, t) .+ incident_jumps(Base.tail(v), k, f, l, t, T)

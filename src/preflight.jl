@@ -27,7 +27,7 @@ function array_bytes(state)
     total = 0
     for f in fieldnames(typeof(state))
         x = getfield(state, f)
-        x isa Union{AbstractArray,Tuple} && (total += array_bytes(x))
+        x isa Union{AbstractArray,Tuple,FaceSet,ElementMass,PowerIntegral} && (total += array_bytes(x))
     end
     return total
 end
@@ -71,14 +71,10 @@ function describe(s::LinearMaxwellState)
 end
 
 function describe_monitor(name, m::FluxSpectrum)
-    return "$name: FluxSpectrum of the $(m.field_domain) field through $(AXIS_NAMES[m.axis]) = " *
-           "$(format_length(m.position)), $(length(m.wavelengths)) wavelengths"
+    return "$name: FluxSpectrum of the $(m.field_domain) field $(m.position === nothing ? "out of" : "through") $(flux_surface(m)), " *
+           "$(length(m.wavelengths)) wavelengths"
 end
-function describe_monitor(name, m::EnergyLedger)
-    m.box === nothing && return "$name: EnergyLedger of the whole scene every $(m.every) steps"
-    corners = join(("$(AXIS_NAMES[a]) $(format_length(m.box[1][a]))–$(format_length(m.box[2][a]))" for a in eachindex(m.box[1])), ", ")
-    return "$name: EnergyLedger of the box $corners every $(m.every) steps"
-end
+describe_monitor(name, m::EnergyLedger) = "$name: EnergyLedger of $(describe_region(m)) every $(m.every) steps"
 describe_monitor(name, m::FieldTrace) = "$name: FieldTrace of $(m.field)$(AXIS_NAMES[m.component])"
 describe_monitor(name, m) = "$name: $(nameof(typeof(m)))"
 
@@ -155,8 +151,10 @@ function preflight(io::IO, ws::DGWorkspace, settings::NodalDGTD, free = nothing)
             ", limited by ", limits.reason, ", Maxwell estimate ", format_time(si(u, m.dt_limit, Time())),
             "), ", length(rk_method(ws).A), "-stage low-storage Runge–Kutta")
     nabs, npec = count(<(0), m.exterior), count(==(0), m.exterior)
-    println(io, "  boundary  outer faces ", nabs == 0 ? "perfect electric conductor" :
-                npec == 0 ? "absorbing (zero field outside)" : "absorbing behind the layers, conductor elsewhere")
+    joined = join((AXIS_NAMES[a] for a in eachindex(m.periodic) if m.periodic[a]), ", ")
+    println(io, "  boundary  ", isempty(joined) ? "" : "periodic along $joined; ", "outer faces ",
+            nabs == npec == 0 ? "none" : nabs == 0 ? "perfect electric conductor" :
+            npec == 0 ? "absorbing (zero field outside)" : "absorbing behind the layers, conductor elsewhere")
     counts = [count(==(i), m.medium) for i in eachindex(m.media)]
     media = join(("$(md.name): ε∞ $(md.eps_inf), $(length(md.poles)) pole$(length(md.poles) == 1 ? "" : "s"), $(n) $(noun)"
                   for (md, n) in zip(m.media, counts)), "; ")

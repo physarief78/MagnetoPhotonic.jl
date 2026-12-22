@@ -60,12 +60,13 @@ function generate(model, options, degree, save)
                 "Mesh.ElementOrder" => 1, "Mesh.RecombineAll" => 0,
                 "Mesh.MshFileVersion" => 4.1, "Mesh.SaveAll" => 0,
                 "Mesh.ScalingFactor" => scale, "General.NumThreads" => 1]
+    scene = MP.with_images(model.scene, MP.periodic_axes(model, Val(D)))
     return with_model(settings) do
         layers, walls = geometry(model, scale, hi / scale, options, degree)
         for attempt in 1:attempts
             grid.generate(D)
             mesh = extract(Val(D), scale, Dict{Int,String}())
-            region = mismatched_region(model.scene, mesh)
+            region = mismatched_region(scene, mesh)
             ratio = isempty(layers) ? 0.0 : layer_ratio(model, mesh, degree)
             thin = ratio > 1 + 1e-10
             if isnothing(region) && !thin

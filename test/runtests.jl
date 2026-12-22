@@ -4,10 +4,12 @@ using Test
 const MP = MagnetoPhotonic
 
 include("reference/slab_rt.jl")
+include("reference/cylinder.jl")
 include("setup.jl")
 include("toy_electron_heat.jl")
 include("dg_meshes.jl")
 include("dg_meshes3d.jl")
+include("dg_models.jl")
 
 @testset "MagnetoPhotonic v1" begin
     include("units.jl")
@@ -21,10 +23,12 @@ include("dg_meshes3d.jl")
     include("cpml.jl")          # check 1.1-E: absorbing layers
     include("open_ledger.jl")   # check 1.1-F: energy ledgers of boxes in open domains
     include("subpixel.jl")      # check 1.2-A: anisotropic subpixel smoothing
+    include("total_field_box.jl")   # checks 2.4-A to 2.4-C: total-field box and box flux on the Yee grid
     include("precision.jl")     # check 5: mixed precision
     include("unitful.jl")       # check 6: Unitful inputs
     include("dgtd.jl")          # checks 2.1-A to 2.1-G: nodal DGTD on triangles
     include("dgtd3d.jl")        # checks 2.2-A to 2.2-G: nodal DGTD on tetrahedra
+    include("dg_monitors.jl")   # checks 2.4-D to 2.4-H: periodic axes, fluxes, dipoles and ledgers on DG meshes
     include("dg_safety.jl")
     include("dg_cfs.jl")
     include("dg_cfs_bias.jl")

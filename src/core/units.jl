@@ -80,6 +80,9 @@ Convert the internal value `x` to SI units.
 """
 si(u::OpticalUnits, x, d::Dimension) = x * unit_scale(u, d)
 
+"The coordinates (m) of a point given as numbers or lengths, one per axis; a bare number in 1D."
+point_si(r) = Float64[to_si(x, Length()) for x in (r isa Tuple || r isa AbstractVector ? r : (r,))]
+
 """
     to_si(x, dimension)
 

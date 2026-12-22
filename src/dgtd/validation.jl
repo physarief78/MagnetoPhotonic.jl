@@ -85,12 +85,16 @@ function check_unresolved_region(scene::Scene{N}, shape, id, points, cells, medi
     return nothing
 end
 
+"The sorted vertices of a face, its key in the tables of faces."
+face_key(v::NTuple{2,Int}) = minmax(v...)
+face_key(v::NTuple{3,Int}) = sorted3(v...)
+
 # Check the incidence of imported facets before trusting labels. Other names
 # are user-defined and can denote either internal or external faces.
 function check_facet_tags(tags::MeshTags, owners)
     for (name, facets) in tags.facets
         for vertices in facets
-            key = length(vertices) == 2 ? minmax(vertices...) : sorted3(vertices...)
+            key = face_key(vertices)
             inc = get(owners, key, nothing)
             isnothing(inc) && throw(ArgumentError("facet $key in $name has no adjacent element"))
             if name == "outer"
@@ -100,7 +104,7 @@ function check_facet_tags(tags::MeshTags, owners)
                 a, b = minmax(tags.regions[inc[1][1]], tags.regions[inc[2][1]])
                 name == "interface/$a/$b" && a != b || throw(ArgumentError(
                     "facet $key tagged $name separates physical regions $a and $b"))
-            elseif startswith(name, "source/") || startswith(name, "pml/")
+            elseif any(kind -> startswith(name, kind), ("source/", "monitor/", "pml/"))
                 length(inc) == 2 || throw(ArgumentError("cut $name lies on an exterior face"))
             end
         end

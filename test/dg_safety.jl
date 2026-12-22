@@ -30,6 +30,14 @@
         disk = Scene(size = (L, L))
         add!(disk, Sphere(glass; center = (0.31L, 0.14L), radius = 2e-9))
         @test_throws ArgumentError dg_workspace(disk, tri)
+        # A quarter circle that leaves its element: the arc starts outside the side of triangle 2.
+        corner = Scene(size = (L, 2L))
+        add!(corner, Sphere(glass; center = (0., 0.), radius = 0.88L))
+        bent = TriangleMesh([(0., 0.), (0.88L, 0.), (0., 0.88L), (L, 0.), (L, 2L), (0.5L, 2L), (0., 2L)],
+                            [(1, 2, 3), (2, 6, 3), (2, 4, 5), (2, 5, 6), (3, 6, 7)])
+        for degree in (2, 3)                     # found at a face point and inside the element
+            @test_throws "ArgumentError: curved triangle 2 is inverted" dg_workspace(corner, bent; degree)
+        end
     end
     @testset "invalid inputs and missing terms" begin
         if isnothing(Base.get_extension(MP, :MagnetoPhotonicGmshExt))

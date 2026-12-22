@@ -64,7 +64,8 @@ The 3D tetrahedral mesh of a [`NodalDGTD`](@ref) workspace in internal units:
 - `size` (K): inscribed radius (for curved elements, min_q J_q / Σ_f max_q sJ_{f,q});
 - `dt_limit`: the estimated Maxwell time step on this mesh, which
   [`discretize`](@ref) measures ([`stable_time_step`](@ref)); `dt`, the time step used.
-  [`dg_mesh`](@ref) leaves both at 0.
+  [`dg_mesh`](@ref) leaves both at 0;
+- `periodic`: the periodic axes, whose two ends `exterior` joins.
 """
 struct DGMesh3D <: AbstractDGMesh{3}
     ref::ReferenceTetrahedron
@@ -88,12 +89,13 @@ struct DGMesh3D <: AbstractDGMesh{3}
     size::Vector{Float64}
     dt_limit::Float64
     dt::Float64
+    periodic::NTuple{3,Bool}
 end
 
 "The same mesh with the measured limit `dt_limit` and the time step `dt` set."
 with_time_step(m::DGMesh3D, dt_limit, dt) =
     DGMesh3D(m.ref, m.mesh, m.npad, m.x, m.y, m.z, m.medium, m.media, m.exterior, m.vol, m.J, m.face_n,
-             m.fscale, m.curved, m.curved_id, m.invJq, m.nq, m.sJq, m.size, Float64(dt_limit), Float64(dt))
+             m.fscale, m.curved, m.curved_id, m.invJq, m.nq, m.sJq, m.size, Float64(dt_limit), Float64(dt), m.periodic)
 
 nelements(m::DGMesh3D) = size(m.x, 2)
 nnodes(m::DGMesh3D) = size(m.x, 1)
@@ -125,12 +127,13 @@ end
 end
 
 """
-    curved_surfaces_3d(scene, mesh, owners, element_medium) -> (edges, faces, surfaces)
+    curved_surfaces_3d(scene, mesh, owners, element_medium, joined) -> (edges, faces, surfaces)
 
 Identify faces and edges on spheres or cylindrical walls that sit on a material
-interface or on the outer boundary of `mesh`.
+interface or on the outer boundary of `mesh`, leaving out the faces `joined` across a
+periodic axis.
 """
-function curved_surfaces_3d(scene::Scene{3}, mesh::TetrahedronMesh, owners, element_medium)
+function curved_surfaces_3d(scene::Scene{3}, mesh::TetrahedronMesh, owners, element_medium, joined)
     surfaces = Tuple{NTuple{3,Float64},Float64,Int}[]
     for s in scene.shapes
         s isa Sphere && push!(surfaces, (s.center, s.radius, 0))
@@ -145,7 +148,7 @@ function curved_surfaces_3d(scene::Scene{3}, mesh::TetrahedronMesh, owners, elem
     end
     for (fkey, inc) in owners
         interface = length(inc) == 1 || element_medium[inc[1][1]] != element_medium[inc[2][1]]
-        interface || continue
+        interface && !(fkey in joined) || continue
         a, b, c = mesh.points[fkey[1]], mesh.points[fkey[2]], mesh.points[fkey[3]]
         for (sid, sph) in enumerate(surfaces)
             axis = sph[3]
@@ -307,15 +310,17 @@ function check_conforming_3d(mesh::TetrahedronMesh, owners)
 end
 
 """
-    dg_mesh(scene::Scene{3}, settings::NodalDGTD{TetrahedronMesh}, units; pad = false) -> DGMesh3D
+    dg_mesh(scene::Scene{3}, settings::NodalDGTD{TetrahedronMesh}, units;
+            pad = false, periodic = (false, false, false)) -> DGMesh3D
 
 Build the 3D tetrahedral mesh in internal units: curve sphere surfaces, check conformity
-and media, match neighbour face nodes, and precompute straight and curved WADG geometric
-factors. The time step is set later by [`discretize`](@ref), which measures it on the
+and media, match neighbour face nodes (across the `periodic` axes too), and precompute
+straight and curved WADG geometric factors. The time step is set later by [`discretize`](@ref), which measures it on the
 assembled operator.
 """
 function dg_mesh(scene::Scene{3}, settings::NodalDGTD{TetrahedronMesh}, units::OpticalUnits;
-                 pad::Bool = false)
+                 pad::Bool = false, periodic::NTuple{3,Bool} = (false, false, false))
+    scene = with_images(scene, periodic)
     mesh, ref = settings.mesh, ReferenceTetrahedron(settings.degree)
     K, Np, Nfp = length(mesh.tetrahedra), nnodes(ref), nface_nodes(ref)
     npad = pad ? padded_nodes(Np) : Np
@@ -337,6 +342,8 @@ function dg_mesh(scene::Scene{3}, settings::NodalDGTD{TetrahedronMesh}, units::O
     end
     check_face_sides(mesh.points, mesh.tetrahedra, owners)
     check_conforming_3d(mesh, owners)
+    wrapped = periodic_faces(mesh.points, owners, L, periodic)
+    joined = Set(face for (low, high, _) in wrapped for face in (low, high))
 
     # Media from straight centroid; verified below at all volume quadrature points.
     names = Dict{String,Medium}()
@@ -349,7 +356,7 @@ function dg_mesh(scene::Scene{3}, settings::NodalDGTD{TetrahedronMesh}, units::O
     media = sort!(collect(values(names)); by = m -> m.name)
     medium = [findfirst(==(m), media) for m in element_medium]
 
-    surf_edges, surf_faces, surfaces = curved_surfaces_3d(scene, mesh, owners, element_medium)
+    surf_edges, surf_faces, surfaces = curved_surfaces_3d(scene, mesh, owners, element_medium, joined)
     x_si, y_si, z_si, is_curved = element_nodes_3d(ref, mesh, surf_edges, surf_faces, surfaces)
     inv_L0 = 1.0 / unit_scale(units, Length())
     x, y, z = x_si .* inv_L0, y_si .* inv_L0, z_si .* inv_L0
@@ -375,6 +382,18 @@ function dg_mesh(scene::Scene{3}, settings::NodalDGTD{TetrahedronMesh}, units::O
                 error("the nodes of the face shared by tetrahedra $k1 and $k2 do not match")
             exterior[(f1 - 1) * Nfp + c1[m], k1] = 6npad * (k2 - 1) + n2
             exterior[(f2 - 1) * Nfp + c2[m], k2] = 6npad * (k1 - 1) + n1
+        end
+    end
+    for (low, high, a) in wrapped                    # by position: the vertices differ
+        (k1, f1), (k2, f2) = only(owners[low]), only(owners[high])
+        shift = Base.setindex((0.0, 0.0, 0.0), L[a] * inv_L0, a)
+        for i in 1:Nfp
+            n1 = ref.face_nodes[i, f1]
+            p = (x[n1, k1], y[n1, k1], z[n1, k1]) .+ shift
+            d, j = findmin(n -> maximum(abs, (x[n, k2], y[n, k2], z[n, k2]) .- p), ref.face_nodes[:, f2])
+            d < tol || error("the nodes of the face shared by tetrahedra $k1 and $k2 do not match")
+            exterior[(f1 - 1) * Nfp + i, k1] = 6npad * (k2 - 1) + ref.face_nodes[j, f2]
+            exterior[(f2 - 1) * Nfp + j, k2] = 6npad * (k1 - 1) + n1
         end
     end
 
@@ -460,7 +479,8 @@ function dg_mesh(scene::Scene{3}, settings::NodalDGTD{TetrahedronMesh}, units::O
             size_k[k] = Jmin / area_max_sum
         end
     end
-    inverted[] == 0 || error("tetrahedron $(inverted[]) is inverted (J ≤ 0 at a quadrature point): refine the mesh along the curved surface")
+    inverted[] == 0 || throw(ArgumentError(
+        "tetrahedron $(inverted[]) is inverted (J ≤ 0 at a quadrature point): refine the mesh along the curved surface"))
 
     # Verify every tetrahedron holds a single medium at all volume quadrature points.
     if !isempty(scene.shapes)
@@ -485,7 +505,7 @@ function dg_mesh(scene::Scene{3}, settings::NodalDGTD{TetrahedronMesh}, units::O
     end
 
     return DGMesh3D(ref, mesh, npad, x, y, z, medium, media, exterior, vol, Jk, face_n, fscale,
-                    curved, curved_id, invJq, nq, sJq, size_k, 0.0, 0.0)
+                    curved, curved_id, invJq, nq, sJq, size_k, 0.0, 0.0, periodic)
 end
 
 """

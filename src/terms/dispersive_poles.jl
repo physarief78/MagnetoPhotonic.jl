@@ -5,19 +5,24 @@ The pole currents of every dispersive medium in the scene. In internal units
 (``ε_0 = μ_0 = c_0 = 1``) each pole of a medium obeys
 
 ```math
-∂_t P = J, \qquad ∂_t J = S E - ω_0^2 P - γ J ,
+∂_t P = J, \qquad ∂_t J = S E + S_1 ∂_t E - ω_0^2 P - γ J ,
 ```
 
-with ``S = ω_p^2, ω_0 = 0`` for a Drude pole and ``S = Δε\, ω_0^2`` for a Lorentz pole.
-On an E site that a medium fills to the fraction ``f``, its currents enter Ampère's law
-as ``ε_∞ ∂_t E = ∇ × H - \sum f J``.
+with ``S = ω_p^2, ω_0 = 0`` for a Drude pole, ``S = Δε\, ω_0^2`` for a Lorentz pole, and
+``S_1 ≠ 0`` only for a [`CriticalPoint`](@ref). On an E site that a medium fills to the
+fraction ``f``, its currents enter Ampère's law as ``ε_∞ ∂_t E = ∇ × H - \sum f J``.
 
-Stored energy ``\sum f (J^2 + ω_0^2 P^2) / 2S``; dissipated power ``\sum f γ J^2 / S``,
-which other terms on the Yee grid can read as `:absorbed_power`, one value per (site, medium) entry.
+Drude and Lorentz poles store the energy ``\sum f (J^2 + ω_0^2 P^2) / 2S`` and dissipate the
+power ``\sum f γ J^2 / S``, which other terms on the Yee grid can read as `:absorbed_power`,
+one value per (site, medium) entry. A critical point has no such split: at low frequencies its
+own Im χ can be negative, although that of the whole medium is not. Its whole work E·J counts
+as dissipated, so the energy it gives back shows as a decrease. Averaged over a pulse this is
+the absorbed energy.
 
 `damping_scale = :name` multiplies the damping γ of every pole of an entry by a factor that
 another term provides as `:name`, taken from the previous step. This coupling and the
-absorbed-power output are available on Yee grids only.
+absorbed-power output are available on Yee grids only. The coupling refuses critical points,
+whose S and ω₀² depend on their damping too.
 """
 Base.@kwdef struct DispersivePoles <: AbstractTerm
     damping_scale::Union{Nothing,Symbol} = nothing
@@ -42,10 +47,11 @@ function validate_term(t::DispersivePoles, model, ::AbstractDGMesh)
     return nothing
 end
 
-function validate_term(::DispersivePoles, model, grid::YeeGrid)
+function validate_term(t::DispersivePoles, model, grid::YeeGrid)
+    isnothing(t.damping_scale) && return nothing
     for m in scene_media(model.scene), law in m.poles
-        pole_parameters(law).S₁ == 0 || throw(ArgumentError(
-            "the $m has a CriticalPoint pole, which YeeFDTD cannot run yet; use NodalDGTD"))
+        law isa CriticalPoint && throw(ArgumentError(
+            "damping_scale cannot scale the CriticalPoint pole of the $m, whose strength depends on its damping"))
     end
     return nothing
 end
@@ -56,57 +62,62 @@ needs(t::DispersivePoles) = t.damping_scale === nothing ? () : (Lagged(t.damping
 # ---------------------------------------------------------------------------------------
 # Physics of one pole, discretized with the trapezoidal (Crank–Nicolson) rule:
 #
-#     J⁺ = a J⁻ + b (E⁺ + E⁻) − c P⁻,        P⁺ = P⁻ + Δt (J⁺ + J⁻) / 2,
+#     J⁺ = a J⁻ + b (E⁺ + E⁻) + b₁ (E⁺ − E⁻) − c P⁻,        P⁺ = P⁻ + Δt (J⁺ + J⁻) / 2,
 #
 # which, with Ampère's law also trapezoidal in E, keeps the Yee scheme's exact discrete
-# energy balance. (⁻ is the value at t, ⁺ at t + Δt.)
+# energy balance. (⁻ is the value at t, ⁺ at t + Δt.) b₁ = 0 except for a critical point.
 
 "Coefficients of one pole for the time step `dt`; see [`pole_coefficients`](@ref)."
 struct PoleCoefficients{T}
     a::T
     b::T
+    b₁::T
     c::T
     S::T
+    S₁::T
     ω₀²::T
     γ::T
     dt::T
 end
 
 """
-    pole_coefficients(S, ω₀², γ, dt)
+    pole_coefficients(S, S₁, ω₀², γ, dt)
 
-Trapezoidal update of ∂ₜP = J, ∂ₜJ = S E − ω₀² P − γ J, solved for J⁺:
-with d = 1 + Δt²ω₀²/4 + Δtγ/2, a = (1 − Δt²ω₀²/4 − Δtγ/2)/d, b = ΔtS/2d, c = Δtω₀²/d.
+Trapezoidal update of ∂ₜP = J, ∂ₜJ = S E + S₁ ∂ₜE − ω₀² P − γ J, solved for J⁺:
+with d = 1 + Δt²ω₀²/4 + Δtγ/2, a = (1 − Δt²ω₀²/4 − Δtγ/2)/d, b = ΔtS/2d, b₁ = S₁/d,
+c = Δtω₀²/d.
 """
-function pole_coefficients(S, ω₀², γ, dt)
+function pole_coefficients(S, S₁, ω₀², γ, dt)
     d = 1 + dt^2 * ω₀² / 4 + dt * γ / 2
     a = (1 - dt^2 * ω₀² / 4 - dt * γ / 2) / d
-    return PoleCoefficients(a, dt * S / (2d), dt * ω₀² / d, S, ω₀², γ, dt)
+    return PoleCoefficients(a, dt * S / (2d), S₁ / d, dt * ω₀² / d, S, S₁, ω₀², γ, dt)
 end
 
 "The same pole with its damping multiplied by σ (no change for σ = `nothing`)."
-@inline with_damping(c::PoleCoefficients, σ) = pole_coefficients(c.S, c.ω₀², c.γ * σ, c.dt)
+@inline with_damping(c::PoleCoefficients, σ) = pole_coefficients(c.S, c.S₁, c.ω₀², c.γ * σ, c.dt)
 @inline with_damping(c::PoleCoefficients, ::Nothing) = c
 
 """
     pole_share(c, J⁻, P⁻, E⁻) -> (numerator, denominator)
 
 What one pole adds to the local solve of Ampère's law,
-E⁺ (ε∞ + Σ f b Δt/2) = ε∞ E_curl − Σ f Δt/2 [(1 + a) J⁻ + b E⁻ − c P⁻],
+E⁺ (ε∞ + Σ f (b + b₁) Δt/2) = ε∞ E_curl − Σ f Δt/2 [(1 + a) J⁻ + (b − b₁) E⁻ − c P⁻],
 where E_curl = E⁻ + Δt ε∞⁻¹ ∇×H is the field after the curl update alone.
 """
-@inline pole_share(c, J⁻, P⁻, E⁻) = (c.dt / 2 * ((1 + c.a) * J⁻ + c.b * E⁻ - c.c * P⁻), c.dt / 2 * c.b)
+@inline pole_share(c, J⁻, P⁻, E⁻) =
+    (c.dt / 2 * ((1 + c.a) * J⁻ + (c.b - c.b₁) * E⁻ - c.c * P⁻), c.dt / 2 * (c.b + c.b₁))
 
 """
     pole_advance(c, J⁻, P⁻, E⁻, E⁺) -> (J⁺, P⁺, dissipated power)
 
-Advance one pole once E⁺ is known. The dissipated power is γ J̄²/S with J̄ = (J⁺ + J⁻)/2.
+Advance one pole once E⁺ is known. With J̄ = (J⁺ + J⁻)/2, the dissipated power is γ J̄²/S,
+or for a critical point the whole work (E⁺ + E⁻)/2 J̄ of the field on it.
 """
 @inline function pole_advance(c, J⁻, P⁻, E⁻, E⁺)
-    J⁺ = c.a * J⁻ + c.b * (E⁺ + E⁻) - c.c * P⁻
+    J⁺ = c.a * J⁻ + c.b * (E⁺ + E⁻) + c.b₁ * (E⁺ - E⁻) - c.c * P⁻
     P⁺ = P⁻ + c.dt / 2 * (J⁺ + J⁻)
     J̄ = (J⁺ + J⁻) / 2
-    return J⁺, P⁺, c.γ * J̄^2 / c.S
+    return J⁺, P⁺, ifelse(iszero(c.S₁), c.γ * J̄^2 / c.S, (E⁺ + E⁻) / 2 * J̄)
 end
 
 # ---------------------------------------------------------------------------------------
@@ -127,7 +138,7 @@ struct DispersivePolesState{A,Acc,I,M,Cf,D,K,KG}
     J::M                # pole currents, poles × entries
     P::M                # pole polarizations, poles × entries
     E_prev::A           # E at each site after the previous step
-    p_abs::A            # dissipated power of each entry (provided as :absorbed_power)
+    p_abs::A            # dissipated power of each entry, see pole_advance (provided as :absorbed_power)
     q::Acc              # dissipated energy of each entry so far (Taccum)
     damping::D          # nothing, or Val(name) of the damping-scale quantity
     update!::K
@@ -169,12 +180,12 @@ function instantiate_term(t::DispersivePoles, grid::YeeGrid, ctx)
     # Pole coefficients in internal units, one column per medium.
     npoles = Int32[length(m.poles) for m in r.media]
     K = max(1, maximum(npoles; init = 0))
-    coeff = fill(pole_coefficients(1.0, 0.0, 0.0, grid.dt), K, length(r.media))
+    coeff = fill(pole_coefficients(1.0, 0.0, 0.0, 0.0, grid.dt), K, length(r.media))
     for (id, m) in enumerate(r.media), (k, law) in enumerate(m.poles)
-        (; S, ω₀², γ) = pole_parameters(law)
-        coeff[k, id] = pole_coefficients(S * T₀^2, ω₀² * T₀^2, γ * T₀, grid.dt)
+        (; S, S₁, ω₀², γ) = pole_parameters(law)
+        coeff[k, id] = pole_coefficients(S * T₀^2, S₁ * T₀, ω₀² * T₀^2, γ * T₀, grid.dt)
     end
-    coeffT = [PoleCoefficients{T}(c.a, c.b, c.c, c.S, c.ω₀², c.γ, c.dt) for c in coeff]
+    coeffT = [PoleCoefficients{T}(c.a, c.b, c.b₁, c.c, c.S, c.S₁, c.ω₀², c.γ, c.dt) for c in coeff]
 
     ne = length(entry_medium)
     eps_inf = [sum(f * r.media[id].eps_inf for (id, f) in fills[s]) for s in sites]
@@ -272,6 +283,7 @@ function term_energetics(s::DispersivePolesState, ws, box)
         for e in first[site]:first[site + 1]-1
             for k in 1:npoles[medium[e]]
                 c = coeff[k, medium[e]]
+                iszero(c.S₁) || continue             # a critical point reports its whole work in q
                 stored += fill[e] * (Float64(J[k, e])^2 + c.ω₀² * Float64(P[k, e])^2) / (2 * c.S) * V
             end
             dissipated += Float64(q[e]) * V

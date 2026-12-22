@@ -198,9 +198,9 @@ function stable_time_step(ws::DGWorkspace{DGMesh3D}; krylov::Int = 40)
     return floor(limit; sigdigits = 3)
 end
 
-"Highest significant angular frequency ω₀ + 4/σ of a pulse term (internal units); 0 for other terms."
+"Highest significant angular frequency ω₀ + 4/σ of a source with a pulse (internal units); 0 for other terms."
 pulse_top_frequency(t, units) = 0.0
-pulse_top_frequency(t::PlaneWavePulse, units) =
+pulse_top_frequency(t::Union{PlaneWavePulse,PointDipole}, units) =
     2π / internal(units, t.wavelength, Length()) + 4 * 2 * sqrt(log(2)) / internal(units, t.duration, Time())
 
 """
@@ -235,7 +235,7 @@ end
 # material rate rather than the curl sets the step, take at least 16 steps per period of
 # the fastest material mode (0.4 rad per step) to keep its phase error small.
 # The long LSRK14 step can also be too coarse for the signal on a mesh that is coarse for
-# the wavelength: with a PlaneWavePulse, take at most 0.3 rad per step at its highest
+# the wavelength: with a pulsed source, take at most 0.3 rad per step at its highest
 # significant frequency ω₀ + 4/σ (where its spectrum has fallen to e⁻⁸).
 # Include the CFS shift in the layer rate. Keep (σ_max + α) Δt below 0.75 courant. Stepping
 # random fields through a thin SphericalPML blows up from 0.74 on, with LSRK5 and LSRK14 alike.

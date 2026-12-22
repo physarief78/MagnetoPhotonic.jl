@@ -1,9 +1,8 @@
 """
     supports_dg(term_or_monitor) -> Bool
 
-Whether [`NodalDGTD`](@ref) can run the term or monitor: `LinearMaxwell`, `DispersivePoles`,
-`PlaneWavePulse` (with a total-field `box` or 3D `sphere`), `CPML`, `SphericalPML` and
-`FieldTrace`.
+Whether [`NodalDGTD`](@ref) can run the term or monitor. It cannot run `MurBoundary`, nor a
+term or monitor of your own unless you add a method here.
 """
 supports_dg(x) = false
 
@@ -131,7 +130,7 @@ function discretize(model::MaxwellModel{<:Scene{2}}, settings::NodalDGTD{Triangl
                     precision::PrecisionPolicy = Float64Precision(), units::OpticalUnits = OpticalUnits(),
                     verbose::Bool = true)
     free = free_memory(backend)
-    mesh = dg_mesh(model.scene, settings, units)
+    mesh = dg_mesh(model.scene, settings, units; periodic = periodic_axes(model, Val(2)))
     set_outer_boundary!(mesh, model, settings, units)
     limits = dg_step_limits(model, mesh, units, mesh.dt_limit, settings.courant, rk_method(mesh, precision))
     mesh = with_time_step(mesh, mesh.dt_limit, limits.dt)
@@ -182,7 +181,7 @@ function pml_sigma_peak(model, units::OpticalUnits)
     for t in all_terms(model)
         if t isa CPML
             d = internal(units, t.thickness, Length())
-            nax = isempty(t.axes) ? dimension(model.scene) : length(t.axes)
+            nax = isempty(t.axes) ? count(!, periodic_axes(model, Val(dimension(model.scene)))) : length(t.axes)
             smax = max(smax, min(2, nax) * (-(t.order + 1) * log(t.reflection) / (2d)) + internal(units, t.alpha, Rate()))
         elseif t isa SphericalPML
             W = internal(units, t.outer_radius - t.inner_radius, Length())
@@ -196,7 +195,8 @@ function discretize(model::MaxwellModel{<:Scene{3}}, settings::NodalDGTD{Tetrahe
                     precision::PrecisionPolicy = Float64Precision(), units::OpticalUnits = OpticalUnits(),
                     verbose::Bool = true)
     free = free_memory(backend)
-    mesh = dg_mesh(model.scene, settings, units; pad = dg_layout(backend) isa ElementKernels)
+    mesh = dg_mesh(model.scene, settings, units; pad = dg_layout(backend) isa ElementKernels,
+                   periodic = periodic_axes(model, Val(3)))
     set_outer_boundary!(mesh, model, settings, units)
     ws = _build_dg_workspace(model, mesh, settings, backend, precision, units, verbose, free; report = false)
     limit = stable_time_step(ws)
@@ -214,9 +214,13 @@ discretize(model::MaxwellModel{<:Scene{N}}, settings::NodalDGTD; kwargs...) wher
 supports_dg(::LinearMaxwell) = true
 supports_dg(::DispersivePoles) = true
 supports_dg(::PlaneWavePulse) = true
+supports_dg(::PointDipole) = true
+supports_dg(::Periodic) = true
 supports_dg(::CPML) = true
 supports_dg(::SphericalPML) = true
 supports_dg(::FieldTrace) = true
+supports_dg(::FluxSpectrum) = true
+supports_dg(::EnergyLedger) = true
 
 function discretize(model::MaxwellModel{<:Scene{N}}, settings::NodalDGTD{GmshMesher}; kwargs...) where {N}
     mesh = generate_mesh(model, settings.mesh; degree = settings.degree)

@@ -13,6 +13,7 @@ include(joinpath(@__DIR__, "..", "setup.jl"))
 include(joinpath(@__DIR__, "..", "toy_electron_heat.jl"))
 include(joinpath(@__DIR__, "..", "dg_meshes.jl"))
 include(joinpath(@__DIR__, "..", "dg_meshes3d.jl"))
+include(joinpath(@__DIR__, "..", "dg_models.jl"))
 
 "A 30 nm gold slab in a closed 3 µm box, an initial pulse, lagged electron heating and a ledger."
 function heated_line(backend)
@@ -82,6 +83,23 @@ function smoothed_cell(backend)
     return ws, 30e-15
 end
 
+"Yee: a gold rod with critical points under a pulse from a total-field box, with box fluxes and a ledger."
+function yee_rod(backend)
+    scene = Scene(size = (1.2e-6, 1.0e-6)) do s
+        add!(s, Sphere(gold_cp(); center = (0.6e-6, 0.5e-6), radius = 0.08e-6))
+    end
+    model = MaxwellModel(scene; terms = (LinearMaxwell(), DispersivePoles()),
+        sources = (PlaneWavePulse(wavelength = 700e-9, duration = 4e-15, position = 0.6e-6, axis = :x, polarization = :y,
+                                  box = ((0.4e-6, 0.3e-6), (0.8e-6, 0.7e-6))),),
+        boundaries = (CPML(thickness = 0.2e-6),),
+        monitors = (scattered = FluxSpectrum(box = ((0.3e-6, 0.25e-6), (0.9e-6, 0.75e-6)), wavelengths = [650e-9, 750e-9],
+                                             field_domain = :scattered),
+                    absorbed = FluxSpectrum(box = ((0.45e-6, 0.35e-6), (0.75e-6, 0.65e-6)), wavelengths = [650e-9, 750e-9]),
+                    ledger = EnergyLedger(every = 50, box = ((0.25e-6, 0.25e-6), (0.95e-6, 0.75e-6)))))
+    ws = discretize(model, YeeFDTD(dx = 10e-9, courant = 0.99); backend, verbose = false)
+    return ws, 40e-15
+end
+
 "NodalDGTD: a gold square under a pulse from a total-field box, with CPML layers and a trace."
 function dg_square(backend)
     scene = Scene(size = (2.0e-6, 1.6e-6)) do s
@@ -89,13 +107,13 @@ function dg_square(backend)
     end
     model = MaxwellModel(scene; terms = (LinearMaxwell(), DispersivePoles()),
         sources = (PlaneWavePulse(wavelength = 0.7e-6, duration = 4e-15, position = 1.0e-6, axis = :x, polarization = :y,
-                                  delay = 3e-6 / MP.c₀, box = ((0.6e-6, 0.5e-6), (1.4e-6, 1.1e-6))),),
+                                  delay = 4.2e-6 / MP.c₀, box = ((0.6e-6, 0.5e-6), (1.4e-6, 1.1e-6))),),
         boundaries = (CPML(thickness = 0.3e-6),),
         monitors = (p = FieldTrace(position = (1.0e-6, 0.8e-6), component = :Ey),
                     q = FieldTrace(position = (1.5e-6, 0.8e-6), component = :Hz)))
     ws = discretize(model, NodalDGTD(mesh = rectangle_mesh(size = (2.0e-6, 1.6e-6), n = (20, 16)), degree = 4);
                     backend, verbose = false)
-    return ws, 15e-15
+    return ws, 19e-15
 end
 
 "NodalDGTD: a curved gold rod in a circular cavity, from a pulse of Hᶻ."
@@ -121,13 +139,13 @@ function dg3d_box(backend)
     end
     model = MaxwellModel(scene; terms = (LinearMaxwell(), DispersivePoles()),
         sources = (PlaneWavePulse(wavelength = 0.7e-6, duration = 4e-15, position = 0.8e-6, axis = :z, polarization = :x,
-                                  delay = 2.8e-6 / MP.c₀, box = ((0.4e-6, 0.4e-6, 0.4e-6), (1.2e-6, 1.2e-6, 1.2e-6))),),
+                                  delay = 4.2e-6 / MP.c₀, box = ((0.4e-6, 0.4e-6, 0.4e-6), (1.2e-6, 1.2e-6, 1.2e-6))),),
         boundaries = (CPML(thickness = 0.2e-6, reflection = 1e-6),),
         monitors = (p = FieldTrace(position = (0.8e-6, 0.8e-6, 0.8e-6), component = :Ex),
                     q = FieldTrace(position = (1.3e-6, 0.8e-6, 0.8e-6), component = :Hy)))
     ws = discretize(model, NodalDGTD(mesh = box_mesh_3d(size = (L, L, L), n = (8, 8, 8)), degree = 3);
                     backend, verbose = false)
-    return ws, 12e-15
+    return ws, 16.5e-15
 end
 
 "NodalDGTD 3D: a curved gold sphere inside a SphericalPML ball with a total-field sphere pulse."
@@ -138,14 +156,21 @@ function dg3d_sphere(backend)
     end
     model = MaxwellModel(scene; terms = (LinearMaxwell(), DispersivePoles()),
         sources = (PlaneWavePulse(wavelength = 0.7e-6, duration = 4e-15, position = c[3], axis = :z, polarization = :x,
-                                  delay = 2.8e-6 / MP.c₀, sphere = (c, 0.55e-6)),),
+                                  delay = 4.2e-6 / MP.c₀, sphere = (c, 0.55e-6)),),
         boundaries = (SphericalPML(center = c, inner_radius = 0.80e-6, outer_radius = 1.00e-6),),
         monitors = (p = FieldTrace(position = (c[1] + 0.65e-6, c[2], c[3]), component = :Ex),
                     q = FieldTrace(position = (c[1], c[2], c[3] + 0.65e-6), component = :Hy)))
     ws = discretize(model, NodalDGTD(mesh = ball_mesh_3d(center = c, radii = (0.25e-6, 0.40e-6, 0.55e-6, 0.80e-6, 1.00e-6), subdiv = 1),
                                      degree = 3); backend, verbose = false)
-    return ws, 15e-15
+    return ws, 19.5e-15
 end
+
+# The models with a dipole, flux spectra, a ledger and periodic axes. The two cells stop while
+# the pulse is inside, so that the fields compared are not a weak remainder.
+cell(backend) = (dg_cell(backend; every = 50)[1], 27e-15)
+cavity(backend) = dg_cavity(backend; every = 50)
+cell_3d(backend) = (dg_cell_3d(backend; every = 50)[1], 27e-15)
+ball(backend) = dg_ball(backend; every = 50)
 
 "The fields of either kind of workspace, as one array."
 state(ws::MP.YeeWorkspace) = (Array(ws.E), Array(ws.H))
@@ -155,18 +180,24 @@ state(ws::MP.DGWorkspace{MP.DGMesh3D}) = (f = MP.fields(ws); (cat(f.E.x, f.E.y, 
 "Largest difference of two arrays relative to the largest entry of the first."
 relative(a, b) = maximum(abs.(a .- b)) / maximum(abs, a)
 
-"Largest relative difference over the arrays in two monitor results."
+"""
+Largest relative difference over the arrays in two monitor results. The total of a ledger
+that starts empty is zero up to rounding, so it is compared with the stored energies.
+"""
 function result_difference(r1, r2)
     d = 0.0
     for name in keys(r1), field in keys(r1[name])
         x, y = getfield(r1[name], field), getfield(r2[name], field)
-        x isa AbstractArray{<:Number} && maximum(abs, x) > 0 && (d = max(d, relative(x, y)))
+        x isa AbstractArray{<:Number} || continue
+        scale = maximum(abs, field === :total ? r1[name].stored : x)
+        scale > 0 && (d = max(d, maximum(abs.(x .- y)) / scale))
     end
     return d
 end
 
 @testset "CPU and CUDA agree in Float64" begin
-    for build in (heated_line, dipole_plane, sphere_cell, smoothed_cell, dg_square, dg_rod, dg3d_box, dg3d_sphere)
+    for build in (heated_line, dipole_plane, sphere_cell, smoothed_cell, yee_rod, dg_square, dg_rod, dg3d_box, dg3d_sphere,
+                  cell, cavity, cell_3d, ball)
         cpu, tstop = build(MP.KernelAbstractions.CPU())
         gpu, _ = build(CUDABackend())
         r_cpu, r_gpu = solve!(cpu; tstop), solve!(gpu; tstop)

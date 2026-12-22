@@ -112,7 +112,8 @@ of factors; curved ones carry their factors at the quadrature points of the
 - `Gq` (Nq × 4 × Kc): J rₓ, J sₓ, J r_y, J s_y at the volume points; `Wk` (Np × Np × Kc):
   the weight-adjusted inverse mass, M⁻¹ M₁/J; `nq` (2 × 3Nfq × Kc) and `sJq` (3Nfq × Kc):
   normals and length factors at the face points;
-- `size`: the size r of each element used for the time step; `dt`.
+- `size`: the size r of each element used for the time step; `dt`;
+- `periodic`: the periodic axes, whose two ends `exterior` joins.
 """
 struct DGMesh <: AbstractDGMesh{2}
     ref::ReferenceTriangle
@@ -140,12 +141,13 @@ struct DGMesh <: AbstractDGMesh{2}
     size::Vector{Float64}
     dt_limit::Float64
     dt::Float64
+    periodic::NTuple{2,Bool}
 end
 
 with_time_step(m::DGMesh, limit, dt) =
     DGMesh(m.ref, m.mesh, m.npad, m.x, m.y, m.medium, m.media, m.exterior, m.rx, m.sx, m.ry,
            m.sy, m.J, m.nx, m.ny, m.fscale, m.curved, m.curved_id, m.Gq, m.Wk, m.nq, m.sJq,
-           m.size, limit, dt)
+           m.size, limit, dt, m.periodic)
 
 """
     padded_nodes(Np)
@@ -163,12 +165,13 @@ ncomponents(::DGMesh) = 3
 const FACE_VERTICES = ((1, 2), (2, 3), (1, 3))
 
 """
-    curved_edges(scene, mesh, element_medium) -> Dict(edge => circle)
+    curved_edges(scene, mesh, owners, element_medium, joined) -> Dict(edge => circle)
 
 The edges to bend: both ends on the circle (center, radius) of a 2D `Sphere` of the scene,
-and the edge either on the boundary of the mesh or between two media.
+and the edge either on the boundary of the mesh or between two media. The edges `joined`
+across a periodic axis stay straight.
 """
-function curved_edges(scene::Scene{2}, mesh::TriangleMesh, owners, element_medium)
+function curved_edges(scene::Scene{2}, mesh::TriangleMesh, owners, element_medium, joined)
     circles = [(s.center, s.radius) for s in scene.shapes if s isa Sphere{2}]
     result = Dict{NTuple{2,Int},Tuple{NTuple{2,Float64},Float64}}()
     isempty(circles) && return result
@@ -176,7 +179,7 @@ function curved_edges(scene::Scene{2}, mesh::TriangleMesh, owners, element_mediu
     for (edge, faces) in owners
         a, b = mesh.points[edge[1]], mesh.points[edge[2]]
         interface = length(faces) == 1 || element_medium[faces[1][1]] != element_medium[faces[2][1]]
-        interface || continue
+        interface && !(edge in joined) || continue
         for circle in circles
             if on_circle(a, circle) && on_circle(b, circle)
                 result[edge] = circle
@@ -256,12 +259,14 @@ function check_conforming(mesh::TriangleMesh, owners)
 end
 
 """
-    dg_mesh(scene, settings, units) -> DGMesh
+    dg_mesh(scene, settings, units; periodic = (false, false)) -> DGMesh
 
 Build the elements of `settings.mesh` in internal units: nodes (curved where edges lie on
-circles), media, neighbours and geometric factors, and the time step.
+circles), media, neighbours (across the `periodic` axes too) and geometric factors, and the
+time step.
 """
-function dg_mesh(scene::Scene{2}, settings::NodalDGTD, units::OpticalUnits)
+function dg_mesh(scene::Scene{2}, settings::NodalDGTD, units::OpticalUnits; periodic::NTuple{2,Bool} = (false, false))
+    scene = with_images(scene, periodic)
     mesh, ref = settings.mesh, ReferenceTriangle(settings.degree)
     K, Np, Nfp = length(mesh.triangles), nnodes(ref), nface_nodes(ref)
     npad = padded_nodes(Np)
@@ -279,6 +284,8 @@ function dg_mesh(scene::Scene{2}, settings::NodalDGTD, units::OpticalUnits)
     end
     check_face_sides(mesh.points, mesh.triangles, owners)
     check_conforming(mesh, owners)
+    wrapped = periodic_faces(mesh.points, owners, L, periodic)
+    joined = Set(edge for (low, high, _) in wrapped for edge in (low, high))
 
     # Media, from the straight centroid; checked below at the quadrature points.
     names = Dict{String,Medium}()
@@ -291,21 +298,31 @@ function dg_mesh(scene::Scene{2}, settings::NodalDGTD, units::OpticalUnits)
     media = sort!(collect(values(names)); by = m -> m.name)
     medium = [findfirst(==(m), media) for m in element_medium]
 
-    bent = curved_edges(scene, mesh, owners, element_medium)
+    bent = curved_edges(scene, mesh, owners, element_medium, joined)
     x_si, y_si, is_curved = element_nodes(ref, mesh, bent)
     x, y = internal.(Ref(units), x_si, Ref(Length())), internal.(Ref(units), y_si, Ref(Length()))
 
     # Neighbours: match the face nodes of the two elements by position.
     exterior = zeros(Int, 3Nfp, K)
     tol = 1e-9 * max(L...) / unit_scale(units, Length())
-    for faces in values(owners)
-        length(faces) == 2 || continue
-        for ((k, f), (k2, f2)) in ((faces[1], faces[2]), (faces[2], faces[1])), i in 1:Nfp
+    function connect!((k, f), (k2, f2), shift)       # `shift` leads from face f of k to face f2 of k2
+        for i in 1:Nfp
             n = ref.face_nodes[i, f]
-            d, j = findmin(m -> hypot(x[m, k2] - x[n, k], y[m, k2] - y[n, k]), ref.face_nodes[:, f2])
+            px, py = x[n, k] + shift[1], y[n, k] + shift[2]
+            d, j = findmin(m -> hypot(x[m, k2] - px, y[m, k2] - py), ref.face_nodes[:, f2])
             d < tol || error("the nodes of the face shared by triangles $k and $k2 do not match")
             exterior[(f-1)*Nfp+i, k] = ref.face_nodes[j, f2] + 3npad * (k2 - 1)
         end
+    end
+    for faces in values(owners)
+        length(faces) == 2 || continue
+        connect!(faces[1], faces[2], (0.0, 0.0))
+        connect!(faces[2], faces[1], (0.0, 0.0))
+    end
+    for (low, high, a) in wrapped
+        shift = Base.setindex((0.0, 0.0), internal(units, L[a], Length()), a)
+        connect!(only(owners[low]), only(owners[high]), shift)
+        connect!(only(owners[high]), only(owners[low]), .-shift)
     end
 
     # Geometric factors.
@@ -327,7 +344,7 @@ function dg_mesh(scene::Scene{2}, settings::NodalDGTD, units::OpticalUnits)
     Dfr, Dfs = Vfaces * ref.Dr, Vfaces * ref.Ds
     for k in 1:K
         if !is_curved[k]
-            minimum(view(J, :, k)) > 0 || error("triangle $k is inverted")
+            minimum(view(J, :, k)) > 0 || throw(ArgumentError("triangle $k is inverted"))
             j = J[1, k]
             rx[k], sx[k], ry[k], sy[k], Jk[k] = ys[1, k] / j, -yr[1, k] / j, -xs[1, k] / j, xr[1, k] / j, j
             perimeter = 0.0
@@ -343,7 +360,7 @@ function dg_mesh(scene::Scene{2}, settings::NodalDGTD, units::OpticalUnits)
         c = curved_id[k]
         Xr, Xs, Yr, Ys = ref.VqDr * x[:, k], ref.VqDs * x[:, k], ref.VqDr * y[:, k], ref.VqDs * y[:, k]
         Jq = @. Xr * Ys - Xs * Yr
-        minimum(Jq) > 0 || error("curved triangle $k is inverted: make the mesh finer along the circle")
+        minimum(Jq) > 0 || throw(ArgumentError("curved triangle $k is inverted: make the mesh finer along the circle"))
         Gq[:, 1, c], Gq[:, 2, c], Gq[:, 3, c], Gq[:, 4, c] = Ys, -Yr, -Xs, Xr
         Wk[:, :, c] = ref.Pq * (ref.Vq ./ Jq)
         fxr, fxs, fyr, fys = Dfr * x[:, k], Dfs * x[:, k], Dfr * y[:, k], Dfs * y[:, k]
@@ -352,8 +369,8 @@ function dg_mesh(scene::Scene{2}, settings::NodalDGTD, units::OpticalUnits)
             longest_f = 0.0
             for i in 1:Nfq
                 q = (f - 1) * Nfq + i
-                fxr[q] * fys[q] - fxs[q] * fyr[q] > 0 ||
-                    error("curved triangle $k is inverted on face $f")
+                fxr[q] * fys[q] - fxs[q] * fyr[q] > 0 || throw(ArgumentError(
+                    "curved triangle $k is inverted on face $f: make the mesh finer along the circle"))
                 a, b, l = face_geometry(f, fxr[q], fxs[q], fyr[q], fys[q])
                 nq[1, q, c], nq[2, q, c], sJq[q, c] = a, b, l
                 longest_f = max(longest_f, l)
@@ -377,7 +394,7 @@ function dg_mesh(scene::Scene{2}, settings::NodalDGTD, units::OpticalUnits)
     ε_min = minimum(m.eps_inf for m in media)
     limit = 2 / 3 * (lobatto[2] - lobatto[1]) * minimum(size_k) * sqrt(min(1.0, ε_min))
     return DGMesh(ref, mesh, npad, x, y, medium, media, exterior, rx, sx, ry, sy, Jk, nx, ny, fscale,
-                  curved, curved_id, Gq, Wk, nq, sJq, size_k, limit, settings.courant * limit)
+                  curved, curved_id, Gq, Wk, nq, sJq, size_k, limit, settings.courant * limit, periodic)
 end
 
 """

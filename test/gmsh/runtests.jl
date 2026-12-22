@@ -1,6 +1,10 @@
 using MagnetoPhotonic, Test
 import Gmsh: gmsh
 const MP = MagnetoPhotonic
+include("../setup.jl")
+include("../dg_meshes.jl")
+include("../reference/cylinder.jl")
+include("../reference/guide.jl")
 const glass = Medium("glass"; eps_inf = 2.25)
 model(scene; kwargs...) = MaxwellModel(scene; terms = (LinearMaxwell(),), kwargs...)
 assemble(scene, mesh; degree = 3) = MP.dg_mesh(scene, NodalDGTD(; mesh, degree), OpticalUnits())
@@ -169,5 +173,7 @@ end
     end
 end
 
+include("monitors.jl")
+include("guide.jl")
 include("convergence.jl")
 include("external.jl")

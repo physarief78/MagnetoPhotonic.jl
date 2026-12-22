@@ -5,8 +5,9 @@
 Put `model` on a Yee grid: build the grid, check every term and monitor, paint the scene
 onto the grid, order the terms by their couplings, instantiate them in internal units on
 `backend`, and print a preflight summary (`verbose = false` silences it). It warns when
-the arrays take more than 95 % of the memory the device had free. Nothing runs yet; see
-[`step!`](@ref) and [`solve!`](@ref).
+the arrays take more than 95 % of the memory the device had free, and when a curved metal
+crosses the cells (see [`VolumeAverage`](@ref)). Nothing runs yet; see [`step!`](@ref) and
+[`solve!`](@ref).
 """
 function discretize(model::MaxwellModel{<:Scene{N}}, settings::YeeFDTD; backend = CPU(),
                     precision::PrecisionPolicy = Float64Precision(), units::OpticalUnits = OpticalUnits(),
@@ -21,6 +22,7 @@ function discretize(model::MaxwellModel{<:Scene{N}}, settings::YeeFDTD; backend 
     for m in model.monitors
         validate_monitor(m, model, grid)
     end
+    warn_curved_metal(scene)
     raster = rasterize(scene, grid; normals = settings.subpixel isa AnisotropicSubpixel)
     # A shape completely outside the grid or hidden by another material has no active sites.
     if !any(t -> t isa DispersivePoles, terms) && any(is_dispersive, raster.media)
@@ -62,6 +64,15 @@ function discretize(model::MaxwellModel{<:Scene{N}}, settings::YeeFDTD; backend 
     verbose && preflight(stdout, ws, settings, free)
     warn_memory(ws, free)
     return ws
+end
+
+"Warn when a curved shape is a metal, a medium with a `Drude` pole: see `VolumeAverage`."
+function warn_curved_metal(scene)
+    metals = unique(s.medium.name for s in scene.shapes if !is_boxlike(s) && any(p -> p isa Drude, s.medium.poles))
+    isempty(metals) || @warn "The curved surface of $(join(metals, ", ")) crosses Yee cells, which then mix metal with its " *
+                             "surroundings and absorb too much, up to several times for a metal with low loss. Use NodalDGTD, " *
+                             "or build the shape from boxes of whole cells; see VolumeAverage."
+    return nothing
 end
 
 "The (state, clock) pairs of the terms that run in `phase`, in execution order."
