@@ -27,7 +27,7 @@ function array_bytes(state)
     total = 0
     for f in fieldnames(typeof(state))
         x = getfield(state, f)
-        x isa Union{AbstractArray,Tuple,FaceSet,ElementMass,PowerIntegral} && (total += array_bytes(x))
+        x isa Union{AbstractArray,Tuple,NamedTuple,FaceSet,FluxSurface,ElementMass,PowerIntegral} && (total += array_bytes(x))
     end
     return total
 end
@@ -135,6 +135,14 @@ function describe(s::LinearMaxwellDG3DState)
     return " ($(length(s.straight)) straight and $(length(s.curved)) curved tetrahedra)"
 end
 
+"The film elements of a mesh: how many of each medium and thickness."
+function describe_films(f::FilmMesh, u)
+    kinds = unique(zip(f.medium, f.thickness))
+    count_of(kind) = count(==(kind), zip(f.medium, f.thickness))
+    return join(("$(f.media[md].name): $(format_length(si(u, d, Length()))) thick, $(count_of((md, d))) sheet elements"
+                 for (md, d) in kinds), "; ") * ", normal along $(AXIS_NAMES[f.axis])"
+end
+
 function preflight(io::IO, ws::DGWorkspace, settings::NodalDGTD, free = nothing)
     u, m = ws.units, ws.mesh
     backend = nameof(typeof(ws.backend))
@@ -159,6 +167,9 @@ function preflight(io::IO, ws::DGWorkspace, settings::NodalDGTD, free = nothing)
     media = join(("$(md.name): ε∞ $(md.eps_inf), $(length(md.poles)) pole$(length(md.poles) == 1 ? "" : "s"), $(n) $(noun)"
                   for (md, n) in zip(m.media, counts)), "; ")
     println(io, "  media     ", media)
+    m.film === nothing || println(io, "  films     ", describe_films(m.film, u))
+    M = magnetization(all_terms(ws.model))
+    M === nothing || println(io, "  gyrotropy magnetization (mˣ, mʸ, mᶻ) = ", M)
     name(state) = ws.term_names[findfirst(s -> s === state, ws.states)]
     names = [name(state) * describe(state) for state in ws.schedule]
     fused = [name(s) for s in ws.states if !any(x -> x === s, ws.schedule) && runs_at(s, RKStage())]

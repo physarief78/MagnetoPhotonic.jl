@@ -1,5 +1,9 @@
 abstract type DGGeometryMesh end
 
+abstract type AbstractDGMesh{D} end
+
+dimension(::AbstractDGMesh{D}) where {D} = D
+
 # Physical IDs follow cell order. Facets refer to the same vertices as the cells.
 struct MeshTags{D}
     regions::Vector{Int}
@@ -49,16 +53,18 @@ function gmsh_extension()
 end
 
 """
-    generate_mesh(model, options = GmshMesher(); degree = 4, save = nothing)
+    generate_mesh(model, options = GmshMesher(); degree = 4, film = nothing, save = nothing)
 
 Generate a linear triangle or tetrahedron mesh with physical groups. The optional
 `save` path writes a .msh file in metres. The solver elevates curved interfaces
-when discretizing. Load Gmsh first. Use the same degree for meshing and solving.
+when discretizing. Load Gmsh first. Use the same `degree` and `film` for meshing and
+solving: with a `film` setting of [`NodalDGTD`](@ref) the mesh leaves the layers of the thin
+films empty and is the same on both sides of each layer.
 """
 function generate_mesh(model::MaxwellModel, options::GmshMesher = GmshMesher();
-                       degree::Integer = 4, save = nothing)
+                       degree::Integer = 4, film = nothing, save = nothing)
     degree > 0 || throw(ArgumentError("degree must be positive"))
-    return gmsh_extension().generate(model, options, degree, save)
+    return gmsh_extension().generate(model, options, degree, save, film)
 end
 
 """

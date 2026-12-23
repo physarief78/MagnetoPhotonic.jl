@@ -1,8 +1,5 @@
 # Stop 2.4 on DG meshes: periodic axes, flux spectra, point dipoles and energy ledgers.
 
-uniform_mesh(size::NTuple{2}, n) = rectangle_mesh(; size, n)
-uniform_mesh(size::NTuple{3}, n) = box_mesh_3d(; size, n)
-
 """
     periodic_wave(n, degree, size) -> error
 
@@ -51,9 +48,6 @@ function film_errors(medium, d; across, n, degree, wavelengths = [600e-9, 700e-9
     return (; R = maximum(abs.(-with.r.flux ./ incident .- first.(exact))), T = maximum(abs.(with.t.flux ./ incident .- last.(exact))),
             empty = maximum(abs, without.r.flux ./ incident))
 end
-
-"Drift of the total of an energy ledger, relative to the largest energy in it."
-drift(e) = maximum(abs, e.total .- e.total[1]) / max(maximum(abs, e.stored), maximum(abs, e.dissipated), maximum(abs, e.outflow))
 
 """
     dipole_flux(size, n, degree, position, polarization; half, layer) -> relative errors

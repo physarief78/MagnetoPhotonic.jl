@@ -1,4 +1,4 @@
-function groups(assigned, cuts, D)
+function groups(assigned, cuts, films, D)
     media = sort!(unique(collect(values(assigned))); by = m -> m.name)
     length(unique(m.name for m in media)) == length(media) ||
         throw(ArgumentError("different media have the same name"))
@@ -13,7 +13,7 @@ function groups(assigned, cuts, D)
         up, _ = gmsh.model.getAdjacencies(D - 1, tag)
         adjacent = filter(t -> haskey(assigned, t), up)
         if length(adjacent) == 1
-            mark("outer", tag)
+            mark(get(films, tag, "outer"), tag)
         elseif length(adjacent) == 2
             a, b = adjacent
             i, j = minmax(id[assigned[a]], id[assigned[b]])

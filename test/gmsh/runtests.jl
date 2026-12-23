@@ -4,6 +4,7 @@ const MP = MagnetoPhotonic
 include("../setup.jl")
 include("../dg_meshes.jl")
 include("../reference/cylinder.jl")
+include("../reference/slab_rt.jl")
 include("../reference/guide.jl")
 const glass = Medium("glass"; eps_inf = 2.25)
 model(scene; kwargs...) = MaxwellModel(scene; terms = (LinearMaxwell(),), kwargs...)
@@ -174,6 +175,7 @@ end
 end
 
 include("monitors.jl")
+include("films.jl")
 include("guide.jl")
 include("convergence.jl")
 include("external.jl")

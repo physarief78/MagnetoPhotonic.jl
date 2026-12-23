@@ -93,6 +93,7 @@ function validate_monitor(m::FieldTrace, model, mesh::DGMesh)
 end
 
 function instantiate_monitor(m::FieldTrace, mesh::DGMesh, ctx)
+    check_film_gap(mesh, ctx.units, m.position, "the FieldTrace")
     x, y = (internal(ctx.units, v, Length()) for v in m.position)
     _, i = findmin(@. (mesh.x - x)^2 + (mesh.y - y)^2)
     n, k = Tuple(i)
@@ -108,6 +109,7 @@ function validate_monitor(m::FieldTrace, model, mesh::DGMesh3D)
 end
 
 function instantiate_monitor(m::FieldTrace, mesh::DGMesh3D, ctx)
+    check_film_gap(mesh, ctx.units, m.position, "the FieldTrace")
     x, y, z = (internal(ctx.units, v, Length()) for v in m.position)
     _, i = findmin(@. (mesh.x - x)^2 + (mesh.y - y)^2 + (mesh.z - z)^2)
     n, k = Tuple(i)

@@ -1,4 +1,4 @@
-# Moving setup data to the backend, and reductions that work on every backend.
+# Moving setup data to the backend, reductions that work on every backend, and work arrays of kernels.
 
 "Copy a host array to `backend`."
 function to_device(backend, x::AbstractArray)
@@ -6,6 +6,7 @@ function to_device(backend, x::AbstractArray)
     copyto!(y, x)
     return y
 end
+to_device(backend, ::Nothing) = nothing
 
 """
     free_memory(backend) -> bytes or nothing
@@ -25,3 +26,44 @@ Sum of `f` over the elements of `arrays`, without a temporary array. Works on CP
 arrays; `f` should return a Float64 so that the sum is accumulated in Float64.
 """
 lazy_sum(f, arrays...) = sum(Broadcast.instantiate(Broadcast.broadcasted(f, arrays...)))
+
+"""
+    WorkVector{N,T}(undef)
+    WorkMatrix{M,N,T}(undef)
+
+Arrays in the memory of one work-item, also made by `zero`. They are an `MVector` and an `MMatrix`
+whose failed bounds checks do not refer to the array. Julia keeps the checks in spite of
+`@inbounds` under `--check-bounds=yes`, which `Pkg.test` sets up to Julia 1.12. Those of an
+`MArray` take the array along into the error, so the compiler may put it on the heap, and a
+kernel has none.
+"""
+struct WorkArray{S,T,N,L}
+    data::MArray{S,T,N,L}
+end
+const WorkVector{N,T} = WorkArray{Tuple{N},T,1,N}
+const WorkMatrix{M,N,T} = WorkArray{Tuple{M,N},T,2}
+WorkVector{N,T}(::UndefInitializer) where {N,T} = WorkArray(MVector{N,T}(undef))
+WorkMatrix{M,N,T}(::UndefInitializer) where {M,N,T} = WorkArray(MMatrix{M,N,T}(undef))
+Base.zero(::Type{WorkVector{N,T}}) where {N,T} = WorkArray(zero(MVector{N,T}))
+Base.zero(::Type{WorkMatrix{M,N,T}}) where {M,N,T} = WorkArray(zero(MMatrix{M,N,T}))
+
+"The position of an element in the memory of a work array."
+@inline function work_index(::WorkVector{N}, i) where {N}
+    @boundscheck 1 ≤ i ≤ N || throw(BoundsError())
+    return Int(i)
+end
+@inline function work_index(::WorkMatrix{M,N}, i, j) where {M,N}
+    @boundscheck (1 ≤ i ≤ M) & (1 ≤ j ≤ N) || throw(BoundsError())
+    return Int(i) + M * (Int(j) - 1)
+end
+
+Base.@propagate_inbounds function Base.getindex(w::WorkArray{S,T}, i...) where {S,T}
+    p, x = work_index(w, i...), w.data
+    return GC.@preserve x Core.Intrinsics.pointerref(Ptr{T}(pointer_from_objref(x)), p, Base.datatype_alignment(T))
+end
+
+Base.@propagate_inbounds function Base.setindex!(w::WorkArray{S,T}, v, i...) where {S,T}
+    p, x = work_index(w, i...), w.data
+    GC.@preserve x Core.Intrinsics.pointerset(Ptr{T}(pointer_from_objref(x)), convert(T, v), p, Base.datatype_alignment(T))
+    return w
+end

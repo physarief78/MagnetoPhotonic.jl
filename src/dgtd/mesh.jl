@@ -1,7 +1,3 @@
-abstract type AbstractDGMesh{D} end
-
-dimension(::AbstractDGMesh{D}) where {D} = D
-
 """
     TriangleMesh(points, triangles)
 
@@ -35,10 +31,28 @@ end
 
 signed_area(a, b, c) = ((b[1] - a[1]) * (c[2] - a[2]) - (c[1] - a[1]) * (b[2] - a[2])) / 2
 
+"The elements of a mesh as tuples of vertices, and the vertices of the faces of an element."
+simplices(m::TriangleMesh) = m.triangles
+simplex_faces(::TriangleMesh) = FACE_VERTICES
+
+"The elements at each face of a mesh, as (element, face), under the sorted vertices of the face."
+function face_owners(mesh::DGGeometryMesh)
+    faces = simplex_faces(mesh)
+    owners = Dict{typeof(faces[1]),Vector{NTuple{2,Int}}}()
+    sizehint!(owners, 2length(simplices(mesh)))
+    for (k, t) in enumerate(simplices(mesh)), (f, vertices) in enumerate(faces)
+        push!(get!(() -> NTuple{2,Int}[], owners, face_key(map(i -> t[i], vertices))), (k, f))
+    end
+    for (face, inc) in owners
+        length(inc) ≤ 2 || throw(ArgumentError("the face of points $face belongs to $(length(inc)) elements"))
+    end
+    return owners
+end
+
 Base.show(io::IO, m::TriangleMesh) = print(io, "TriangleMesh(", length(m.points), " points, ", length(m.triangles), " triangles)")
 
 """
-    NodalDGTD(; mesh = GmshMesher(), degree = 4, courant = 0.9, boundary = :auto)
+    NodalDGTD(; mesh = GmshMesher(), degree = 4, courant = 0.9, boundary = :auto, film = nothing)
 
 Omit `mesh` with `using Gmsh` to generate a conformal mesh from the model.
 Pass a [`GmshMesher`](@ref) to control the grading.
@@ -64,20 +78,27 @@ limiting mechanism. Check temporal convergence for the observable of interest.
 absorbing behind a [`CPML`](@ref) or [`SphericalPML`](@ref), a conductor elsewhere (for
 example the side walls of a waveguide). Behind a layer the absorbing condition removes the
 part of the wave that crosses it; a conductor would reflect that part back.
+
+`film` says how to treat the thin films of the scene: [`SheetFilmGSTC`](@ref)`()` as sheets,
+which need no element across their thickness, or [`VolumetricFilm`](@ref)`(layers = 2)` with
+layers of flat elements. By default a film is meshed like any other shape.
 """
 struct NodalDGTD{M<:DGGeometryMesh}
     mesh::M
     degree::Int
     courant::Float64
     boundary::Symbol
-    function NodalDGTD(mesh::M, degree::Integer, courant::Real, boundary::Symbol = :auto) where {M<:DGGeometryMesh}
+    film::Union{Nothing,SheetFilmGSTC,VolumetricFilm}
+    function NodalDGTD(mesh::M, degree::Integer, courant::Real, boundary::Symbol = :auto, film = nothing) where {M<:DGGeometryMesh}
         boundary in (:auto, :absorbing, :conductor) ||
             throw(ArgumentError("boundary must be :auto, :absorbing or :conductor; got :$boundary"))
-        new{M}(mesh, Int(degree), checked_courant(courant), boundary)
+        film isa Union{Nothing,SheetFilmGSTC,VolumetricFilm} ||
+            throw(ArgumentError("film must be SheetFilmGSTC(), VolumetricFilm() or nothing; got $film"))
+        new{M}(mesh, Int(degree), checked_courant(courant), boundary, film)
     end
 end
-NodalDGTD(; mesh::DGGeometryMesh = GmshMesher(), degree::Integer = 4, courant = 0.9, boundary::Symbol = :auto) =
-    NodalDGTD(mesh, Int(degree), Float64(courant), boundary)
+NodalDGTD(; mesh::DGGeometryMesh = GmshMesher(), degree::Integer = 4, courant = 0.9, boundary::Symbol = :auto, film = nothing) =
+    NodalDGTD(mesh, Int(degree), Float64(courant), boundary, film)
 
 """
     medium_at(scene, p) -> Medium
@@ -113,7 +134,9 @@ of factors; curved ones carry their factors at the quadrature points of the
   the weight-adjusted inverse mass, M⁻¹ M₁/J; `nq` (2 × 3Nfq × Kc) and `sJq` (3Nfq × Kc):
   normals and length factors at the face points;
 - `size`: the size r of each element used for the time step; `dt`;
-- `periodic`: the periodic axes, whose two ends `exterior` joins.
+- `periodic`: the periodic axes, whose two ends `exterior` joins;
+- `film`: the film elements ([`FilmMesh`](@ref)) of a model with [`SheetFilmGSTC`](@ref), or
+  nothing. The film acts on the faces they join, where `exterior` holds the nodes themselves.
 """
 struct DGMesh <: AbstractDGMesh{2}
     ref::ReferenceTriangle
@@ -142,12 +165,18 @@ struct DGMesh <: AbstractDGMesh{2}
     dt_limit::Float64
     dt::Float64
     periodic::NTuple{2,Bool}
+    film::Union{Nothing,FilmMesh}
 end
 
 with_time_step(m::DGMesh, limit, dt) =
     DGMesh(m.ref, m.mesh, m.npad, m.x, m.y, m.medium, m.media, m.exterior, m.rx, m.sx, m.ry,
            m.sy, m.J, m.nx, m.ny, m.fscale, m.curved, m.curved_id, m.Gq, m.Wk, m.nq, m.sJq,
-           m.size, limit, dt, m.periodic)
+           m.size, limit, dt, m.periodic, m.film)
+
+with_film(m::DGMesh, film) =
+    DGMesh(m.ref, m.mesh, m.npad, m.x, m.y, m.medium, m.media, m.exterior, m.rx, m.sx, m.ry,
+           m.sy, m.J, m.nx, m.ny, m.fscale, m.curved, m.curved_id, m.Gq, m.Wk, m.nq, m.sJq,
+           m.size, m.dt_limit, m.dt, m.periodic, film)
 
 """
     padded_nodes(Np)
@@ -169,7 +198,7 @@ const FACE_VERTICES = ((1, 2), (2, 3), (1, 3))
 
 The edges to bend: both ends on the circle (center, radius) of a 2D `Sphere` of the scene,
 and the edge either on the boundary of the mesh or between two media. The edges `joined`
-across a periodic axis stay straight.
+across a periodic axis or a film stay straight.
 """
 function curved_edges(scene::Scene{2}, mesh::TriangleMesh, owners, element_medium, joined)
     circles = [(s.center, s.radius) for s in scene.shapes if s isa Sphere{2}]
@@ -263,9 +292,10 @@ end
 
 Build the elements of `settings.mesh` in internal units: nodes (curved where edges lie on
 circles), media, neighbours (across the `periodic` axes too) and geometric factors, and the
-time step.
+time step. With `settings.film = SheetFilmGSTC()`, add the film elements ([`film_mesh!`](@ref)).
 """
 function dg_mesh(scene::Scene{2}, settings::NodalDGTD, units::OpticalUnits; periodic::NTuple{2,Bool} = (false, false))
+    layers = film_layers(scene, settings.film)
     scene = with_images(scene, periodic)
     mesh, ref = settings.mesh, ReferenceTriangle(settings.degree)
     K, Np, Nfp = length(mesh.triangles), nnodes(ref), nface_nodes(ref)
@@ -285,7 +315,8 @@ function dg_mesh(scene::Scene{2}, settings::NodalDGTD, units::OpticalUnits; peri
     check_face_sides(mesh.points, mesh.triangles, owners)
     check_conforming(mesh, owners)
     wrapped = periodic_faces(mesh.points, owners, L, periodic)
-    joined = Set(edge for (low, high, _) in wrapped for edge in (low, high))
+    sheets = film_faces(mesh.points, mesh.triangles, owners, layers, L, mesh.tags)
+    joined = Set(edge for (low, high, _) in [wrapped; sheets] for edge in (low, high))
 
     # Media, from the straight centroid; checked below at the quadrature points.
     names = Dict{String,Medium}()
@@ -393,8 +424,10 @@ function dg_mesh(scene::Scene{2}, settings::NodalDGTD, units::OpticalUnits; peri
     lobatto = lobatto_points(ref.N)
     ε_min = minimum(m.eps_inf for m in media)
     limit = 2 / 3 * (lobatto[2] - lobatto[1]) * minimum(size_k) * sqrt(min(1.0, ε_min))
-    return DGMesh(ref, mesh, npad, x, y, medium, media, exterior, rx, sx, ry, sy, Jk, nx, ny, fscale,
-                  curved, curved_id, Gq, Wk, nq, sJq, size_k, limit, settings.courant * limit, periodic)
+    m = DGMesh(ref, mesh, npad, x, y, medium, media, exterior, rx, sx, ry, sy, Jk, nx, ny, fscale,
+               curved, curved_id, Gq, Wk, nq, sJq, size_k, limit, settings.courant * limit, periodic, nothing)
+    isempty(sheets) && return m
+    return with_film(m, film_mesh!(m, scene, layers, sheets, owners, units))
 end
 
 """

@@ -44,6 +44,24 @@ function disk_mesh(; center, radius, rings)
 end
 
 """
+    cut_mesh(mesh, a, at, d) -> mesh
+
+The mesh cut along the plane x_a = `at` (m), which its faces must follow, with everything
+behind the plane moved by `d`: the empty layer that a film of thickness d needs.
+"""
+function cut_mesh(mesh, a, at, d)
+    behind(p) = p[a] > at * (1 + 1e-9)
+    shift(p) = Base.setindex(p, p[a] + d, a)
+    points = [behind(p) ? shift(p) : p for p in mesh.points]
+    copies = Dict{Int,Int}()                        # the points of the plane, for the elements behind it
+    cells = map(MP.simplices(mesh)) do cell
+        sum(mesh.points[v][a] for v in cell) > length(cell) * at || return cell
+        return map(v -> behind(mesh.points[v]) ? v : get!(() -> length(push!(points, shift(mesh.points[v]))), copies, v), cell)
+    end
+    return typeof(mesh)(points, cells)
+end
+
+"""
     rectangle_mesh(; size, n) -> TriangleMesh
 
 The rectangle 0 ≤ x ≤ size[1], 0 ≤ y ≤ size[2] (m) cut into n[1] × n[2] squares, each

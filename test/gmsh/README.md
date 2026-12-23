@@ -53,6 +53,31 @@ layer hides it. Set `refine_pml = false` only for a controlled resolution study.
 The existing DG layer warning still applies. Fine layers on a large 3D surface
 can require many tetrahedra. Inspect the mesh before allocating device arrays.
 
+## Thin films
+
+With `NodalDGTD(film = SheetFilmGSTC())` or `film = VolumetricFilm()` the mesh leaves the
+layer of each thin box or slab empty over the whole cross-section of the scene. Its two sides
+carry the same faces under the facet names `film/<i>/below` and `film/<i>/above`.
+A film face must follow every visible material edge, and the medium over it must
+be constant across the thickness. A later shape that partly covers a film can
+violate this condition. Split the geometry at the actual material boundary.
+A round hole or a disk inside the layer needs `VolumetricFilm`, whose flat elements
+follow the side of a cylinder along the normal of the film.
+
+Waves can propagate through a sheet. Keep the total-field injection boundary
+on one side of the entire gap, including regions containing only vacuum.
+Place dipoles and point traces outside the gap. A flux surface can cross it
+along film edges. Keep every part of a dispersive coating outside the CPML.
+
+Pass the same film selection when reusing a mesh. You can switch between
+sheet and volumetric treatments when they select the same layers.
+
+```julia
+film = SheetFilmGSTC()
+mesh = generate_mesh(model, GmshMesher(h_max = 0.1e-6); degree = 3, film, save = "film.msh")
+ws = discretize(model, NodalDGTD(; mesh, degree = 3, film))
+```
+
 ## Reusing a mesh
 
 ```julia
@@ -62,6 +87,11 @@ mesh = generate_mesh(model, options; degree = 3, save = "guide.msh")
 restored = read_msh("guide.msh")
 ws = discretize(model, NodalDGTD(mesh = restored, degree = 3))
 ```
+
+Generated files use ASCII MSH 4.1 with SI coordinates, bounding boxes and
+periodic translations. Regenerate earlier periodic or sheet files whose
+translations were saved in normalized CAD units. Keep the physical groups
+`film/<i>/below` and `film/<i>/above` intact.
 
 The file stores first-order simplices. At assembly the solver projects
 high-order material interface nodes onto analytic circles, spheres and cylinder

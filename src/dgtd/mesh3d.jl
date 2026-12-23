@@ -40,6 +40,9 @@ struct TetrahedronMesh <: DGGeometryMesh
     end
 end
 
+simplices(m::TetrahedronMesh) = m.tetrahedra
+simplex_faces(::TetrahedronMesh) = TET_FACES
+
 Base.show(io::IO, m::TetrahedronMesh) =
     print(io, "TetrahedronMesh(", length(m.points), " points, ", length(m.tetrahedra), " tetrahedra)")
 
@@ -65,7 +68,8 @@ The 3D tetrahedral mesh of a [`NodalDGTD`](@ref) workspace in internal units:
 - `dt_limit`: the estimated Maxwell time step on this mesh, which
   [`discretize`](@ref) measures ([`stable_time_step`](@ref)); `dt`, the time step used.
   [`dg_mesh`](@ref) leaves both at 0;
-- `periodic`: the periodic axes, whose two ends `exterior` joins.
+- `periodic`: the periodic axes, whose two ends `exterior` joins;
+- `film`: the film elements, as in [`DGMesh`](@ref).
 """
 struct DGMesh3D <: AbstractDGMesh{3}
     ref::ReferenceTetrahedron
@@ -90,12 +94,17 @@ struct DGMesh3D <: AbstractDGMesh{3}
     dt_limit::Float64
     dt::Float64
     periodic::NTuple{3,Bool}
+    film::Union{Nothing,FilmMesh}
 end
 
 "The same mesh with the measured limit `dt_limit` and the time step `dt` set."
 with_time_step(m::DGMesh3D, dt_limit, dt) =
     DGMesh3D(m.ref, m.mesh, m.npad, m.x, m.y, m.z, m.medium, m.media, m.exterior, m.vol, m.J, m.face_n,
-             m.fscale, m.curved, m.curved_id, m.invJq, m.nq, m.sJq, m.size, Float64(dt_limit), Float64(dt), m.periodic)
+             m.fscale, m.curved, m.curved_id, m.invJq, m.nq, m.sJq, m.size, Float64(dt_limit), Float64(dt), m.periodic, m.film)
+
+with_film(m::DGMesh3D, film) =
+    DGMesh3D(m.ref, m.mesh, m.npad, m.x, m.y, m.z, m.medium, m.media, m.exterior, m.vol, m.J, m.face_n,
+             m.fscale, m.curved, m.curved_id, m.invJq, m.nq, m.sJq, m.size, m.dt_limit, m.dt, m.periodic, film)
 
 nelements(m::DGMesh3D) = size(m.x, 2)
 nnodes(m::DGMesh3D) = size(m.x, 1)
@@ -131,7 +140,7 @@ end
 
 Identify faces and edges on spheres or cylindrical walls that sit on a material
 interface or on the outer boundary of `mesh`, leaving out the faces `joined` across a
-periodic axis.
+periodic axis or a film.
 """
 function curved_surfaces_3d(scene::Scene{3}, mesh::TetrahedronMesh, owners, element_medium, joined)
     surfaces = Tuple{NTuple{3,Float64},Float64,Int}[]
@@ -315,11 +324,12 @@ end
 
 Build the 3D tetrahedral mesh in internal units: curve sphere surfaces, check conformity
 and media, match neighbour face nodes (across the `periodic` axes too), and precompute
-straight and curved WADG geometric factors. The time step is set later by [`discretize`](@ref), which measures it on the
-assembled operator.
+straight and curved WADG geometric factors, and add film elements as in 2D. The time step is
+set later by [`discretize`](@ref), which measures it on the assembled operator.
 """
 function dg_mesh(scene::Scene{3}, settings::NodalDGTD{TetrahedronMesh}, units::OpticalUnits;
                  pad::Bool = false, periodic::NTuple{3,Bool} = (false, false, false))
+    layers = film_layers(scene, settings.film)
     scene = with_images(scene, periodic)
     mesh, ref = settings.mesh, ReferenceTetrahedron(settings.degree)
     K, Np, Nfp = length(mesh.tetrahedra), nnodes(ref), nface_nodes(ref)
@@ -343,7 +353,8 @@ function dg_mesh(scene::Scene{3}, settings::NodalDGTD{TetrahedronMesh}, units::O
     check_face_sides(mesh.points, mesh.tetrahedra, owners)
     check_conforming_3d(mesh, owners)
     wrapped = periodic_faces(mesh.points, owners, L, periodic)
-    joined = Set(face for (low, high, _) in wrapped for face in (low, high))
+    sheets = film_faces(mesh.points, mesh.tetrahedra, owners, layers, L, mesh.tags)
+    joined = Set(face for (low, high, _) in [wrapped; sheets] for face in (low, high))
 
     # Media from straight centroid; verified below at all volume quadrature points.
     names = Dict{String,Medium}()
@@ -504,8 +515,10 @@ function dg_mesh(scene::Scene{3}, settings::NodalDGTD{TetrahedronMesh}, units::O
         end
     end
 
-    return DGMesh3D(ref, mesh, npad, x, y, z, medium, media, exterior, vol, Jk, face_n, fscale,
-                    curved, curved_id, invJq, nq, sJq, size_k, 0.0, 0.0, periodic)
+    m = DGMesh3D(ref, mesh, npad, x, y, z, medium, media, exterior, vol, Jk, face_n, fscale,
+                 curved, curved_id, invJq, nq, sJq, size_k, 0.0, 0.0, periodic, nothing)
+    isempty(sheets) && return m
+    return with_film(m, film_mesh!(m, scene, layers, sheets, owners, units))
 end
 
 """

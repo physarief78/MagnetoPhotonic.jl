@@ -43,7 +43,7 @@ const attempts = 6         # meshes tried before giving up on a target
 include("geometry.jl")
 include("groups.jl")
 
-function generate(model, options, degree, save)
+function generate(model, options, degree, save, film)
     D = MP.dimension(model.scene)
     D in (2, 3) || throw(ArgumentError("DG meshing requires a 2D or 3D scene"))
     save === nothing || check_path(save)
@@ -58,11 +58,12 @@ function generate(model, options, degree, save)
                 "Mesh.MeshSizeFromPoints" => 0,
                 "Mesh.Algorithm3D" => 10,                 # HXT. Delaunay leaves flat cells on spheres
                 "Mesh.ElementOrder" => 1, "Mesh.RecombineAll" => 0,
-                "Mesh.MshFileVersion" => 4.1, "Mesh.SaveAll" => 0,
+                "Mesh.MshFileVersion" => 4.1, "Mesh.SaveAll" => 0, "Mesh.Binary" => 0,
                 "Mesh.ScalingFactor" => scale, "General.NumThreads" => 1]
     scene = MP.with_images(model.scene, MP.periodic_axes(model, Val(D)))
+    films = MP.film_layers(model.scene, film)
     return with_model(settings) do
-        layers, walls = geometry(model, scale, hi / scale, options, degree)
+        layers, walls = geometry(model, scale, hi / scale, options, degree, films)
         for attempt in 1:attempts
             grid.generate(D)
             mesh = extract(Val(D), scale, Dict{Int,String}())
@@ -70,7 +71,7 @@ function generate(model, options, degree, save)
             ratio = isempty(layers) ? 0.0 : layer_ratio(model, mesh, degree)
             thin = ratio > 1 + 1e-10
             if isnothing(region) && !thin
-                save === nothing || gmsh.write(abspath(save))
+                save === nothing || write_mesh(abspath(save), scale)
                 return mesh
             end
             if region !== nothing
@@ -92,6 +93,59 @@ function generate(model, options, degree, save)
                 end
             end
             grid.clear()
+        end
+    end
+end
+
+# Mesh.ScalingFactor converts node coordinates to metres, but leaves the
+# periodic translations in CAD units and rescales entity boxes about their
+# centres. Rebuild those two small metadata sections of our ASCII MSH 4.1
+# export. External files are never rewritten or implicitly rescaled.
+function write_mesh(path, scale)
+    mktempdir() do dir
+        file = joinpath(dir, "mesh.msh")
+        gmsh.write(file)
+        open(file) do input
+            open(path, "w") do output
+                for line in eachline(input)
+                    println(output, line)
+                    if line == raw"$Entities"
+                        counts = readline(input)
+                        println(output, counts)
+                        for (i, count) in enumerate(parse.(Int, split(counts))), _ in 1:count
+                            fields = String.(split(readline(input)))
+                            tag = parse(Int, first(fields))
+                            coords = i == 1 ? parse.(Float64, fields[2:4]) :
+                                     gmsh.model.getBoundingBox(i - 1, tag)
+                            fields[2:length(coords)+1] .= string.(scale .* coords)
+                            println(output, join(fields, " "))
+                        end
+                    elseif line == raw"$Periodic"
+                        write_periodic(output, input, scale)
+                    end
+                end
+            end
+        end
+    end
+end
+
+function write_periodic(output, input, scale)
+    links = parse(Int, readline(input))
+    println(output, links)
+    for _ in 1:links
+        println(output, readline(input))       # dimension, slave and master
+        affine = String.(split(readline(input)))
+        # Only the translation column of a 4×4 affine map has length units.
+        if first(affine) == "16"
+            for j in (5, 9, 13)
+                affine[j] = string(scale * parse(Float64, affine[j]))
+            end
+        end
+        println(output, join(affine, " "))
+        nodes = parse(Int, readline(input))
+        println(output, nodes)
+        for _ in 1:nodes
+            println(output, readline(input))
         end
     end
 end

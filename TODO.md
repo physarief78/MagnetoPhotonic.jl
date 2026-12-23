@@ -24,3 +24,13 @@ default and validate any positive frequency shift for the intended band.
 Retain CPU and CUDA parity, allocation and memory checks when changing the
 layer equations or storage. See `test/dg_cfs.jl`, `test/dg_cfs_bias.jl`
 and `test/dg_safety.jl` for the package regressions.
+
+# Stop 3.1 follow-up — thin films
+
+- [ ] Reach the plan's target of more than 50 times the speed at equal accuracy. For a
+  magnetized 8 nm film across a Si₃N₄ guide on an RTX 3050, a sheet takes 39 s, one layer
+  of flat elements 76 s and a Yee grid with 2 nm cells in the film 177 s, all within
+  0.001 in T. Compare the cheapest converged run of each solver, at equal error in
+  reflection, absorption and rotation too. Local time stepping (stop 5.1) changes the
+  cost of resolved films.
+- [ ] Compare the rotation at 800 nm with a measurement. The tests cover the model alone.

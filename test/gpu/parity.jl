@@ -171,6 +171,8 @@ cell(backend) = (dg_cell(backend; every = 50)[1], 27e-15)
 cavity(backend) = dg_cavity(backend; every = 50)
 cell_3d(backend) = (dg_cell_3d(backend; every = 50)[1], 27e-15)
 ball(backend) = dg_ball(backend; every = 50)
+film(backend) = (dg_film(2, backend; every = 50)[1], 27e-15)
+film_3d(backend) = (dg_film(3, backend; every = 50)[1], 27e-15)
 
 "The fields of either kind of workspace, as one array."
 state(ws::MP.YeeWorkspace) = (Array(ws.E), Array(ws.H))
@@ -197,7 +199,7 @@ end
 
 @testset "CPU and CUDA agree in Float64" begin
     for build in (heated_line, dipole_plane, sphere_cell, smoothed_cell, yee_rod, dg_square, dg_rod, dg3d_box, dg3d_sphere,
-                  cell, cavity, cell_3d, ball)
+                  cell, cavity, cell_3d, ball, film, film_3d)
         cpu, tstop = build(MP.KernelAbstractions.CPU())
         gpu, _ = build(CUDABackend())
         r_cpu, r_gpu = solve!(cpu; tstop), solve!(gpu; tstop)

@@ -34,6 +34,10 @@ acts_on(::DispersivePoles) = (EStep(),)
 scene_media(scene) = unique!([scene.background; [s.medium for s in scene.shapes]])
 
 function check_pole_terms(terms, media)
+    magnetization(terms) === nothing && for m in media
+        is_gyrotropic(m) && throw(ArgumentError(
+            "$m has poles with omega_c. Include VoigtGyrotropy(magnetization = …) in terms, or leave omega_c out."))
+    end
     any(t -> t isa DispersivePoles, terms) && return nothing
     for m in media
         is_dispersive(m) && throw(ArgumentError(
@@ -298,6 +302,8 @@ end
 # by the same Runge–Kutta stages as the fields:
 #
 #     ∂ₜP = J̃ + S₁ E,    ∂ₜJ̃ = (S − γ S₁) E − ω₀² P − γ J̃,    ε∞ ∂ₜE = ∇ × H − Σ ∂ₜP.
+#
+# A magnetization adds ω_c m × J̃ to ∂ₜJ̃ (terms/voigt_gyrotropy.jl).
 
 "Coefficients of one pole in internal units, for the rates of [`pole_rates`](@ref)."
 struct PoleRates{T}
@@ -317,13 +323,26 @@ The rates of one pole; ∂ₜP is also the current that enters Ampère's law.
     return ∂P, (c.S - c.γ * c.S₁) * E - c.ω₀² * P - c.γ * J̃
 end
 
-struct DispersivePolesDGState{L,A,I,Cf,V,K}
+"The number of poles of each medium and their [`PoleRates`](@ref), poles × media, on the host."
+function pole_table(media, T, units)
+    T₀ = unit_scale(units, Time())
+    npoles = Int32[length(md.poles) for md in media]
+    coeff = fill(PoleRates{T}(0, 0, 0, 0), max(1, maximum(npoles; init = 0)), length(media))
+    for (id, md) in enumerate(media), (k, law) in enumerate(md.poles)
+        (; S, S₁, ω₀², γ) = pole_parameters(law)
+        coeff[k, id] = PoleRates{T}(S * T₀^2, S₁ * T₀, ω₀² * T₀^2, γ * T₀)
+    end
+    return npoles, coeff
+end
+
+struct DispersivePolesDGState{L,A,I,Cf,G,V,K}
     layout::L
     elements::I         # the dispersive elements
     slot::I             # position of each element among them, or 0
     medium::I           # medium of each, a column of coeff
     npoles::I           # number of poles of each medium
     coeff::Cf           # PoleRates{T}, poles × media
+    gyration::G         # ω_c m, poles × media, or nothing
     inv_eps::A          # 1/ε∞ of each dispersive element
     P::V                # Np × 2 × poles × elements, for Eˣ and Eʸ
     J::V
@@ -334,16 +353,9 @@ end
 
 function instantiate_term(::DispersivePoles, m::DGMesh, ctx)
     T, backend = field_type(ctx.precision), ctx.backend
-    T₀ = unit_scale(ctx.units, Time())
     elements = [k for k in 1:nelements(m) if is_dispersive(m.media[m.medium[k]])]
-    npoles = Int32[length(md.poles) for md in m.media]
-    Kp = max(1, maximum(npoles; init = 0))
-    coeff = fill(PoleRates{T}(0, 0, 0, 0), Kp, length(m.media))
-    for (id, md) in enumerate(m.media), (k, law) in enumerate(md.poles)
-        (; S, S₁, ω₀², γ) = pole_parameters(law)
-        coeff[k, id] = PoleRates{T}(S * T₀^2, S₁ * T₀, ω₀² * T₀^2, γ * T₀)
-    end
-    dims = (m.npad, 2, Kp, length(elements))
+    npoles, coeff = pole_table(m.media, T, ctx.units)
+    dims = (m.npad, 2, size(coeff, 1), length(elements))
     zero_array() = device_zeros(backend, T, dims...)
     layout = dg_layout(backend)
     slot = zeros(Int32, nelements(m))
@@ -351,16 +363,18 @@ function instantiate_term(::DispersivePoles, m::DGMesh, ctx)
     return DispersivePolesDGState(layout, to_device(backend, Int32.(elements)), to_device(backend, slot),
                                   to_device(backend, Int32.(m.medium[elements])),
                                   to_device(backend, npoles), to_device(backend, coeff),
+                                  to_device(backend, gyration_table(m.media, T, ctx.units, ctx.terms)),
                                   to_device(backend, T[1 / m.media[m.medium[k]].eps_inf for k in elements]),
                                   zero_array(), zero_array(), zero_array(), zero_array(), dg_poles!(backend))
 end
 
 # CPU: the element kernels of LinearMaxwell apply the poles of their element.
-struct PolesLocal{I,Cf,V}
+struct PolesLocal{I,Cf,G,V}
     slot::I
     medium::I
     npoles::I
     coeff::Cf
+    gyration::G
     P::V
     J::V
     rP::V
@@ -368,83 +382,90 @@ struct PolesLocal{I,Cf,V}
 end
 Adapt.@adapt_structure PolesLocal
 
-dg_local(s::DispersivePolesDGState{ElementKernels}) = PolesLocal(s.slot, s.medium, s.npoles, s.coeff, s.P, s.J, s.rP, s.rJ)
+dg_local(s::DispersivePolesDGState{ElementKernels}) =
+    PolesLocal(s.slot, s.medium, s.npoles, s.coeff, s.gyration, s.P, s.J, s.rP, s.rJ)
 
 # Add −ε∞⁻¹ ∂ₜP to the rates of E at the nodes of element k and advance the poles, the nodes
 # in SIMD lanes. A pole with ω₀ = 0 (Drude) never needs P, which stays zero.
 @inline function local_rates!(v::PolesLocal, fx, fy, fH, q, k, ie, a, b, dt, t, vnp)
     @inbounds d = Int(v.slot[k])
     d == 0 && return nothing
-    pole_component!(fx, v, 1, d, q, k, ie, a, b, dt, vnp)
-    pole_component!(fy, v, 2, d, q, k, ie, a, b, dt, vnp)
+    @inbounds md = Int(v.medium[d])
+    for p in 1:Int(@inbounds v.npoles[md])
+        G = turning(v.gyration, p, md, i -> (@inbounds(v.J[i, 1, p, d]), @inbounds(v.J[i, 2, p, d]), zero(a)), vnp)
+        pole_component!(fx, v, G, 1, p, md, d, q, k, ie, a, b, dt, vnp)
+        pole_component!(fy, v, G, 2, p, md, d, q, k, ie, a, b, dt, vnp)
+    end
     return nothing
 end
 
-@inline function pole_component!(f, v::PolesLocal, c, d, q, k, ie, a, b, dt, ::Val{NP}) where {NP}
+@inline function pole_component!(f, v::PolesLocal, G, c, p, md, d, q, k, ie, a, b, dt, ::Val{NP}) where {NP}
     @inbounds begin
-        md = Int(v.medium[d])
         P, J, rP, rJ = v.P, v.J, v.rP, v.rJ
-        for p in 1:Int(v.npoles[md])
-            cf = v.coeff[p, md]
-            if iszero(cf.ω₀²)
-                @simd ivdep for i in 1:NP
-                    ∂P, ∂J = pole_rates(cf, zero(a), J[i, c, p, d], q[i, c, k])
-                    f[i] -= ie * ∂P
-                    r_J = a * rJ[i, c, p, d] + dt * ∂J
-                    rJ[i, c, p, d] = r_J
-                    J[i, c, p, d] += b * r_J
-                end
-            else
-                @simd ivdep for i in 1:NP
-                    ∂P, ∂J = pole_rates(cf, P[i, c, p, d], J[i, c, p, d], q[i, c, k])
-                    f[i] -= ie * ∂P
-                    r_P = a * rP[i, c, p, d] + dt * ∂P
-                    r_J = a * rJ[i, c, p, d] + dt * ∂J
-                    rP[i, c, p, d], rJ[i, c, p, d] = r_P, r_J
-                    P[i, c, p, d] += b * r_P
-                    J[i, c, p, d] += b * r_J
-                end
+        cf = v.coeff[p, md]
+        if iszero(cf.ω₀²)
+            @simd ivdep for i in 1:NP
+                ∂P, ∂J = pole_rates(cf, zero(a), J[i, c, p, d], q[i, c, k])
+                f[i] -= ie * ∂P
+                r_J = a * rJ[i, c, p, d] + dt * turned(∂J, G, i, c)
+                rJ[i, c, p, d] = r_J
+                J[i, c, p, d] += b * r_J
+            end
+        else
+            @simd ivdep for i in 1:NP
+                ∂P, ∂J = pole_rates(cf, P[i, c, p, d], J[i, c, p, d], q[i, c, k])
+                f[i] -= ie * ∂P
+                r_P = a * rP[i, c, p, d] + dt * ∂P
+                r_J = a * rJ[i, c, p, d] + dt * turned(∂J, G, i, c)
+                rP[i, c, p, d], rJ[i, c, p, d] = r_P, r_J
+                P[i, c, p, d] += b * r_P
+                J[i, c, p, d] += b * r_J
             end
         end
     end
     return nothing
 end
 
-# GPU: one work-item per node.
+# GPU: one work-item per node. It loads all values of a pole before it stores any: the compiler
+# cannot tell whether two arrays overlap, so a load that follows a store would wait for it.
 
 @kernel function dg_poles!(res, P, J, rP, rJ, @Const(q), @Const(elements), @Const(medium), @Const(npoles),
-                           @Const(coeff), @Const(inv_eps), a, b, dt)
+                           @Const(coeff), gyration, @Const(inv_eps), a, b, dt)
     i, d = @index(Global, NTuple)
     @inbounds begin
         k, md = Int(elements[d]), Int(medium[d])
-        for c in 1:2
-            E = q[i, c, k]
-            current = zero(E)
-            for p in 1:Int(npoles[md])
-                ∂P, ∂J = pole_rates(coeff[p, md], P[i, c, p, d], J[i, c, p, d], E)
-                current += ∂P
-                r_P = a * rP[i, c, p, d] + dt * ∂P
-                r_J = a * rJ[i, c, p, d] + dt * ∂J
-                rP[i, c, p, d], rJ[i, c, p, d] = r_P, r_J
-                P[i, c, p, d] += b * r_P
-                J[i, c, p, d] += b * r_J
+        E_1, E_2 = q[i, 1, k], q[i, 2, k]
+        current_1 = current_2 = zero(E_1)
+        for p in 1:Int(npoles[md])
+            pole = coeff[p, md]
+            Base.Cartesian.@nexprs 2 c -> (P_c = P[i, c, p, d]; J_c = J[i, c, p, d]; rP_c = rP[i, c, p, d]; rJ_c = rJ[i, c, p, d])
+            G = turning(gyration, p, md, (J_1, J_2, zero(J_1)))
+            Base.Cartesian.@nexprs 2 c -> begin
+                ∂P, ∂J = pole_rates(pole, P_c, J_c, E_c)
+                current_c += ∂P
+                rP_c = a * rP_c + dt * ∂P
+                rJ_c = a * rJ_c + dt * turned(∂J, G, c)
             end
-            res[i, c, k] -= dt * inv_eps[d] * current
+            Base.Cartesian.@nexprs 2 c -> begin
+                rP[i, c, p, d], rJ[i, c, p, d] = rP_c, rJ_c
+                P[i, c, p, d], J[i, c, p, d] = P_c + b * rP_c, J_c + b * rJ_c
+            end
         end
+        Base.Cartesian.@nexprs 2 c -> res[i, c, k] -= dt * inv_eps[d] * current_c
     end
 end
 
 function apply_term!(s::DispersivePolesDGState{NodeKernels}, ws, ::RKStage, info)
     isempty(s.elements) && return nothing
     T = eltype(ws.q)
-    s.update!(ws.res, s.P, s.J, s.rP, s.rJ, ws.q, s.elements, s.medium, s.npoles, s.coeff, s.inv_eps,
+    s.update!(ws.res, s.P, s.J, s.rP, s.rJ, ws.q, s.elements, s.medium, s.npoles, s.coeff, s.gyration, s.inv_eps,
               T(info.a), T(info.b), T(info.dt); ndrange = (size(ws.q, 1), length(s.elements)))
     return nothing
 end
 
 # 3D Nodal DGTD: poles for all three electric field components (Eˣ, Eʸ, Eᶻ).
 
-struct DispersivePolesDG3DState{L,S,A,I,Cf,V,K}
+struct DispersivePolesDG3DState{L,S,A,I,Cf,G,V,K}
     layout::L
     vnp::S
     elements::I
@@ -453,6 +474,7 @@ struct DispersivePolesDG3DState{L,S,A,I,Cf,V,K}
     medium::I
     npoles::I
     coeff::Cf
+    gyration::G
     inv_eps::A
     P::V                # Np × elements × 3 × poles
     J::V
@@ -469,16 +491,9 @@ set_starts_stage!(s::DispersivePolesDG3DState, flag::Bool) = (s.starts_stage[] =
 
 function instantiate_term(::DispersivePoles, m::DGMesh3D, ctx)
     T, backend = field_type(ctx.precision), ctx.backend
-    T₀ = unit_scale(ctx.units, Time())
     elements = Int32[k for k in 1:nelements(m) if is_dispersive(m.media[m.medium[k]])]
-    npoles = Int32[length(md.poles) for md in m.media]
-    Kp = max(1, maximum(npoles; init = 0))
-    coeff = fill(PoleRates{T}(0, 0, 0, 0), Kp, length(m.media))
-    for (id, md) in enumerate(m.media), (k, law) in enumerate(md.poles)
-        (; S, S₁, ω₀², γ) = pole_parameters(law)
-        coeff[k, id] = PoleRates{T}(S * T₀^2, S₁ * T₀, ω₀² * T₀^2, γ * T₀)
-    end
-    dims = (m.npad, length(elements), 3, Kp)
+    npoles, coeff = pole_table(m.media, T, ctx.units)
+    dims = (m.npad, length(elements), 3, size(coeff, 1))
     zero_array() = device_zeros(backend, T, dims...)
     layout = dg_layout(backend)
     slot = zeros(Int32, nelements(m))
@@ -488,16 +503,18 @@ function instantiate_term(::DispersivePoles, m::DGMesh3D, ctx)
     return DispersivePolesDG3DState(layout, Val(m.npad), to_device(backend, elements), elements, to_device(backend, slot),
                                     to_device(backend, Int32.(m.medium[elements])),
                                     to_device(backend, npoles), to_device(backend, coeff),
+                                    to_device(backend, gyration_table(m.media, T, ctx.units, ctx.terms)),
                                     to_device(backend, T[1 / m.media[m.medium[k]].eps_inf for k in elements]),
                                     zero_array(), zero_array(), zero_array(), zero_array(), Ref(false),
                                     dg3d_poles!(backend, 256))
 end
 
-struct PolesLocal3D{I,Cf,V}
+struct PolesLocal3D{I,Cf,G,V}
     slot::I
     medium::I
     npoles::I
     coeff::Cf
+    gyration::G
     P::V
     J::V
     rP::V
@@ -505,41 +522,43 @@ struct PolesLocal3D{I,Cf,V}
 end
 Adapt.@adapt_structure PolesLocal3D
 
-dg_local(s::DispersivePolesDG3DState{ElementKernels}) = PolesLocal3D(s.slot, s.medium, s.npoles, s.coeff, s.P, s.J, s.rP, s.rJ)
+dg_local(s::DispersivePolesDG3DState{ElementKernels}) =
+    PolesLocal3D(s.slot, s.medium, s.npoles, s.coeff, s.gyration, s.P, s.J, s.rP, s.rJ)
 
 @inline function local_rates_3d!(v::PolesLocal3D, f1, f2, f3, f4, f5, f6, q, k, ie, a, b, dt, t, vnp)
     @inbounds d = Int(v.slot[k])
     d == 0 && return nothing
-    pole_component_3d!(f1, v, 1, d, q, k, ie, a, b, dt, vnp)
-    pole_component_3d!(f2, v, 2, d, q, k, ie, a, b, dt, vnp)
-    pole_component_3d!(f3, v, 3, d, q, k, ie, a, b, dt, vnp)
+    @inbounds md = Int(v.medium[d])
+    for p in 1:Int(@inbounds v.npoles[md])
+        G = turning(v.gyration, p, md, i -> (@inbounds(v.J[i, d, 1, p]), @inbounds(v.J[i, d, 2, p]), @inbounds(v.J[i, d, 3, p])), vnp)
+        pole_component_3d!(f1, v, G, 1, p, md, d, q, k, ie, a, b, dt, vnp)
+        pole_component_3d!(f2, v, G, 2, p, md, d, q, k, ie, a, b, dt, vnp)
+        pole_component_3d!(f3, v, G, 3, p, md, d, q, k, ie, a, b, dt, vnp)
+    end
     return nothing
 end
 
-@inline function pole_component_3d!(f, v::PolesLocal3D, c, d, q, k, ie, a, b, dt, ::Val{NP}) where {NP}
+@inline function pole_component_3d!(f, v::PolesLocal3D, G, c, p, md, d, q, k, ie, a, b, dt, ::Val{NP}) where {NP}
     @inbounds begin
-        md = Int(v.medium[d])
         P, J, rP, rJ = v.P, v.J, v.rP, v.rJ
-        for p in 1:Int(v.npoles[md])
-            cf = v.coeff[p, md]
-            if iszero(cf.ω₀²)
-                @simd ivdep for i in 1:NP
-                    ∂P, ∂J = pole_rates(cf, zero(a), J[i, d, c, p], q[i, c, k])
-                    f[i] -= ie * ∂P
-                    r_J = muladd(a, rJ[i, d, c, p], dt * ∂J)
-                    rJ[i, d, c, p] = r_J
-                    J[i, d, c, p] = muladd(b, r_J, J[i, d, c, p])
-                end
-            else
-                @simd ivdep for i in 1:NP
-                    ∂P, ∂J = pole_rates(cf, P[i, d, c, p], J[i, d, c, p], q[i, c, k])
-                    f[i] -= ie * ∂P
-                    r_P = muladd(a, rP[i, d, c, p], dt * ∂P)
-                    r_J = muladd(a, rJ[i, d, c, p], dt * ∂J)
-                    rP[i, d, c, p], rJ[i, d, c, p] = r_P, r_J
-                    P[i, d, c, p] = muladd(b, r_P, P[i, d, c, p])
-                    J[i, d, c, p] = muladd(b, r_J, J[i, d, c, p])
-                end
+        cf = v.coeff[p, md]
+        if iszero(cf.ω₀²)
+            @simd ivdep for i in 1:NP
+                ∂P, ∂J = pole_rates(cf, zero(a), J[i, d, c, p], q[i, c, k])
+                f[i] -= ie * ∂P
+                r_J = muladd(a, rJ[i, d, c, p], dt * turned(∂J, G, i, c))
+                rJ[i, d, c, p] = r_J
+                J[i, d, c, p] = muladd(b, r_J, J[i, d, c, p])
+            end
+        else
+            @simd ivdep for i in 1:NP
+                ∂P, ∂J = pole_rates(cf, P[i, d, c, p], J[i, d, c, p], q[i, c, k])
+                f[i] -= ie * ∂P
+                r_P = muladd(a, rP[i, d, c, p], dt * ∂P)
+                r_J = muladd(a, rJ[i, d, c, p], dt * turned(∂J, G, i, c))
+                rP[i, d, c, p], rJ[i, d, c, p] = r_P, r_J
+                P[i, d, c, p] = muladd(b, r_P, P[i, d, c, p])
+                J[i, d, c, p] = muladd(b, r_J, J[i, d, c, p])
             end
         end
     end
@@ -547,7 +566,7 @@ end
 end
 
 @kernel unsafe_indices = true function dg3d_poles!(res, P, J, rP, rJ, @Const(q), @Const(elements), @Const(medium),
-                                                   @Const(npoles), @Const(coeff), @Const(inv_eps),
+                                                   @Const(npoles), @Const(coeff), gyration, @Const(inv_eps),
                                                    a, a_res, b, dt, Ntot, ::Val{NP}) where {NP}
     idx = @index(Global, Linear)
     @inbounds if idx ≤ Ntot
@@ -561,27 +580,25 @@ end
         c_1 = c_2 = c_3 = z
         for p in 1:np
             cf = coeff[p, md]
+            Base.Cartesian.@nexprs 3 c -> (J_c = J[i, d, c, p]; rJ_c = a == z ? z : rJ[i, d, c, p])
+            G = turning(gyration, p, md, (J_1, J_2, J_3))
             if iszero(cf.ω₀²)
                 Base.Cartesian.@nexprs 3 c -> begin
-                    jval = J[i, d, c, p]
-                    ∂P, ∂J = pole_rates(cf, z, jval, E_c)
+                    ∂P, ∂J = pole_rates(cf, z, J_c, E_c)
                     c_c += ∂P
-                    r_J = a == z ? dt * ∂J : muladd(a, rJ[i, d, c, p], dt * ∂J)
-                    rJ[i, d, c, p] = r_J
-                    J[i, d, c, p] = muladd(b, r_J, jval)
+                    rJ_c = muladd(a, rJ_c, dt * turned(∂J, G, c))
                 end
             else
+                Base.Cartesian.@nexprs 3 c -> (P_c = P[i, d, c, p]; rP_c = a == z ? z : rP[i, d, c, p])
                 Base.Cartesian.@nexprs 3 c -> begin
-                    pval, jval = P[i, d, c, p], J[i, d, c, p]
-                    ∂P, ∂J = pole_rates(cf, pval, jval, E_c)
+                    ∂P, ∂J = pole_rates(cf, P_c, J_c, E_c)
                     c_c += ∂P
-                    r_P = a == z ? dt * ∂P : muladd(a, rP[i, d, c, p], dt * ∂P)
-                    r_J = a == z ? dt * ∂J : muladd(a, rJ[i, d, c, p], dt * ∂J)
-                    rP[i, d, c, p], rJ[i, d, c, p] = r_P, r_J
-                    P[i, d, c, p] = muladd(b, r_P, pval)
-                    J[i, d, c, p] = muladd(b, r_J, jval)
+                    rP_c = muladd(a, rP_c, dt * ∂P)
+                    rJ_c = muladd(a, rJ_c, dt * turned(∂J, G, c))
                 end
+                Base.Cartesian.@nexprs 3 c -> (rP[i, d, c, p] = rP_c; P[i, d, c, p] = muladd(b, rP_c, P_c))
             end
+            Base.Cartesian.@nexprs 3 c -> (rJ[i, d, c, p] = rJ_c; J[i, d, c, p] = muladd(b, rJ_c, J_c))
         end
         s = -dt * ie
         if a_res == z
@@ -600,7 +617,7 @@ function apply_term!(s::DispersivePolesDG3DState{NodeKernels}, ws, ::RKStage, in
     a = T(info.a)
     a_res = s.starts_stage[] ? a : one(T)
     Ntot = size(ws.q, 1) * length(s.elements)
-    s.update!(ws.res, s.P, s.J, s.rP, s.rJ, ws.q, s.elements, s.medium, s.npoles, s.coeff, s.inv_eps,
+    s.update!(ws.res, s.P, s.J, s.rP, s.rJ, ws.q, s.elements, s.medium, s.npoles, s.coeff, s.gyration, s.inv_eps,
               a, a_res, T(info.b), T(info.dt), Ntot, s.vnp; ndrange = 256 * cld(Ntot, 256))
     return nothing
 end

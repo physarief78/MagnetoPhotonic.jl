@@ -1,6 +1,12 @@
 # DG models with a point dipole, flux spectra and an energy ledger, in periodic cells and on
 # curved meshes. The allocation, energy and CPU-GPU checks share them.
 
+"Drift of the total of an energy ledger, relative to the largest energy in it."
+drift(e) = maximum(abs, e.total .- e.total[1]) / max(maximum(abs, e.stored), maximum(abs, e.dissipated), maximum(abs, e.outflow))
+
+uniform_mesh(size::NTuple{2}, n) = rectangle_mesh(; size, n)
+uniform_mesh(size::NTuple{3}, n) = box_mesh_3d(; size, n)
+
 "A dipole at r. In 3D its moment (A s m) is small, so that its energy does not hide that of a pulse of 1 V/m."
 dg_dipole(r, polarization) = PointDipole(position = r; polarization, wavelength = 700e-9, duration = 4e-15,
                                          moment = length(r) == 2 ? 1e-24 : 1e-31)
@@ -35,6 +41,55 @@ function dg_cell_3d(backend = BACKEND; every = 1000, degree = 2, precision = Flo
                     t = FluxSpectrum(position = 1.8e-6, wavelengths = [650e-9, 800e-9], axis = :z),
                     ledger = EnergyLedger(; every, box = ((0.0, 0.0, 0.5e-6), (p, p, 1.9e-6)))))
     ws = discretize(model, NodalDGTD(; mesh = box_mesh_3d(size = scene.size, n = (4, 4, 24)), degree); backend, precision, verbose = false)
+    return ws, 45e-15
+end
+
+"""
+GdFeCo with the refractive indices of Gd26Fe65Co9 at 800 and 532 nm, 2.66 + 3.604i and
+1.792 + 2.650i. At 532 nm those of the two circular waves differ by the measured
+0.0291 + 0.0494i (Khorsand et al., Phys. Rev. Lett. 108, 127205 (2012)).
+"""
+gdfeco() = Medium("GdFeCo"; eps_inf = 4.545,
+    poles = (Drude(omega_p = 1.006e16, gamma = 1e15, omega_c = -5.1e13),
+             Lorentz(delta_eps = 8.458, omega_0 = 2.5e15, gamma = 2e15, omega_c = -5.3e13),
+             Lorentz(delta_eps = 3.228, omega_0 = 5e15, gamma = 4e15)))
+
+"A lossy medium whose poles turn as fast as light does."
+strong_gyrotropy() = Medium("strong"; eps_inf = 4.0,
+    poles = (Drude(omega_p = 1.2e16, gamma = 2e15, omega_c = 3e15),
+             Lorentz(delta_eps = 3.0, omega_0 = 4e15, gamma = 1e15, omega_c = -1.5e15)))
+
+const AXES = (:x, :y, :z)
+"The axes of a scene from the axes (normal, first tangent, second tangent) of a film. In 2D the first tangent lies in the plane."
+scene_axes(D, axis) = t -> D == 2 ? (axis == 1 ? (t[1], t[2]) : (t[2], t[1])) : Tuple(t[mod1(a - axis + 1, 3)] for a in 1:3)
+"The axes of the scene along the normal and the tangents of the film."
+film_frame(D, axis) = D == 2 ? (axis, 3 - axis, 3) : Tuple(mod1.(axis .+ (0:2), 3))
+"The names of the axes along the film."
+tangents(D, axis) = Tuple(AXES[a] for a in film_frame(D, axis)[2:D])
+
+"""
+    dg_film(D, backend; film, axis, medium, …)
+
+A dipole next to a magnetized patch of an 8 nm film, normal to `axis`. The layer of the film
+runs through a CPML along its first tangent and repeats along the second one in 3D. A flux
+plane and the box of a ledger cross it.
+"""
+function dg_film(D, backend = BACKEND; film = SheetFilmGSTC(), axis = 1, medium = strong_gyrotropy(), every = 1000,
+                 degree = 4, precision = Float64Precision(), courant = 0.9)
+    d, at, order, (n, t₁, t₂) = 8e-9, 1.0e-6, scene_axes(D, axis), AXES[collect(film_frame(D, axis))]
+    size, cells = (2.0e-6, 1.2e-6, 0.4e-6), (10, 6, 2)
+    scene = Scene(size = order(size .+ (d, 0.0, 0.0))) do s
+        add!(s, Box(medium; from = order((at, 0.4e-6, 0.0)), to = order((at + d, 0.6e-6, 0.2e-6))))
+    end
+    plane(position, axis) = FluxSpectrum(; position, axis, wavelengths = [650e-9, 800e-9])
+    model = MaxwellModel(scene;
+        terms = (LinearMaxwell(), DispersivePoles(), VoigtGyrotropy(magnetization = D == 2 ? (0, 0, 1) : (0.6, -0.5, 0.62))),
+        sources = (dg_dipole(order((at + d + 0.13e-6, 0.55e-6, 0.17e-6)), t₁),),
+        boundaries = (CPML(thickness = 0.4e-6), (D == 3 ? (Periodic(t₂),) : ())...),
+        monitors = (r = plane(0.6e-6, n), t = plane(1.4e-6 + d, n), along = plane(0.6e-6, t₁),
+                    ledger = EnergyLedger(; every, box = (order((0.4e-6, 0.4e-6, 0.0)), order((1.6e-6 + d, 0.8e-6, 0.4e-6))))))
+    mesh = cut_mesh(uniform_mesh(order(size), order(cells)), axis, at, d)
+    ws = discretize(model, NodalDGTD(; mesh, degree, film, courant); backend, precision, verbose = false)
     return ws, 45e-15
 end
 

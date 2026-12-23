@@ -85,6 +85,41 @@ function maxwell_rates!(ws::DGWorkspace{DGMesh3D})
 end
 
 """
+    film_frequency(m) -> ω
+
+The highest angular frequency (internal units) at which the films of a DG mesh exchange
+energy with the elements next to them, 0 without films. The mean E of a film element has the
+inertia d ε∞ and drives, through the lift of the faces with the largest eigenvalue λ, the
+jump of H; the mean H has the inertia d and drives the jump of E. The jumps carry the inertia
+of the slopes in the film too (terms/sheet_film.jl):
+
+    ω_E² = Λ_H / (d ε∞ (1 + d/12 Λ_H)),  Λ_H = λ (s⁻ + s⁺),
+    ω_H² = Λ_E / (d (1 + d/12 ε∞ Λ_E)),  Λ_E = λ (s⁻/ε⁻ + s⁺/ε⁺),    s = sJ/J.
+"""
+function film_frequency(m::AbstractDGMesh)
+    f = m.film
+    f === nothing && return 0.0
+    λ = maximum(f.ref.λ)
+    return maximum(1:length(f)) do e
+        d, ε = f.thickness[e], f.media[f.medium[e]].eps_inf
+        s = [m.fscale[f.face[i, e], f.element[i, e]] for i in 1:2]
+        Λ_H, Λ_E = λ * sum(s), λ * sum(s[i] / m.media[m.medium[f.element[i, e]]].eps_inf for i in 1:2)
+        sqrt(max(Λ_H / (d * ε * (1 + d / 12 * Λ_H)), Λ_E / (d * (1 + d / 12 * ε * Λ_E))))
+    end
+end
+
+"""
+    maxwell_step_limit(m::DGMesh) -> Δt (internal units)
+
+Estimate of the stable time step of the Maxwell operator of a 2D mesh with the five-stage
+method: the rule for the elements, and 3/ω with the [`film_frequency`](@ref) ω of its films.
+Against the eigenvalues of the whole operator the smaller of the two was below the stable
+step in 96 cases (degrees 2 and 4, elements of 50 to 400 nm, films of 2 to 20 nm, ε∞ of 1 to
+10 inside and 1 to 4 outside), by 1 % in the tightest.
+"""
+maxwell_step_limit(m::DGMesh) = m.film === nothing ? m.dt_limit : min(m.dt_limit, 3 / film_frequency(m))
+
+"""
     stable_time_step(ws::DGWorkspace{DGMesh3D}; krylov = 40) -> Δt (internal units)
 
 Estimate of the stable time step of the Maxwell operator of `ws`, rounded down to three
@@ -93,14 +128,17 @@ weighted by each element's mass matrix), where all eigenvalues have Re λ ≤ 0;
 values of largest magnitude stand in for the extreme eigenvalues, and the step is the
 largest that keeps them inside the stability region of `rk_method(ws)`. The Krylov basis
 is held on the host in Float32: `6 Np K (krylov + 1)` numbers, about 2.3 GB for 66,000
-tetrahedra at N = 4. Poles and absorbing layers are handled separately by `dg_step_limits`.
+tetrahedra at N = 4. The fields of films ([`SheetFilmGSTC`](@ref)) take part. Poles and
+absorbing layers are handled separately by `dg_step_limits`.
 
 The fields and the Runge–Kutta register of `ws` are zero afterwards.
 """
 function stable_time_step(ws::DGWorkspace{DGMesh3D}; krylov::Int = 40)
     m = ws.mesh
     Np, K = nnodes(m), nelements(m)
-    n = Np * 6 * K
+    film = film_state(ws)
+    nq = Np * 6 * K
+    n = nq + (film === nothing ? 0 : nfilm_fields(film))
     # Energy coordinates x = w R u per element and component: R the Cholesky factor of the
     # element mass matrix (√J times the reference one when straight), w = √ε∞ for E, 1 for H.
     # The straight elements share one factor, applied to all columns in one BLAS call; the
@@ -171,9 +209,12 @@ function stable_time_step(ws::DGWorkspace{DGMesh3D}; krylov::Int = 40)
     V[:, 1] .= y ./ norm(y)
     steps = krylov
     for j in 1:krylov
-        to_fields!(view(V, :, j))
+        to_fields!(view(V, 1:nq, j))
+        film === nothing || film_from_energy!(film, view(V, nq+1:n, j))
         maxwell_rates!(ws)
+        film === nothing || film_rates!(film, ws)
         from_rates!(y)
+        film === nothing || film_to_energy!(view(y, nq+1:n), film)
         Vj = view(V, :, 1:j)
         for _ in 1:2    # classical Gram–Schmidt, twice
             h = Vj' * y
@@ -195,6 +236,7 @@ function stable_time_step(ws::DGWorkspace{DGMesh3D}; krylov::Int = 40)
     fill!(ws.q, 0)
     fill!(ws.res, 0)
     ws.q_next === nothing || fill!(ws.q_next, 0)
+    film === nothing || foreach(a -> fill!(a, 0), film.fields)
     return floor(limit; sigdigits = 3)
 end
 
@@ -204,16 +246,18 @@ pulse_top_frequency(t::Union{PlaneWavePulse,PointDipole}, units) =
     2π / internal(units, t.wavelength, Length()) + 4 * 2 * sqrt(log(2)) / internal(units, t.duration, Time())
 
 """
-    material_rate(m, units)
+    material_rate(m, units, magnetization = nothing)
 
 Fastest local electric-field and pole mode in inverse internal time. The matrix
 is the zero-curl restriction of Ampère's law and `pole_rates`, in coordinates
-(E, P₁, J̃₁, …). All poles of one medium feed back into the same E.
+(E, P₁, J̃₁, …). All poles of one medium feed back into the same E. Under a `magnetization` m
+the circular components normal to it add ±iω_c |m| to the rates of J̃.
 """
-function material_rate(m::Medium, units)
+function material_rate(m::Medium, units, magnetization = nothing)
     isempty(m.poles) && return 0.0
     T₀ = unit_scale(units, Time())
     A = zeros(1 + 2length(m.poles), 1 + 2length(m.poles))
+    turn = zeros(size(A, 1))
     for (i, law) in enumerate(m.poles)
         (; S, S₁, ω₀², γ) = pole_parameters(law)
         p, j = 2i, 2i + 1
@@ -224,9 +268,11 @@ function material_rate(m::Medium, units)
         A[j, j] = -γ * T₀
         A[1, 1] -= A[p, 1] / m.eps_inf
         A[1, j] = -1 / m.eps_inf
+        magnetization === nothing || (turn[j] = gyration(law) * norm(magnetization) * T₀)
     end
-    all(isfinite, A) || throw(ArgumentError("nonfinite pole coefficients in $m"))
-    return maximum(abs, eigvals(A))
+    all(isfinite, A) && all(isfinite, turn) || throw(ArgumentError("nonfinite pole coefficients in $m"))
+    rate = maximum(abs, eigvals(A))
+    return all(iszero, turn) ? rate : max(rate, maximum(abs, eigvals(A + im * Diagonal(turn))))
 end
 
 # The material modes are nearly undamped oscillations, so they sit near the imaginary axis:
@@ -241,7 +287,7 @@ end
 # random fields through a thin SphericalPML blows up from 0.74 on, with LSRK5 and LSRK14 alike.
 # This is a step estimate. Coupled, nonnormal operators still need convergence tests.
 function dg_step_limits(model, mesh, units, maxwell, courant, method)
-    rate = maximum(m -> material_rate(m, units), mesh.media)
+    rate = maximum(m -> material_rate(m, units, magnetization(all_terms(model))), mesh_media(mesh))
     limit, reason = maxwell, "Maxwell"
     if rate > 0
         limit = inv(inv(maxwell) + rate / floor(lsrk_reach(complex(0.0, 1.0), method)))

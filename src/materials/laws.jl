@@ -9,35 +9,43 @@ and its current J = ∂P/∂t:
 ```
 
 whose susceptibility, for fields varying as ``e^{-iωt}``, is
-``χ(ω) = S / (ω_0^2 - ω^2 - iγω)``.
+``χ(ω) = S / (ω_0^2 - ω^2 - iγω)``. The magnetization m of a [`VoigtGyrotropy`](@ref) turns
+the current of a [`Drude`](@ref) or [`Lorentz`](@ref) pole at the rate `omega_c`: it adds
+``ω_c\, m × J`` to ``∂_t J``.
 """
 abstract type PoleLaw end
 
 """
-    Drude(; omega_p, gamma)
+    Drude(; omega_p, gamma, omega_c = 0)
 
 Free electrons: χ(ω) = −ωₚ² / (ω² + iγω), that is S = ωₚ² and ω₀ = 0.
-`omega_p` and `gamma` are angular frequencies in rad/s.
+`omega_p`, `gamma` and `omega_c` are angular frequencies in rad/s; `omega_c` acts under a
+[`VoigtGyrotropy`](@ref) only.
 """
 struct Drude <: PoleLaw
     omega_p::Float64
     gamma::Float64
+    omega_c::Float64
 end
-Drude(; omega_p, gamma) = Drude(to_si(omega_p, Rate()), to_si(gamma, Rate()))
+Drude(omega_p, gamma) = Drude(; omega_p, gamma)
+Drude(; omega_p, gamma, omega_c = 0.0) = Drude(to_si(omega_p, Rate()), to_si(gamma, Rate()), to_si(omega_c, Rate()))
 
 """
-    Lorentz(; delta_eps, omega_0, gamma)
+    Lorentz(; delta_eps, omega_0, gamma, omega_c = 0)
 
 Bound electrons: χ(ω) = Δε ω₀² / (ω₀² − ω² − iγω), that is S = Δε ω₀².
-`omega_0` and `gamma` are angular frequencies in rad/s.
+`omega_0`, `gamma` and `omega_c` are angular frequencies in rad/s; `omega_c` acts under a
+[`VoigtGyrotropy`](@ref) only.
 """
 struct Lorentz <: PoleLaw
     delta_eps::Float64
     omega_0::Float64
     gamma::Float64
+    omega_c::Float64
 end
-Lorentz(; delta_eps, omega_0, gamma) =
-    Lorentz(Float64(delta_eps), to_si(omega_0, Rate()), to_si(gamma, Rate()))
+Lorentz(delta_eps, omega_0, gamma) = Lorentz(; delta_eps, omega_0, gamma)
+Lorentz(; delta_eps, omega_0, gamma, omega_c = 0.0) =
+    Lorentz(Float64(delta_eps), to_si(omega_0, Rate()), to_si(gamma, Rate()), to_si(omega_c, Rate()))
 
 @doc raw"""
     CriticalPoint(; amplitude, phase, omega, gamma)
@@ -73,6 +81,15 @@ function pole_parameters(p::CriticalPoint)
     A, φ, Ω, Γ = p.amplitude, p.phase, p.omega, p.gamma
     return (S = 2A * Ω * (Ω * cos(φ) - Γ * sin(φ)), S₁ = -2A * Ω * sin(φ), ω₀² = Ω^2 + Γ^2, γ = 2Γ)
 end
+
+"""
+    gyration(law) -> ω_c
+
+How fast a unit magnetization turns the current of a pole (rad/s): its `omega_c`, and 0 for a
+[`CriticalPoint`](@ref).
+"""
+gyration(p::Union{Drude,Lorentz}) = p.omega_c
+gyration(::PoleLaw) = 0.0
 
 """
     susceptibility(law, ω)

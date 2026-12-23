@@ -12,18 +12,19 @@ module MagnetoPhotonic
 
 using Adapt: Adapt
 using KernelAbstractions
-using LinearAlgebra: Diagonal, SymTridiagonal, Symmetric, UpperTriangular, cholesky, dot, eigen, eigvals, ldiv!, lmul!, mul!, norm
+using LinearAlgebra: Diagonal, I, SymTridiagonal, Symmetric, UpperTriangular, cholesky, dot, eigen, eigvals, ldiv!, lmul!, mul!, norm
 using Printf
-using StaticArrays: MMatrix, MVector
+using StaticArrays: MArray, MMatrix, MVector
 
 export OpticalUnits, PrecisionPolicy, Float64Precision, MixedPrecision
 export Medium, Drude, Lorentz, CriticalPoint, permittivity, vacuum
 export Scene, Scene1D, Slab, Box, Sphere, Cylinder, add!
-export MaxwellModel, LinearMaxwell, DispersivePoles, PlaneWavePulse, PointDipole
+export MaxwellModel, LinearMaxwell, DispersivePoles, VoigtGyrotropy, PlaneWavePulse, PointDipole
 export CPML, SphericalPML, Periodic, MurBoundary
 export FluxSpectrum, FieldTrace, EnergyLedger
 export YeeFDTD, VolumeAverage, AnisotropicSubpixel
 export NodalDGTD, TriangleMesh, TetrahedronMesh, GmshMesher, generate_mesh, read_msh
+export SheetFilmGSTC, VolumetricFilm
 export discretize, step!, solve!, results, fields, set_initial_field!
 
 # The protocol for writing new terms and monitors.
@@ -56,12 +57,15 @@ include("dgtd/reference_tetrahedron.jl")
 include("dgtd/meshing.jl")
 include("dgtd/validation.jl")
 include("dgtd/periodic.jl")
+include("dgtd/film_mesh.jl")
 include("dgtd/mesh.jl")
 include("dgtd/mesh3d.jl")
 include("dgtd/workspace.jl")
 include("dgtd/regions.jl")
 include("terms/linear_maxwell.jl")
+include("terms/voigt_gyrotropy.jl")
 include("terms/dispersive_poles.jl")
+include("terms/sheet_film.jl")
 include("terms/plane_wave_pulse.jl")
 include("terms/total_field_box.jl")
 include("terms/point_dipole.jl")

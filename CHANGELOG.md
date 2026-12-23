@@ -102,6 +102,42 @@ Stop 2.4 (sources and monitors that Milestone 2 still needed):
   vacuum and absorb too much: a gold rod of radius 50 nm on cells of 2 nm absorbs up to five
   times the exact power between 600 and 800 nm.
 
+Stop 3.1 (thin films with `NodalDGTD`):
+
+- `NodalDGTD(film = SheetFilmGSTC())` treats every `Box` and `Slab` at most 20 nm thick
+  (`max_thickness`) as a sheet, in 2D and 3D, on the CPU and on CUDA. The mesh leaves the
+  layer of the film empty, and one film element joins each pair of opposite faces. It keeps the
+  thickness of the film, holds its mean fields and its poles, and lets the fields vary linearly
+  across it. For an 8 nm slab of GdFeCo, the refined 50 nm benchmark at 800 and 532 nm
+  agrees with the optical model to 1e-5 in transmission and reflection and 2e-5 degrees
+  in Faraday and Kerr rotation. The 100 nm example uses a coarser, generated mesh.
+- `NodalDGTD(film = VolumetricFilm(layers = 1))` fills the same layers with flat elements, as a
+  reference on the same mesh. In 3D the time step of the sheet is 1 to 3 times that of one
+  layer at 8 nm, 2 to 6 times at 4 nm and 3 to 11 times at 2 nm.
+- A wave can propagate through a sheet. The total-field boundary of a `PlaneWavePulse`
+  must stay off the entire film layer, including vacuum patches. Flux surfaces may
+  cross the film along its plane. A dispersive film must stay outside the CPML over
+  its full thickness.
+- Fixed (changes results) — `FluxSpectrum` planes now exclude transverse CPML layers
+  in both solvers. Use `include_layers = true` to reproduce the earlier full Yee plane.
+  A position outside a nonperiodic axis raises an error. Periodic positions wrap.
+- Saved Gmsh meshes use metres for periodic translations and entity bounds as well
+  as nodes. Regenerate older periodic or sheet files from their scene before reuse.
+  A tagged film gap needs the matching film selection at assembly.
+- Film assembly checks material boundaries throughout each face extrusion and
+  rejects mixed faces and conflicting medium names. The 2D initialization checks
+  also apply to film fields. Zero-drive poles are omitted to keep energy finite.
+  The positional Drude and Lorentz constructors retain zero gyrofrequency.
+- New term `VoigtGyrotropy(; magnetization)`: a constant magnetization turns the current of the
+  `Drude` and `Lorentz` poles that have an `omega_c`. The rotation term does no work on
+  the current and preserves the passive pole energy balance in continuous time.
+  `permittivity(medium, ω, m)` gives the tensor. The term runs with
+  `NodalDGTD`, in 2D with m along z.
+- `GmshMesher` leaves the layers of thin films empty and gives their two sides the same faces.
+  `generate_mesh(model, options; degree, film)` does the same for a mesh to save.
+- New example `film_rotation.jl`: the Faraday and Kerr angles of an 8 nm film next to the exact
+  ones.
+
 ## v0.3.0 - 2026-12-07
 
 - Fixed (changes results): the magneto-optic probe update. In v0.2.0 the diagonal pole state

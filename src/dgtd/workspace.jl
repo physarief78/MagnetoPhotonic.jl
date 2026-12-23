@@ -78,6 +78,9 @@ a GPU, parallel work-groups over nodes/blocks.
 """
 dg_layout(backend) = backend isa typeof(KernelAbstractions.CPU()) ? ElementKernels() : NodeKernels()
 
+"Items per workgroup of kernels that do one element or face each: a CPU thread takes one, a GPU fills its lanes."
+element_group(backend) = dg_layout(backend) isa ElementKernels ? 1 : 64
+
 """
     DGWorkspace
 
@@ -261,6 +264,16 @@ function fields(ws::DGWorkspace{DGMesh3D})
             H = (x = q[:, 4, :] .* sH, y = q[:, 5, :] .* sH, z = q[:, 6, :] .* sH))
 end
 
+function initial_fields_2d(Efun, H, r)
+    e = Efun(r...)
+    h = H === nothing ? (0.0, 0.0, 0.0) : H(r...)
+    iszero(to_si(e[3], ElectricField())) ||
+        throw(ArgumentError("NodalDGTD in 2D holds Eˣ, Eʸ and Hᶻ: Eᶻ must be zero"))
+    iszero(to_si(h[1], MagneticField())) && iszero(to_si(h[2], MagneticField())) ||
+        throw(ArgumentError("NodalDGTD in 2D holds Eˣ, Eʸ and Hᶻ: Hˣ and Hʸ must be zero"))
+    return e, h
+end
+
 """
     set_initial_field!(ws::DGWorkspace, E; H = nothing, pml_initialization = :zero)
 
@@ -282,19 +295,14 @@ function set_initial_field!(ws::DGWorkspace{DGMesh}, Efun; H = nothing, pml_init
     q = zeros(eltype(ws.q), size(ws.q))
     for k in axes(q, 3), n in 1:nnodes(m)
         r = (si(u, m.x[n, k], Length()), si(u, m.y[n, k], Length()))
-        e = Efun(r...)
-        to_si(e[3], ElectricField()) == 0 || throw(ArgumentError("NodalDGTD in 2D holds Eˣ, Eʸ and Hᶻ: Eᶻ must be zero"))
+        e, h = initial_fields_2d(Efun, H, r)
         q[n, 1, k] = internal(u, to_si(e[1], ElectricField()), ElectricField())
         q[n, 2, k] = internal(u, to_si(e[2], ElectricField()), ElectricField())
-        if H !== nothing
-            h = H(r...)
-            to_si(h[1], MagneticField()) == 0 && to_si(h[2], MagneticField()) == 0 ||
-                throw(ArgumentError("NodalDGTD in 2D holds Eˣ, Eʸ and Hᶻ: Hˣ and Hʸ must be zero"))
-            q[n, 3, k] = internal(u, to_si(h[3], MagneticField()), MagneticField())
-        end
+        q[n, 3, k] = internal(u, to_si(h[3], MagneticField()), MagneticField())
     end
     initialize_dg_pml!(ws, q, pml_initialization)
     copyto!(ws.q, q)
+    initialize_film!(ws, Efun, H, pml_initialization)
     for s in ws.states
         refresh_term!(s, ws)
     end
@@ -320,6 +328,7 @@ function set_initial_field!(ws::DGWorkspace{DGMesh3D}, Efun; H = nothing, pml_in
     end
     initialize_dg_pml!(ws, q, pml_initialization)
     copyto!(ws.q, q)
+    initialize_film!(ws, Efun, H, pml_initialization)
     for s in ws.states
         refresh_term!(s, ws)
     end
@@ -330,8 +339,9 @@ end
     field_energy(ws::DGWorkspace) -> W
 
 The discrete electromagnetic energy in internal units (per unit length in 2D, total in 3D),
-measured with [`mass_matrix`](@ref): ½ Σₖ (ε∞ Eᵀ Mₖ E + Hᵀ Mₖ H). With upwind fluxes and
-perfect-conductor walls, W never grows in a closed source-free domain.
+measured with [`mass_matrix`](@ref): ½ Σₖ (ε∞ Eᵀ Mₖ E + Hᵀ Mₖ H), and that of the fields in
+the films of [`SheetFilmGSTC`](@ref). With upwind fluxes and perfect-conductor walls, W never
+grows in a closed source-free domain.
 """
 function field_energy(ws::DGWorkspace{DGMesh})
     m = ws.mesh
@@ -343,7 +353,7 @@ function field_energy(ws::DGWorkspace{DGMesh})
         Ex, Ey, Hz = view(q, :, 1, k), view(q, :, 2, k), view(q, :, 3, k)
         W += (ε * (dot(Ex, M, Ex) + dot(Ey, M, Ey)) + dot(Hz, M, Hz)) / 2
     end
-    return W
+    return W + film_energy(ws)
 end
 
 function field_energy(ws::DGWorkspace{DGMesh3D})
@@ -361,5 +371,5 @@ function field_energy(ws::DGWorkspace{DGMesh3D})
              dot(view(q, :, 6, k), M, view(q, :, 6, k))
         W += (ε * We + Wh) / 2
     end
-    return W
+    return W + film_energy(ws)
 end

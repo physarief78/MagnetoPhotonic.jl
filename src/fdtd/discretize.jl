@@ -25,7 +25,7 @@ function discretize(model::MaxwellModel{<:Scene{N}}, settings::YeeFDTD; backend 
     warn_curved_metal(scene)
     raster = rasterize(scene, grid; normals = settings.subpixel isa AnisotropicSubpixel)
     # A shape completely outside the grid or hidden by another material has no active sites.
-    if !any(t -> t isa DispersivePoles, terms) && any(is_dispersive, raster.media)
+    if any(is_gyrotropic, raster.media) || !any(t -> t isa DispersivePoles, terms) && any(is_dispersive, raster.media)
         active = falses(length(raster.media))
         for id in raster.pure
             iszero(id) || (active[id] = true)

@@ -51,12 +51,38 @@ neighbour counts at its place in the next copy of the scene.
 """
 function plane_faces(m::AbstractDGMesh{D}, a, x₀, L) where {D}
     x, Np = coordinates(m)[a], ncomponents(m) * m.npad
-    copy(c) = floor(Int, (c - x₀) / L)              # how many copies of the plane lie before c
+    copy(c) = m.periodic[a] ? floor(Int, (c - x₀) / L) : Int(c ≥ x₀)              # how many copies of the plane lie before c
     return filter([(k, f) for k in 1:nelements(m) for f in 1:D+1]) do (k, f)
         k2 = neighbour(m, k, f)
         k2 > 0 || return false
         shift = x[m.ref.face_nodes[1, f], k] - x[mod1(m.exterior[(f - 1) * nface_nodes(m.ref) + 1, k], Np), k2]
         return copy(element_centre(m, k2)[a] + shift) == copy(element_centre(m, k)[a]) + 1
+    end
+end
+
+"""
+    plane_edges(m, a, x₀, L, in_layer) -> Vector{(film element, edge)}
+
+The edges of film elements in the same plane: of those before it, shared with one beyond it,
+except between two film elements `in_layer`, inside an absorbing layer.
+"""
+function plane_edges(m::AbstractDGMesh, a, x₀, L, in_layer)
+    f = m.film
+    f === nothing && return NTuple{2,Int}[]
+    x, Ne, Nfp = film_positions(m)[a], nedge_nodes(f), size(f.node, 1)
+    copy(c) = m.periodic[a] ? floor(Int, (c - x₀) / L) : Int(c ≥ x₀)
+    centre(e) = sum(@view x[:, e]) / Nfp
+    foreach(findall(.!in_layer)) do e
+        all(k -> copy(element_centre(m, k)[a]) == copy(centre(e)), f.element[:, e]) || throw(ArgumentError(
+            "the plane passes through a film from one side to the other: keep it at least one element away from the film, " *
+            "or cross the film where the faces of the mesh on both sides follow it"))
+    end
+    return filter([(e, s) for e in 1:length(f) for s in axes(f.edge_scale, 1)]) do (e, s)
+        e2 = neighbour(f, e, s)
+        e2 > 0 && !(in_layer[e] && in_layer[e2]) || return false
+        i = (s - 1) * Ne + 1
+        shift = x[f.ref.edge_nodes[i], e] - x[mod1(f.exterior[i, e], 6Nfp), e2]
+        return copy(centre(e2) + shift) == copy(centre(e)) + 1
     end
 end
 
@@ -103,6 +129,12 @@ inside_layer(model, m::AbstractDGMesh{D}, r) where {D} =
 "Whether the centre of element k lies in an absorbing layer of the model."
 inside_layer(model, m::AbstractDGMesh, k::Integer, units) =
     inside_layer(model, m, map(x -> si(units, x, Length()), element_centre(m, k)))
+
+"Which film elements have their centre in an absorbing layer of the model."
+function films_in_layer(model, m::AbstractDGMesh, units)
+    positions = Tuple(film_positions(m))
+    return [inside_layer(model, m, map(x -> si(units, sum(@view x[:, e]) / size(x, 1), Length()), positions)) for e in 1:length(m.film)]
+end
 
 """
     straight_face(m, k, f) -> (normal, sJ) or nothing
@@ -169,6 +201,41 @@ function FaceSet(m::AbstractDGMesh, faces, T, backend)
 end
 Adapt.@adapt_structure FaceSet
 
+"""
+    FaceSet(f::FilmMesh, edges, T, backend)
+
+The same for edges of film elements, given as (film element, edge), in the frame of the film
+and for the fields of a `SheetFilmState`: first all edges for the mean across the film, then
+all for the slope.
+"""
+function FaceSet(f::FilmMesh, edges, T, backend)
+    Ne, items = nedge_nodes(f), [(e, s, part) for part in 0:1 for (e, s) in edges]
+    frame, impedance, sJ = zeros(3, 3, length(items)), zeros(3, length(items)), zeros(length(items))
+    node, exterior = zeros(Int32, Ne, length(items)), zeros(Int32, Ne, length(items))
+    for (j, (e, s, part)) in enumerate(items)
+        rows = (s - 1) * Ne + 1:s * Ne
+        frame[:, :, j] = face_frame((0.0, f.edge_normal[1, s, e], f.edge_normal[2, s, e]))
+        impedance[:, j] .= edge_impedance(f, e, s)
+        node[:, j] = f.ref.edge_nodes[rows]
+        exterior[:, j] = part_index.(f.exterior[rows, e], part * 6 * size(f.node, 1) * length(f))
+        sJ[j] = edge_area(f, e, s, part)
+    end
+    return FaceSet(to_device(backend, Int32[e + part * length(f) for (e, _, part) in items]), to_device(backend, Int32[s for (_, s, _) in items]),
+                   to_device(backend, node), to_device(backend, exterior), to_device(backend, T.(frame)),
+                   to_device(backend, T.(impedance)), to_device(backend, T.(sJ)))
+end
+
+"The length of edge s of film element e (1 in 2D) times the weight of the mean (part 0) or the slope (1) across the film, d or d/12."
+edge_area(f::FilmMesh, e, s, part) = f.thickness[e] / (part == 0 ? 1 : 12) * f.edge_scale[s, e] * f.area[e]
+
+"[`face_impedance`](@ref) at edge s of film element e."
+function edge_impedance(f::FilmMesh, e, s)
+    Z(e) = 1 / sqrt(f.media[f.medium[e]].eps_inf)
+    e2 = neighbour(f, e, s)
+    Z⁻, Z⁺ = Z(e), e2 > 0 ? Z(e2) : Z(e)
+    return (1 / (Z⁻ + Z⁺), Z⁻, Z⁺)
+end
+
 Base.length(s::FaceSet) = length(s.element)
 
 "Columns n, t₁, t₂: an orthonormal frame with t₁ × t₂ = n. In 2D t₂ is along z."
@@ -228,5 +295,5 @@ end
 @inline frame_vector(a, j) = @inbounds (a[1, j], a[2, j], a[3, j])
 
 "The products (a, b, sign) of two components of u that make up n · (E × H)."
-poynting_products(::AbstractDGMesh{2}) = ((1, 2, 1.0),)
-poynting_products(::AbstractDGMesh{3}) = ((1, 2, 1.0), (3, 4, -1.0))
+poynting_products(::Val{2}) = ((1, 2, 1.0),)
+poynting_products(::Val{3}) = ((1, 2, 1.0), (3, 4, -1.0))

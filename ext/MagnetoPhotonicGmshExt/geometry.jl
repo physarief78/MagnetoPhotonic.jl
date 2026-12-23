@@ -8,10 +8,14 @@ ball(c::NTuple{3}, r) = cad.addSphere(c..., r)
 limits(L, periodic) = map((l, p) -> p ? -l : 0.0, L, periodic), map((l, p) -> p ? 2l : l, L, periodic)
 
 function primitive(shape::Union{Slab,Box}, L, periodic, scale)
+    lo, hi = corners(shape, L, periodic, scale)
+    return all(lo .< hi) ? box(lo, hi) : nothing
+end
+
+function corners(shape::Union{Slab,Box}, L, periodic, scale)
     a, b = MP.bounds(shape, Val(length(L)))
     from, to = limits(L, periodic)
-    lo, hi = max.(from, a ./ scale), min.(to, b ./ scale)
-    return all(lo .< hi) ? box(lo, hi) : nothing
+    return max.(from, a ./ scale), min.(to, b ./ scale)
 end
 
 primitive(s::Sphere, L, periodic, scale) = ball(s.center ./ scale, s.radius / scale)
@@ -30,9 +34,45 @@ end
 primitive(s::MP.Shape, L, periodic, scale) = throw(ArgumentError(
     "GmshMesher cannot draw a $(nameof(typeof(s))). Give NodalDGTD a TriangleMesh or TetrahedronMesh that follows it."))
 
+# The mesh leaves the layers of thin films empty (see `SheetFilmGSTC`) and is the same on both
+# sides of each. What reaches only one side marks the other side as well: this draws its
+# outline through the layer. Nothing for what reaches both sides or neither.
+struct Gap
+    axis::Int
+    lo::Float64
+    hi::Float64
+    tol::Float64
+end
+Gap(l::MP.FilmLayer, scale) = Gap(l.axis, l.lo / scale, l.hi / scale, min(1e-5, 0.1 * (l.hi - l.lo) / scale))
+
+touches(g::Gap, x, lo, hi) = lo ≤ x + g.tol && hi ≥ x - g.tol
+one_side(g::Gap, lo, hi) = touches(g, g.lo, lo, hi) != touches(g, g.hi, lo, hi)
+
+function box_outline(g::Gap, lo, hi)
+    all(lo .< hi) && one_side(g, lo[g.axis], hi[g.axis]) || return nothing
+    return box(Base.setindex(lo, g.lo, g.axis), Base.setindex(hi, g.hi, g.axis))
+end
+
+outline(g::Gap, s::Union{Slab,Box}, L, periodic, scale) = box_outline(g, corners(s, L, periodic, scale)...)
+function outline(g::Gap, s::MP.Shape, L, periodic, scale)
+    lo, hi = (v[g.axis] / scale for v in MP.bounds(s, Val(length(L))))
+    if s isa Cylinder && s.axis == g.axis
+        one_side(g, lo, hi) || return nothing
+        start = Base.setindex(s.center ./ scale, g.lo, g.axis)
+        return cad.addCylinder(start..., Base.setindex((0.0, 0.0, 0.0), g.hi - g.lo, g.axis)..., s.radius / scale)
+    end
+    crossing(g, lo, hi, "the $(nameof(typeof(s))) of $(s.medium.name)")
+    return nothing
+end
+
+crossing(g::Gap, lo, hi, what) = lo < g.hi - g.tol && hi > g.lo + g.tol && throw(ArgumentError(
+    "$what cuts the two sides of a film layer differently, which need the same mesh: only a Box, a Slab, a Cylinder " *
+    "along :$(MP.AXIS_NAMES[g.axis]) or a plane can pass through or end in the layer"))
+
 # The solid whose surface the mesh follows for a source or a monitor: its box or sphere, or
 # the part of the scene before its plane. Nothing for a ledger of the whole scene.
-function cut_solid(t, L, scale)
+function cut_solid(t, size, scale, periodic)
+    L = size ./ scale
     if t.box !== nothing
         lo, hi = (Tuple(v) ./ scale for v in t.box)
         length(lo) == length(hi) == length(L) && all(lo .< hi) ||
@@ -43,17 +83,28 @@ function cut_solid(t, L, scale)
         return ball(Tuple(t.sphere[1]) ./ scale, t.sphere[2] / scale)
     end
     t isa EnergyLedger && return nothing
-    x, a = t.position / scale, t.axis
-    return a ≤ length(L) && 0 < x < L[a] ? box(map(zero, L), Base.setindex(L, x, a)) : nothing
+    a = t.axis
+    a ≤ length(L) || throw(ArgumentError("plane axis exceeds the dimension of the scene"))
+    x = (t isa FluxSpectrum ? MP.flux_position(t, size[a], periodic[a]) : t.position) / scale
+    return 1e-9 < x < L[a] - 1e-9 ? box(map(zero, L), Base.setindex(L, x, a)) : nothing    # the ends need no cut
+end
+
+# The outline of the same solid through a film layer.
+function cut_outline(g::Gap, t, scale)
+    t.box === nothing || return box_outline(g, (Tuple(v) ./ scale for v in t.box)...)
+    t.sphere === nothing || crossing(g, ((t.sphere[1][g.axis] + s * t.sphere[2]) / scale for s in (-1, 1))...,
+                                     "the sphere of the $(nameof(typeof(t)))")
+    return nothing                                      # a plane spans the scene
 end
 
 # Each tool's descendants give its exact membership after all intersections.
 # Apply materials in insertion order, independently of source and layer cuts.
-function geometry(model, scale, h_max, options, degree)
+function geometry(model, scale, h_max, options, degree, films)
     scene = model.scene
     D, L = MP.dimension(scene), scene.size ./ scale
     periodic = MP.periodic_axes(model, Val(D))
     terms = MP.all_terms(model)
+    gaps = [Gap(l, scale) for l in films]
     shells = filter(t -> t isa SphericalPML, terms)
     origin = ntuple(_ -> 0.0, D)
     if isempty(shells)
@@ -61,6 +112,7 @@ function geometry(model, scale, h_max, options, degree)
     else
         D == 3 && length(shells) == 1 && !any(t -> t isa CPML, terms) && !any(periodic) ||
             throw(ArgumentError("use one spherical layer in 3D without Cartesian layers or periodic axes"))
+        isempty(gaps) || throw(ArgumentError("thin films need a box-shaped domain: use CPML instead of SphericalPML"))
         shell = only(shells)
         c, r = shell.center ./ scale, shell.outer_radius / scale
         all(c .≥ r) && all(c .+ r .≤ L .+ 1e-12) ||
@@ -72,6 +124,13 @@ function geometry(model, scale, h_max, options, degree)
     cuts = Dict{Int,String}()
     layers = Dict{Int,Tuple{Float64,Bool}}()
     curved = Dict{Int,MP.Shape}()
+    for g in gaps                                       # the first tools
+        push!(tools, (D, box(Base.setindex(origin, g.lo, g.axis), Base.setindex(L, g.hi, g.axis))))
+    end
+    draw_outlines(f) = for g in gaps
+        tag = f(g)
+        isnothing(tag) || push!(tools, (D, tag))
+    end
     margin = any(periodic) ? 1e-9 * scale : 0.0         # with periodic images that touch an end
     for shape in Iterators.flatten(MP.images(s, scene.size, periodic, margin) for s in scene.shapes)
         tag = primitive(shape, L, periodic, scale)
@@ -79,13 +138,15 @@ function geometry(model, scale, h_max, options, degree)
         push!(tools, (D, tag))
         materials[length(tools)] = shape.medium
         shape isa Union{Sphere,Cylinder} && (curved[length(tools)] = shape)
+        draw_outlines(g -> outline(g, shape, L, periodic, scale))
     end
     for (i, t) in enumerate(terms)
         if t isa PlaneWavePulse
-            tag = cut_solid(t, L, scale)
+            tag = cut_solid(t, scene.size, scale, periodic)
             isnothing(tag) && throw(ArgumentError("the PlaneWavePulse must enter inside the scene"))
             push!(tools, (D, tag))
             cuts[length(tools)] = "source/$i"
+            draw_outlines(g -> cut_outline(g, t, scale))
         elseif t isa CPML
             d = t.thickness / scale
             for a in MP.covered_axes(t, periodic)
@@ -107,10 +168,11 @@ function geometry(model, scale, h_max, options, degree)
     end
     for (name, m) in pairs(model.monitors)
         if m isa Union{FluxSpectrum,EnergyLedger}
-            tag = cut_solid(m, L, scale)
+            tag = cut_solid(m, scene.size, scale, periodic)
             isnothing(tag) && continue
             push!(tools, (D, tag))
             cuts[length(tools)] = "monitor/$name"
+            draw_outlines(g -> cut_outline(g, m, scale))
         end
         m isa FieldTrace || continue
         p = m.position ./ scale
@@ -120,9 +182,16 @@ function geometry(model, scale, h_max, options, degree)
             sum(abs2, Tuple(p) .- shell.center ./ scale) ≤ (shell.outer_radius / scale)^2 ||
                 throw(ArgumentError("trace lies outside the spherical domain"))
         end
-        # A point at one end of a periodic axis is also a point of the other end.
-        for shift in Iterators.product(map(q -> q ? (-1, 0, 1) : (0,), periodic)...)
-            q = Tuple(p) .+ shift .* L
+        # A point at one end of a periodic axis is also a point of the other end, and one on a
+        # side of a film layer also a point of the other side.
+        places = [Tuple(p)]
+        for g in gaps
+            x = p[g.axis]
+            g.lo + g.tol < x < g.hi - g.tol && throw(ArgumentError("the FieldTrace $name lies in a film layer, where the mesh has no element"))
+            one_side(g, x, x) && (places = [Base.setindex(places[1], y, g.axis) for y in (g.lo, g.hi)])
+        end
+        for place in places, shift in Iterators.product(map(q -> q ? (-1, 0, 1) : (0,), periodic)...)
+            q = place .+ shift .* L
             all(0 .≤ q .≤ L) && push!(tools, (0, cad.addPoint(q[1], q[2], D == 3 ? q[3] : 0.0)))
         end
     end
@@ -130,19 +199,22 @@ function geometry(model, scale, h_max, options, degree)
         [[(D, domain)]]
     else
         out, mapping = cad.fragment([(D, domain)], tools)
-        outside = setdiff(filter(x -> first(x) == D, out), mapping[1])
+        kept = setdiff(mapping[1], mapping[2:1+length(gaps)]...)
+        outside = setdiff(filter(x -> first(x) == D, out), kept)
         isempty(outside) || cad.remove(outside, true)
-        mapping
+        [[kept]; mapping[2:end]]
     end
     cad.synchronize()
-    join_ends(L, periodic)
+    faces = all_faces(D)
+    sides = join_sides(faces, gaps, D)
+    join_ends(faces, L, periodic)
     cells(i) = Set(Int(t) for (dim, t) in descendants[i + 1] if dim == D)
     interior = cells(0)
     assigned = Dict(id => scene.background for id in interior)
     for i in sort!(collect(keys(materials))), id in intersect(interior, cells(i))
         assigned[id] = materials[i]
     end
-    groups(assigned, Dict(name => intersect(interior, cells(i)) for (i, name) in cuts), D)
+    groups(assigned, Dict(name => intersect(interior, cells(i)) for (i, name) in cuts), sides, D)
     walls = Dict{Int,Float64}()
     grading = something(options.curvature_grading, D == 2 ? 64 : 48)
     if grading > 0
@@ -180,33 +252,53 @@ function geometry(model, scale, h_max, options, degree)
     return fields, walls
 end
 
-# Give the two ends of each periodic axis the same mesh.
-function join_ends(L, periodic)
-    D, tol = length(L), 1e-5
-    any(periodic) || return nothing
-    # A bounding box includes a CAD tolerance. Together with the size it tells faces apart.
-    faces = map(gmsh.model.getEntities(D - 1)) do (_, tag)
-        (; tag, box = gmsh.model.getBoundingBox(D - 1, tag), size = cad.getMass(D - 1, tag))
-    end
-    for a in 1:D
-        periodic[a] || continue
-        at(x) = filter(f -> abs(f.box[a] - x) < tol && abs(f.box[a + 3] - x) < tol, faces)
-        low, high = at(0.0), at(L[a])
-        shift = ntuple(i -> i == a ? L[a] : 0.0, 3)
-        affine = [1.0, 0.0, 0.0, shift[1], 0.0, 1.0, 0.0, shift[2], 0.0, 0.0, 1.0, shift[3], 0.0, 0.0, 0.0, 1.0]
-        for f in low
-            k = findfirst(g -> all(abs.(g.box .- f.box .- (shift..., shift...)) .< tol) &&
-                               isapprox(g.size, f.size; rtol = 1e-6), high)
-            isnothing(k) && throw(ArgumentError(one_sided(a)))
-            grid.setPeriodic(D - 1, [high[k].tag], [f.tag], affine)
-            deleteat!(high, k)
-        end
-        isempty(high) || throw(ArgumentError(one_sided(a)))
-    end
-    return nothing
+# The faces of the geometry. A bounding box includes a CAD tolerance. Together with the size it
+# tells faces apart.
+all_faces(D) = map(gmsh.model.getEntities(D - 1)) do (_, tag)
+    (; tag, box = gmsh.model.getBoundingBox(D - 1, tag), size = cad.getMass(D - 1, tag))
 end
-one_sided(a) = "the two ends of the periodic axis :$(MP.AXIS_NAMES[a]) differ: a source, monitor or layer touches only " *
-               "one of them. Move it off the end, or let it span the axis."
+
+# Give the faces on the plane x_a = to the mesh of those on x_a = from. Returns the tags of both,
+# or nothing if they differ.
+function same_mesh(faces, D, a, from, to, tol)
+    at(x) = filter(f -> abs(f.box[a] - x) < tol && abs(f.box[a + 3] - x) < tol, faces)
+    low, high = at(from), at(to)
+    tags = [f.tag for f in low], [f.tag for f in high]
+    shift = ntuple(i -> i == a ? to - from : 0.0, 3)
+    affine = [1.0, 0.0, 0.0, shift[1], 0.0, 1.0, 0.0, shift[2], 0.0, 0.0, 1.0, shift[3], 0.0, 0.0, 0.0, 1.0]
+    for f in low
+        k = findfirst(g -> all(abs.(g.box .- f.box .- (shift..., shift...)) .< tol) &&
+                           isapprox(g.size, f.size; rtol = 1e-6), high)
+        isnothing(k) && return nothing
+        grid.setPeriodic(D - 1, [high[k].tag], [f.tag], affine)
+        deleteat!(high, k)
+    end
+    return isempty(high) ? tags : nothing
+end
+
+# The two ends of each periodic axis.
+function join_ends(faces, L, periodic)
+    for a in eachindex(L)
+        periodic[a] || continue
+        isnothing(same_mesh(faces, length(L), a, 0.0, L[a], 1e-5)) && throw(ArgumentError(
+            "the two ends of the periodic axis :$(MP.AXIS_NAMES[a]) differ: a source, monitor or layer touches only " *
+            "one of them. Move it off the end, or let it span the axis."))
+    end
+end
+
+# The two sides of each film layer, and the names of their faces.
+function join_sides(faces, gaps, D)
+    names = Dict{Int,String}()
+    for (i, g) in enumerate(gaps)
+        tags = same_mesh(faces, D, g.axis, g.lo, g.hi, g.tol)
+        isnothing(tags) && throw(ArgumentError(
+            "the two sides of film layer $i differ: a shape, source or monitor ends too close to one of them"))
+        for (side, list) in zip(("below", "above"), tags), tag in list
+            names[tag] = "film/$i/$side"
+        end
+    end
+    return names
+end
 
 # The part of a circle, sphere or cylinder side that separates two media. Leave out
 # flat end caps, masked parts and cuts between cells of one medium.

@@ -247,6 +247,17 @@ function total_field_elements(p::PlaneWavePulse, m::AbstractDGMesh, units)
     return [element_centre(m, k)[p.axis] > x₀ for k in 1:nelements(m)]
 end
 
+"Throw if the total field of a pulse, in the elements marked `inside`, ends within a film layer of the mesh."
+function check_films(::PlaneWavePulse, m::AbstractDGMesh, inside)
+    f = m.film
+    f === nothing && return nothing
+    films = films_inside(m, inside, "the boundary of the total field of the PlaneWavePulse")
+    any(((e, s),) -> neighbour(f, e, s) > 0, surface_edges(f, films)) && throw(ArgumentError(
+        "the boundary of the total field of the PlaneWavePulse crosses a film layer. SheetFilmGSTC cannot do that: the layer, " *
+        "which reaches across the whole scene, must lie on one side of it"))
+    return nothing
+end
+
 """
     total_field_sides(p, m, k, inside, ctx) -> Vector{Int8}
 
@@ -302,6 +313,7 @@ function instantiate_term(p::PlaneWavePulse, m::DGMesh, ctx)
     ref, Nfp = m.ref, nface_nodes(m.ref)
     npad = m.npad
     inside = total_field_elements(p, m, u)
+    check_films(p, m, inside)
     elements, side, face, coordinate = Int32[], Int8[], Float64[], Float64[]
     for k in 1:nelements(m)
         sides = total_field_sides(p, m, k, inside, ctx)
@@ -455,6 +467,7 @@ function instantiate_term(p::PlaneWavePulse, m::DGMesh3D, ctx)
     ref, Nfp = m.ref, nface_nodes(m.ref)
     npad = m.npad
     inside = total_field_elements(p, m, u)
+    check_films(p, m, inside)
     coord_arr = p.axis == 1 ? m.x : p.axis == 2 ? m.y : m.z
     elements, side, face, coordinate = Int32[], Int8[], Float64[], Float64[]
     for k in 1:nelements(m)

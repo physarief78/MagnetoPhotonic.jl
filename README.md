@@ -1,6 +1,6 @@
 # MagnetoPhotonic.jl
 
-> **Branch `v1-dev` through Stop 2.4.** Use one `MaxwellModel` with `YeeFDTD` on
+> **Branch `v1-dev` through Stop 3.1.** Use one `MaxwellModel` with `YeeFDTD` on
 > Cartesian grids in 1D–3D or `NodalDGTD` on supplied or generated triangles and tetrahedra.
 > Load Gmsh for [automatic DG meshing](test/gmsh/README.md). The
 > [disk example](examples/automatic_mesh.jl) builds both solvers from the same scene.
@@ -14,6 +14,19 @@
 > critical-point laws, `PlaneWavePulse`, `PointDipole`, `Periodic`, `FluxSpectrum`,
 > `EnergyLedger` and `FieldTrace`. Use DG for curved metals: a Yee grid mixes metal and
 > vacuum in its surface cells, which then absorb too much.
+>
+> A `FluxSpectrum` plane excludes the side CPML layers in both solvers. Set
+> `include_layers = true` only to integrate the entire plane, including the absorbers.
+> Positions wrap on periodic axes and must be interior on other axes.
+>
+> Films a few nanometres thick need no elements across them with
+> `NodalDGTD(film = SheetFilmGSTC())`; `film = VolumetricFilm()` resolves them with flat
+> elements. `VoigtGyrotropy(magnetization = (1, 0, 0))` gives the `Drude` and `Lorentz` poles
+> with an `omega_c` their magneto-optic response, with `NodalDGTD` only. See
+> [the light that a magnetized film turns](examples/film_rotation.jl).
+> When reusing a mesh, match the film layers used during meshing. Keep the total-field
+> injection boundary away from those layers and all dispersive media out of the CPML.
+>
 > Absorbed-power coupling and damping feedback currently require Yee.
 > DG absorbing layers require nondispersive material and unit κ. Both `CPML` and
 > `SphericalPML` accept a constant `alpha` in rad/s. The default `alpha = 0` keeps the

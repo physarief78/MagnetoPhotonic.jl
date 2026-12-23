@@ -161,6 +161,7 @@ end
 function instantiate_term(d::PointDipole, m::AbstractDGMesh{D}, ctx) where {D}
     T, backend, u = field_type(ctx.precision), ctx.backend, ctx.units
     place = "the PointDipole at ($(join(format_length.(d.position), ", ")))"
+    check_film_gap(m, u, d.position, "the PointDipole")
     found = locate(m, [internal(u, x, Length()) for x in d.position])
     found === nothing && throw(ArgumentError("$place lies outside the mesh"))
     k, φ = found

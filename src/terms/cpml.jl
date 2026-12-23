@@ -62,7 +62,7 @@ covered_axes(p::CPML, periodic::NTuple{N,Bool}) where {N} =
     isempty(p.axes) ? [a for a in 1:N if !periodic[a]] : p.axes
 covered_axes(p::CPML, grid::YeeGrid{N}) where {N} = covered_axes(p, ntuple(a -> grid.axes[a].periodic, N))
 
-"Whether the coordinate x (m) along axis a lies inside a CPML layer of the model."
+"Whether the coordinate x (m) along axis a lies inside a CPML layer of the model on a `grid` or a DG mesh."
 function inside_cpml(model, grid, a, x)
     L = model.scene.size[a]
     for t in all_terms(model)
@@ -365,16 +365,6 @@ function apply_term!(s::CPMLDGState{NodeKernels}, ws, ::RKStage, info)
     s.update!(ws.res, s.aux, s.r, ws.q, s.elements, s.σ, T(info.a), T(info.b), T(info.dt);
               ndrange = (size(ws.q, 1), length(s.elements)))
     return nothing
-end
-
-"Whether the point lies inside a layer of the CPML of a DG model along axis `a`."
-function inside_cpml(model, m::AbstractDGMesh, a, x)
-    for t in all_terms(model)
-        t isa CPML && a in covered_axes(t, m) || continue
-        L = model.scene.size[a]
-        (x < t.thickness || x > L - t.thickness) && return true
-    end
-    return false
 end
 
 # ---------------------------------------------------------------------------------------

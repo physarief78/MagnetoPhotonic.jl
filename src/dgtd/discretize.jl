@@ -29,7 +29,7 @@ set_starts_stage!(state, ::Bool) = nothing
 
 function _build_dg_workspace(model, mesh, settings, backend, precision, units, verbose, free; report = true)
     terms = all_terms(model)
-    check_pole_terms(terms, mesh.media)
+    check_pole_terms(terms, mesh_media(mesh))
     for t in terms
         supports_dg(t) || throw(ArgumentError("$(term_name(t)) is not available with NodalDGTD yet"))
         clock(t) isa EveryStep || throw(ArgumentError("NodalDGTD runs every term at every stage; $(term_name(t)) has $(clock(t))"))
@@ -44,7 +44,8 @@ function _build_dg_workspace(model, mesh, settings, backend, precision, units, v
             throw(ArgumentError("DispersivePoles supplies absorbed_power on Yee grids only"))
     end
     order = execution_order(model)
-    ordered = [terms[i] for i in order]
+    ordered = AbstractTerm[terms[i] for i in order]
+    mesh.film === nothing || push!(ordered, settings.film)      # last in every stage
     layout = dg_layout(backend)
     # Instantiate the terms in execution order. On a 3D GPU the stage schedule and the
     # `has_local` mask of LinearMaxwell are set afterwards, once every term's elements are known.
@@ -73,7 +74,8 @@ function _build_dg_workspace(model, mesh, settings, backend, precision, units, v
     res = device_zeros(backend, T, dims...)
     if pingpong
         q_next = device_zeros(backend, T, dims...)
-        non_maxwell = [s for s in schedule if !(s isa LinearMaxwellDG3DState)]
+        films = Any[s for s in schedule if s isa SheetFilmState]
+        non_maxwell = [s for s in schedule if !(s isa Union{LinearMaxwellDG3DState,SheetFilmState})]
         touch = zeros(Int, K)
         mask_host = zeros(UInt8, K)
         for s in non_maxwell
@@ -93,9 +95,13 @@ function _build_dg_workspace(model, mesh, settings, backend, precision, units, v
             end
             states[1].fused_local[] = true
             copyto!(states[1].has_local, mask_host)
-            schedule = Tuple(vcat(non_maxwell, Any[states[1]]))
+            foreach(s -> s.fused[] = true, films)          # a film adds its share to `res` and `q_next`
+            schedule = Tuple(vcat(non_maxwell, Any[states[1]], films))
             local_elems_host = Int32[]
         else
+            for s in films, k in dg_active_elements(s, K)
+                touch[k] += 1
+            end
             states[1].fused_local[] = false
             copyto!(states[1].has_local, UInt8.(touch .> 0))
             local_elems_host = Int32.(findall(>(0), touch))
@@ -130,22 +136,32 @@ function discretize(model::MaxwellModel{<:Scene{2}}, settings::NodalDGTD{Triangl
                     precision::PrecisionPolicy = Float64Precision(), units::OpticalUnits = OpticalUnits(),
                     verbose::Bool = true)
     free = free_memory(backend)
-    mesh = dg_mesh(model.scene, settings, units; periodic = periodic_axes(model, Val(2)))
+    periodic = periodic_axes(model, Val(2))
+    settings = resolve_films(settings, model.scene, periodic)
+    mesh = dg_mesh(model.scene, settings, units; periodic)
     set_outer_boundary!(mesh, model, settings, units)
-    limits = dg_step_limits(model, mesh, units, mesh.dt_limit, settings.courant, rk_method(mesh, precision))
-    mesh = with_time_step(mesh, mesh.dt_limit, limits.dt)
+    limit = maxwell_step_limit(mesh)
+    limits = dg_step_limits(model, mesh, units, limit, settings.courant, rk_method(mesh, precision))
+    mesh = with_time_step(mesh, limit, limits.dt)
     return _build_dg_workspace(model, mesh, settings, backend, precision, units, verbose, free)
+end
+
+"The settings with the film layers of the mesh filled, if they ask for a [`VolumetricFilm`](@ref)."
+function resolve_films(settings::NodalDGTD, scene, periodic)
+    settings.film isa VolumetricFilm || return settings
+    mesh = fill_film_layers(settings.mesh, scene, settings.film, periodic)
+    return NodalDGTD(mesh, settings.degree, settings.courant, settings.boundary)
 end
 
 """
     set_outer_boundary!(mesh, model, settings, units)
 
-Mark outer faces of `mesh` absorbing (exterior index −1 instead of 0) as the `boundary`
-setting of [`NodalDGTD`](@ref) asks: all of them for `:absorbing`, none for `:conductor`,
-and for `:auto` those behind an absorbing layer: faces whose outward normal lies along an
-axis of a [`CPML`](@ref) (|n_a| > 1/2), and faces at or beyond the inner radius of a
-[`SphericalPML`](@ref). The other outer faces stay conductors, as the side walls of a
-waveguide must.
+Mark outer faces of `mesh`, and the outer edges of its films, absorbing (exterior index −1
+instead of 0) as the `boundary` setting of [`NodalDGTD`](@ref) asks: all of them for
+`:absorbing`, none for `:conductor`, and for `:auto` those behind an absorbing layer: faces
+whose outward normal lies along an axis of a [`CPML`](@ref) (|n_a| > 1/2), and faces at or
+beyond the inner radius of a [`SphericalPML`](@ref). The other outer faces stay conductors,
+as the side walls of a waveguide must.
 """
 function set_outer_boundary!(mesh, model, settings::NodalDGTD, units)
     b = settings.boundary
@@ -154,17 +170,25 @@ function set_outer_boundary!(mesh, model, settings::NodalDGTD, units)
     b === :auto && isempty(layers) && return mesh
     D = dimension(mesh)
     Nfp = nface_nodes(mesh.ref)
-    coords = D == 2 ? (mesh.x, mesh.y) : (mesh.x, mesh.y, mesh.z)
+    coords = coordinates(mesh)
+    absorbs(centre, normal) = b === :absorbing || any(l -> behind_layer(l, centre, normal, D, units), layers)
     for k in 1:nelements(mesh), f in 1:D+1
         rows = (f - 1) * Nfp + 1:f * Nfp
         mesh.exterior[first(rows), k] == 0 || continue
-        if b === :auto
-            nodes = @view mesh.ref.face_nodes[:, f]
-            centre = ntuple(a -> sum(coords[a][n, k] for n in nodes) / Nfp, D)
-            normal = D == 2 ? (mesh.nx[f, k], mesh.ny[f, k]) : ntuple(a -> mesh.face_n[a, f, k], 3)
-            any(l -> behind_layer(l, centre, normal, D, units), layers) || continue
-        end
-        mesh.exterior[rows, k] .= -1
+        nodes = @view mesh.ref.face_nodes[:, f]
+        centre = ntuple(a -> sum(coords[a][n, k] for n in nodes) / Nfp, D)
+        normal = D == 2 ? (mesh.nx[f, k], mesh.ny[f, k]) : ntuple(a -> mesh.face_n[a, f, k], 3)
+        absorbs(centre, normal) && (mesh.exterior[rows, k] .= -1)
+    end
+    film = mesh.film
+    film === nothing && return mesh
+    x, Ne = film_positions(mesh), nedge_nodes(film)
+    for e in 1:length(film), s in 1:D
+        rows = (s - 1) * Ne + 1:s * Ne
+        film.exterior[first(rows), e] == 0 || continue
+        centre = ntuple(a -> sum(x[a][n, e] for n in film.ref.edge_nodes[rows]) / Ne, D)
+        normal = ntuple(a -> a == film.axis ? 0.0 : film.edge_normal[mod1(a - film.axis, 3), s, e], D)
+        absorbs(centre, normal) && (film.exterior[rows, e] .= -1)
     end
     return mesh
 end
@@ -195,8 +219,9 @@ function discretize(model::MaxwellModel{<:Scene{3}}, settings::NodalDGTD{Tetrahe
                     precision::PrecisionPolicy = Float64Precision(), units::OpticalUnits = OpticalUnits(),
                     verbose::Bool = true)
     free = free_memory(backend)
-    mesh = dg_mesh(model.scene, settings, units; pad = dg_layout(backend) isa ElementKernels,
-                   periodic = periodic_axes(model, Val(3)))
+    periodic = periodic_axes(model, Val(3))
+    settings = resolve_films(settings, model.scene, periodic)
+    mesh = dg_mesh(model.scene, settings, units; pad = dg_layout(backend) isa ElementKernels, periodic)
     set_outer_boundary!(mesh, model, settings, units)
     ws = _build_dg_workspace(model, mesh, settings, backend, precision, units, verbose, free; report = false)
     limit = stable_time_step(ws)
@@ -213,6 +238,7 @@ discretize(model::MaxwellModel{<:Scene{N}}, settings::NodalDGTD; kwargs...) wher
 
 supports_dg(::LinearMaxwell) = true
 supports_dg(::DispersivePoles) = true
+supports_dg(::VoigtGyrotropy) = true
 supports_dg(::PlaneWavePulse) = true
 supports_dg(::PointDipole) = true
 supports_dg(::Periodic) = true
@@ -223,6 +249,6 @@ supports_dg(::FluxSpectrum) = true
 supports_dg(::EnergyLedger) = true
 
 function discretize(model::MaxwellModel{<:Scene{N}}, settings::NodalDGTD{GmshMesher}; kwargs...) where {N}
-    mesh = generate_mesh(model, settings.mesh; degree = settings.degree)
-    return discretize(model, NodalDGTD(mesh, settings.degree, settings.courant, settings.boundary); kwargs...)
+    mesh = generate_mesh(model, settings.mesh; degree = settings.degree, film = settings.film)
+    return discretize(model, NodalDGTD(mesh, settings.degree, settings.courant, settings.boundary, settings.film); kwargs...)
 end

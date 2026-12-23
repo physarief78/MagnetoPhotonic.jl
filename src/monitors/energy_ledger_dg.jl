@@ -67,8 +67,6 @@ end
 
 device_sum(a) = sum(Float64, Array(a); init = 0.0)
 
-"Items per workgroup of the ledger's kernels, which do one element or face each: a CPU thread takes one, a GPU fills its lanes."
-ledger_group(backend) = dg_layout(backend) isa ElementKernels ? 1 : 64
 total_work(s::PowerIntegral) = device_sum(s.work)
 
 "The mass matrices of a list of elements: J of each straight one, and that of each curved one."
@@ -166,7 +164,7 @@ function energy_meter(s::Union{LinearMaxwellDGState,LinearMaxwellDG3DState}, reg
                       faces, ElementMass(m, region.elements, T, backend), dev([m.media[m.medium[k]].eps_inf for k in region.elements]),
                       device_zeros(backend, T, n), PowerIntegral(n, Tacc, backend), PowerIntegral(n, Tacc, backend),
                       (Val(D), Val(nface_nodes(m.ref)), Val(length(face_weights(m.ref))), Val(nnodes(m))),
-                      dg_balance!(backend, ledger_group(backend)), dg_field_energy!(backend, ledger_group(backend)))
+                      dg_balance!(backend, element_group(backend)), dg_field_energy!(backend, element_group(backend)))
 end
 
 # One element: D over all its faces and S* over those on the surface of the region, at the
@@ -182,7 +180,7 @@ end
         for f in 1:D+1
             α, Z⁻, Z⁺ = impedance[1, f, e], impedance[2, f, e], impedance[3, f, e]
             any_leaves |= leaves[f, e]
-            Δ = MMatrix{NF,6,T}(undef)
+            Δ = WorkMatrix{NF,6,T}(undef)
             for l in 1:NF
                 p = (f - 1) * NF + l
                 jump = node_jumps(q, Int(faces.face_nodes[p]), k, Int(faces.exterior[p, k]), vd) .+
@@ -272,8 +270,8 @@ function energy_meter(s::Union{DispersivePolesDGState,DispersivePolesDG3DState},
     items = [d for (d, k) in enumerate(elements) if region.inside[k]]
     return PoleMeter(s, to_device(backend, Int32.(items)), ElementMass(m, elements[items], T, backend),
                      device_zeros(backend, T, length(items)), PowerIntegral(length(items), Tacc, backend),
-                     (Val(D), Val(nnodes(m))), dg_pole_power!(backend, ledger_group(backend)),
-                     dg_pole_energy!(backend, ledger_group(backend)))
+                     (Val(D), Val(nnodes(m))), dg_pole_power!(backend, element_group(backend)),
+                     dg_pole_energy!(backend, element_group(backend)))
 end
 
 "Pole p of component c at node i of dispersive element d, in the array layouts of 2D and 3D."
@@ -341,6 +339,126 @@ function energetics(m::PoleMeter, ws)
 end
 
 # ---------------------------------------------------------------------------------------
+# SheetFilmGSTC: the energy of the film elements (terms/sheet_film.jl), what their poles and
+# the upwind flux along the film take, and the flow S* along the film out of the region. What
+# a film element exchanges with the elements on its two sides cancels in the balance.
+
+struct FilmMeter{S,I,B,M,V,P,K1,K2}
+    state::S
+    items::I                         # the film elements of the region
+    leaves::B                        # whether energy leaves through an edge, D × items
+    mass::M                          # of the reference face
+    edge_mass::M                     # of an edge of length 1
+    area::V                          # of each film element
+    edge_length::B                   # of its edges, D × items
+    energy::V
+    loss::P
+    outflow::P
+    balance!::K1
+    energy!::K2
+end
+
+function energy_meter(s::SheetFilmState, region, m::AbstractDGMesh{D}, ctx) where {D}
+    T, Tacc, backend, f = field_type(ctx.precision), accum_type(ctx.precision), ctx.backend, s.mesh
+    dev(x) = to_device(backend, T.(x))
+    inside = films_inside(m, region.inside, "the region of the EnergyLedger")
+    items = findall(inside)
+    n = length(items)
+    leaves = zeros(D, n)
+    for (e, side) in surface_edges(f, inside)
+        leaves[side, searchsortedfirst(items, e)] = 1
+    end
+    return FilmMeter(s, to_device(backend, Int32.(items)), dev(leaves), dev(f.ref.mass), dev(f.ref.edge_mass), dev(f.area[items]),
+                     dev(f.edge_scale[:, items] .* f.area[items]'), device_zeros(backend, T, n),
+                     PowerIntegral(n, Tacc, backend), PowerIntegral(n, Tacc, backend),
+                     film_balance!(backend, element_group(backend)), film_stored!(backend, element_group(backend)))
+end
+
+@kernel function film_balance!(loss, outflow, fields, film, @Const(items), @Const(leaves), @Const(mass), @Const(edge_mass),
+                               @Const(area), @Const(edge_length), rule, ::Val{D}, vf::Val{NF}, ::Val{NE}) where {D,NF,NE}
+    j = @index(Global)
+    @inbounds begin
+        (; u, J) = fields
+        T, F = eltype(u), size(u, 3) ÷ 2
+        e = Int(items[j])
+        md = Int(film.medium[e])
+        lost, left, any_leaves = zero(T), zero(T), false
+        for part in 0:1
+            k, d = e + part * F, part == 0 ? 1 / film.slab[1, e] : film.slab[2, e]             # d or d/12
+            for p in 1:Int(film.npoles[md]), c in 1:3
+                pole = film.coeff[p, md]
+                y = i -> @inbounds J[i, c, p, k]
+                if iszero(pole.S₁)
+                    lost += area[j] * d * pole.γ / pole.S * mass_product(y, mass, y, vf)
+                else                                # a critical point: the whole work E · ∂ₜP
+                    E = i -> @inbounds u[i, c, k]
+                    lost += area[j] * d * mass_product(E, mass, i -> y(i) + pole.S₁ * E(i), vf)
+                end
+            end
+            for s in 1:D
+                n = (zero(T), film.edge[1, s, e], film.edge[2, s, e])
+                α, Z⁻, Z⁺ = film.edge[4, s, e], film.edge[5, s, e], film.edge[6, s, e]
+                f, E⁺, H⁺ = WorkMatrix{3,NE,T}(undef), WorkMatrix{3,NE,T}(undef), WorkMatrix{3,NE,T}(undef)
+                for l in 1:NE
+                    node = Int(film.edge_nodes[(s - 1) * NE + l])
+                    x = part_index(Int(film.exterior[(s - 1) * NE + l, e]), part * 6NF * F)
+                    δ = upwind_3d(n..., α, Z⁻, Z⁺, face_jump_3d(u, node, k, x, NF)...)
+                    Eₗ, Hₗ = flux_fields(n, node_fields(u, node, k, Val(3)), δ)
+                    Base.Cartesian.@nexprs 3 a -> (f[a, l] = δ[a]; E⁺[a, l] = Eₗ[a]; H⁺[a, l] = Hₗ[a])
+                end
+                D⁻, S = zero(T), zero(T)
+                for l in 1:NE, i in 1:NE
+                    D⁻ += edge_mass[i, l] * Z⁻ * dot3(frame_vector(f, i), frame_vector(f, l))
+                    S += edge_mass[i, l] * dot3(n, cross3(frame_vector(E⁺, i), frame_vector(H⁺, l)))
+                end
+                lost += d * edge_length[s, j] * D⁻
+                leaves[s, j] == 0 && continue
+                any_leaves = true
+                left += d * edge_length[s, j] * S
+            end
+        end
+        add_power!(loss, j, lost, rule)
+        any_leaves && add_power!(outflow, j, left, rule)
+    end
+end
+
+@kernel function film_stored!(energy, fields, film, @Const(items), @Const(mass), @Const(area), vf::Val)
+    j = @index(Global)
+    @inbounds begin
+        (; u, P, J) = fields
+        F, e = size(u, 3) ÷ 2, Int(items[j])
+        ε, md, W = film.slab[3, e], Int(film.medium[e]), zero(eltype(u))
+        for part in 0:1
+            k, d = e + part * F, part == 0 ? 1 / film.slab[1, e] : film.slab[2, e]             # d or d/12
+            for c in 1:6
+                v = i -> @inbounds u[i, c, k]
+                W += d * (c ≤ 3 ? ε : one(ε)) / 2 * mass_product(v, mass, v, vf)
+            end
+            for p in 1:Int(film.npoles[md]), c in 1:3
+                pole = film.coeff[p, md]
+                iszero(pole.S₁) || continue
+                x, y = i -> (@inbounds P[i, c, p, k]), i -> (@inbounds J[i, c, p, k])
+                W += d * (mass_product(y, mass, y, vf) + pole.ω₀² * mass_product(x, mass, x, vf)) / (2 * pole.S)
+            end
+        end
+        energy[j] = area[j] * W
+    end
+end
+
+function sample_power!(m::FilmMeter, ws, rule)
+    s = m.state
+    isempty(m.items) || m.balance!(m.loss, m.outflow, s.fields, s.film, m.items, m.leaves, m.mass, m.edge_mass, m.area,
+                                   m.edge_length, rule, s.sizes[1], s.sizes[3], s.sizes[4]; ndrange = length(m.items))
+    return nothing
+end
+
+function energetics(m::FilmMeter, ws)
+    s = m.state
+    isempty(m.items) || m.energy!(m.energy, s.fields, s.film, m.items, m.mass, m.area, s.sizes[3]; ndrange = length(m.items))
+    return (; stored = device_sum(m.energy), dissipated = total_work(m.loss))
+end
+
+# ---------------------------------------------------------------------------------------
 # PlaneWavePulse: its work on the boundary of the total field, where both sides lie in the
 # region. With n out of the total field and ⟨·⟩ the mean of the two sides, the difference in S*
 # is E_inc × ⟨H*⟩ + ⟨E*⟩ × H_inc, so each pulse has its own share if several meet at a face.
@@ -363,7 +481,7 @@ function energy_meter(s::Union{PlaneWavePulseDGState,PlaneWavePulseDG3DState}, r
     incidents = Tuple(incident_view(p) for p in ctx.states if p isa Union{PlaneWavePulseDGState,PlaneWavePulseDG3DState})
     return PulseMeter(FaceSet(m, faces, T, backend), incident_view(s), incidents, to_device(backend, T.(face_mass(m.ref))),
                       PowerIntegral(length(faces), Tacc, backend), (Val(D), Val(nface_nodes(m.ref))),
-                      dg_pulse_power!(backend, ledger_group(backend)))
+                      dg_pulse_power!(backend, element_group(backend)))
 end
 
 @kernel function dg_pulse_power!(injected, @Const(q), faces, pulse, incidents, @Const(mass), t, rule, vd, ::Val{NF}) where {NF}
@@ -373,7 +491,7 @@ end
         k, f = Int(faces.element[j]), Int(faces.face[j])
         n, t₁, t₂ = frame_vector(faces.frame, 1, j), frame_vector(faces.frame, 2, j), frame_vector(faces.frame, 3, j)
         # (E·t₁, H·t₂, E·t₂, H·t₁) at the nodes, of this pulse (1–4) and of the mean flux fields (5–8).
-        u = MMatrix{NF,8,T}(undef)
+        u = WorkMatrix{NF,8,T}(undef)
         for l in 1:NF
             node = Int(faces.node[l, j])
             own = incident_jump(pulse, k, f, l, t)
@@ -462,7 +580,7 @@ function instantiate_monitor(m::EnergyLedger, mesh::AbstractDGMesh, ctx)
 end
 
 surface_outflow(m) = 0.0
-surface_outflow(m::FieldMeter) = total_work(m.outflow)
+surface_outflow(m::Union{FieldMeter,FilmMeter}) = total_work(m.outflow)
 
 function sample!(s::EnergyLedgerDGState, ws)
     rule = power_rule(ws.n, ws.mesh.dt)
