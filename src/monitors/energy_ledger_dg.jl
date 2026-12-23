@@ -143,6 +143,10 @@ struct FieldMeter{I,B,F,O,M,V,P,S,K1,K2}
     energy!::K2
 end
 
+"The incident fields of the sources that end the total field at faces of the mesh."
+incident_views(ctx) = Tuple(incident_view(p) for p in ctx.states
+                            if p isa Union{PlaneWavePulseDGState,PlaneWavePulseDG3DState,ModeSourceDGState})
+
 function energy_meter(s::Union{LinearMaxwellDGState,LinearMaxwellDG3DState}, region, m::AbstractDGMesh{D}, ctx) where {D}
     T, Tacc, backend = field_type(ctx.precision), accum_type(ctx.precision), ctx.backend
     n = length(region.elements)
@@ -156,7 +160,7 @@ function energy_meter(s::Union{LinearMaxwellDGState,LinearMaxwellDG3DState}, reg
         normal, sJ = straight_face(m, k, f)
         geometry[:, f, e] .= (normal..., ntuple(_ -> 0.0, 3 - D)..., sJ)
     end
-    incidents = Tuple(incident_view(p) for p in ctx.states if p isa Union{PlaneWavePulseDGState,PlaneWavePulseDG3DState})
+    incidents = incident_views(ctx)
     faces = (; s.face_nodes, s.exterior, s.curved_id, s.nq, s.sJq, s.Vf, incidents,
              weights = to_device(backend, T.(face_weights(m.ref))))
     dev(x) = to_device(backend, T.(x))
@@ -374,8 +378,8 @@ function energy_meter(s::SheetFilmState, region, m::AbstractDGMesh{D}, ctx) wher
                      film_balance!(backend, element_group(backend)), film_stored!(backend, element_group(backend)))
 end
 
-@kernel function film_balance!(loss, outflow, fields, film, @Const(items), @Const(leaves), @Const(mass), @Const(edge_mass),
-                               @Const(area), @Const(edge_length), rule, ::Val{D}, vf::Val{NF}, ::Val{NE}) where {D,NF,NE}
+@kernel function film_balance!(loss, outflow, fields, film, sources, @Const(items), @Const(leaves), @Const(mass), @Const(edge_mass),
+                               @Const(area), @Const(edge_length), t, rule, ::Val{D}, vf::Val{NF}, ::Val{NE}) where {D,NF,NE}
     j = @index(Global)
     @inbounds begin
         (; u, J) = fields
@@ -402,7 +406,8 @@ end
                 for l in 1:NE
                     node = Int(film.edge_nodes[(s - 1) * NE + l])
                     x = part_index(Int(film.exterior[(s - 1) * NE + l, e]), part * 6NF * F)
-                    δ = upwind_3d(n..., α, Z⁻, Z⁺, face_jump_3d(u, node, k, x, NF)...)
+                    Δ = face_jump_3d(u, node, k, x, NF) .+ incident_jumps(sources, k, s, l, t, T)
+                    δ = upwind_3d(n..., α, Z⁻, Z⁺, Δ...)
                     Eₗ, Hₗ = flux_fields(n, node_fields(u, node, k, Val(3)), δ)
                     Base.Cartesian.@nexprs 3 a -> (f[a, l] = δ[a]; E⁺[a, l] = Eₗ[a]; H⁺[a, l] = Hₗ[a])
                 end
@@ -447,8 +452,8 @@ end
 
 function sample_power!(m::FilmMeter, ws, rule)
     s = m.state
-    isempty(m.items) || m.balance!(m.loss, m.outflow, s.fields, s.film, m.items, m.leaves, m.mass, m.edge_mass, m.area,
-                                   m.edge_length, rule, s.sizes[1], s.sizes[3], s.sizes[4]; ndrange = length(m.items))
+    isempty(m.items) || m.balance!(m.loss, m.outflow, s.fields, s.film, s.sources, m.items, m.leaves, m.mass, m.edge_mass, m.area,
+                                   m.edge_length, ws.t, rule, s.sizes[1], s.sizes[3], s.sizes[4]; ndrange = length(m.items))
     return nothing
 end
 
@@ -459,18 +464,25 @@ function energetics(m::FilmMeter, ws)
 end
 
 # ---------------------------------------------------------------------------------------
-# PlaneWavePulse: its work on the boundary of the total field, where both sides lie in the
-# region. With n out of the total field and ⟨·⟩ the mean of the two sides, the difference in S*
-# is E_inc × ⟨H*⟩ + ⟨E*⟩ × H_inc, so each pulse has its own share if several meet at a face.
+# PlaneWavePulse and ModeSource: their work on the boundary of the total field, where both
+# sides lie in the region. With n out of the total field and ⟨·⟩ the mean of the two sides, the
+# difference in S* is E_inc × ⟨H*⟩ + ⟨E*⟩ × H_inc, so each source has its own share if several
+# meet at a face.
 
-struct PulseMeter{F,V,Vs,M,P,Z,K}
+struct PulseMeter{Q,F,V,Vs,M,P,Z,K}
+    q::Q                             # the fields of the film elements for edges of films; `nothing` for faces of elements
     faces::F                         # seen from the total-field side
-    pulse::V                         # the incident field of this pulse
-    incidents::Vs                    # of all pulses
-    mass::M                          # of the reference face
+    pulse::V                         # the incident field of this source
+    incidents::Vs                    # of all sources
+    mass::M                          # of the reference face (size 1 along the last axis) or of each face
     injected::P
     sizes::Z                         # Val(D), Val(Nfp)
     power!::K
+end
+
+function PulseMeter(q, faces::FaceSet, pulse, incidents, mass, sizes, T, Tacc, backend)
+    return PulseMeter(q, faces, pulse, incidents, to_device(backend, T.(mass)), PowerIntegral(length(faces), Tacc, backend), sizes,
+                      dg_pulse_power!(backend, element_group(backend)))
 end
 
 function energy_meter(s::Union{PlaneWavePulseDGState,PlaneWavePulseDG3DState}, region, m::AbstractDGMesh{D}, ctx) where {D}
@@ -478,10 +490,33 @@ function energy_meter(s::Union{PlaneWavePulseDGState,PlaneWavePulseDG3DState}, r
     side, elements = Array(s.side), Array(s.elements)
     in_region(k, f) = region.inside[k] && region.inside[neighbour(m, k, f)]
     faces = [(Int(k), f) for (e, k) in enumerate(elements) for f in 1:D+1 if side[f, e] == 1 && in_region(k, f)]
-    incidents = Tuple(incident_view(p) for p in ctx.states if p isa Union{PlaneWavePulseDGState,PlaneWavePulseDG3DState})
-    return PulseMeter(FaceSet(m, faces, T, backend), incident_view(s), incidents, to_device(backend, T.(face_mass(m.ref))),
-                      PowerIntegral(length(faces), Tacc, backend), (Val(D), Val(nface_nodes(m.ref))),
-                      dg_pulse_power!(backend, element_group(backend)))
+    return PulseMeter(nothing, FaceSet(m, faces, T, backend), incident_view(s), incident_views(ctx), face_mass(m.ref)[:, :, :],
+                      (Val(D), Val(nface_nodes(m.ref))), T, Tacc, backend)
+end
+
+"The meters of a `ModeSource`: of the faces of its port, and of the film edges in it, if any."
+struct ModeMeter{F<:PulseMeter,E<:Union{Nothing,PulseMeter}}
+    faces::F
+    edges::E
+end
+
+function energy_meter(s::ModeSourceDGState, region, m::AbstractDGMesh{D}, ctx) where {D}
+    T, Tacc, backend = field_type(ctx.precision), accum_type(ctx.precision), ctx.backend
+    (; inner, order, mass, film) = s.section
+    chosen = [j for (j, (k, f)) in enumerate(inner) if region.inside[k] && region.inside[neighbour(m, k, f)]]
+    masses = zeros(size(mass[1])..., length(chosen))
+    for (i, j) in enumerate(chosen)
+        masses[:, :, i] = mass[j][order[:, j], order[:, j]]
+    end
+    faces = PulseMeter(nothing, FaceSet(m, inner[chosen], T, backend; geometry = flat_face), incident_view(s), incident_views(ctx), masses,
+                       (Val(D), Val(nface_nodes(m.ref))), T, Tacc, backend)
+    film === nothing && return ModeMeter(faces, nothing)
+    f = m.film
+    inside = films_inside(m, region.inside, "the region of the EnergyLedger")
+    edges = filter(((e, side),) -> inside[e] && inside[neighbour(f, e, side)], film.inner)
+    q = only(x for x in ctx.states if x isa SheetFilmState).fields.u
+    return ModeMeter(faces, PulseMeter(q, FaceSet(f, edges, T, backend), s.film, film_sources(ctx), f.ref.edge_mass[:, :, :],
+                                       (Val(3), Val(nedge_nodes(f))), T, Tacc, backend))
 end
 
 @kernel function dg_pulse_power!(injected, @Const(q), faces, pulse, incidents, @Const(mass), t, rule, vd, ::Val{NF}) where {NF}
@@ -490,7 +525,7 @@ end
     @inbounds begin
         k, f = Int(faces.element[j]), Int(faces.face[j])
         n, t₁, t₂ = frame_vector(faces.frame, 1, j), frame_vector(faces.frame, 2, j), frame_vector(faces.frame, 3, j)
-        # (E·t₁, H·t₂, E·t₂, H·t₁) at the nodes, of this pulse (1–4) and of the mean flux fields (5–8).
+        # (E·t₁, H·t₂, E·t₂, H·t₁) at the nodes, of this source (1–4) and of the mean flux fields (5–8).
         u = WorkMatrix{NF,8,T}(undef)
         for l in 1:NF
             node = Int(faces.node[l, j])
@@ -503,21 +538,26 @@ end
             u[l, 1], u[l, 2], u[l, 3], u[l, 4] = dot3(Eᵢ, t₁), dot3(Hᵢ, t₂), dot3(Eᵢ, t₂), dot3(Hᵢ, t₁)
             u[l, 5], u[l, 6], u[l, 7], u[l, 8] = dot3(Ē, t₁), dot3(H̄, t₂), dot3(Ē, t₂), dot3(H̄, t₁)
         end
-        S = zero(T)
+        S, i = zero(T), min(j, size(mass, 3))
         for b in 1:NF, a in 1:NF
-            S += mass[a, b] * (u[a, 1] * u[b, 6] - u[a, 3] * u[b, 8] + u[a, 5] * u[b, 2] - u[a, 7] * u[b, 4])
+            S += mass[a, b, i] * (u[a, 1] * u[b, 6] - u[a, 3] * u[b, 8] + u[a, 5] * u[b, 2] - u[a, 7] * u[b, 4])
         end
         add_power!(injected, j, -faces.sJ[j] * S, rule)
     end
 end
 
 function sample_power!(m::PulseMeter, ws, rule)
-    isempty(m.faces.element) || m.power!(m.injected, ws.q, m.faces, m.pulse, m.incidents, m.mass, ws.t, rule, m.sizes...;
-                                         ndrange = length(m.faces))
+    isempty(m.faces.element) || m.power!(m.injected, m.q === nothing ? ws.q : m.q, m.faces, m.pulse, m.incidents, m.mass, ws.t, rule,
+                                         m.sizes...; ndrange = length(m.faces))
     return nothing
 end
+sample_power!(::Nothing, ws, rule) = nothing
+sample_power!(m::ModeMeter, ws, rule) = (sample_power!(m.faces, ws, rule); sample_power!(m.edges, ws, rule))
 
-energetics(m::PulseMeter, ws) = (; stored = 0.0, dissipated = -total_work(m.injected))
+injected_work(m::PulseMeter) = total_work(m.injected)
+injected_work(::Nothing) = 0.0
+energetics(m::PulseMeter, ws) = (; stored = 0.0, dissipated = -injected_work(m))
+energetics(m::ModeMeter, ws) = (; stored = 0.0, dissipated = -injected_work(m.faces) - injected_work(m.edges))
 
 # ---------------------------------------------------------------------------------------
 # PointDipole: the power −E(r₀) · ṗ.

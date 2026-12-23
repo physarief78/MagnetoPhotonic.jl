@@ -64,12 +64,14 @@ the mean across film element e, and item e + F the slope.
   tangential slopes are the jumps of the fields of the elements and of their register;
 - `fields.P`, `J`, `rP`, `rJ` (Nfp × 3 × poles × 2F): the poles of (E₁, E₂, E₃);
 - `film`: what the kernels read, the [`FilmMesh`](@ref) with coefficients of the media, and
-  `film.layer`, the [`film_layer`](@ref).
+  `film.layer`, the [`film_layer`](@ref);
+- `sources`: the [`film_sources`](@ref).
 """
-struct SheetFilmState{F<:NamedTuple,G<:NamedTuple,S<:Tuple,K0,K1,K2}
+struct SheetFilmState{F<:NamedTuple,G<:NamedTuple,P<:Tuple,S<:Tuple,K0,K1,K2}
     mesh::FilmMesh
     fields::F
     film::G
+    sources::P
     sizes::S                         # Val(D), Val(npad), Val(Nfp), Val(edge nodes)
     slopes!::K0
     stage!::K1
@@ -188,7 +190,7 @@ function instantiate_term(::SheetFilmGSTC, m::AbstractDGMesh{D}, ctx) where {D}
     zero_array(dims...) = device_zeros(backend, T, Nfp, dims..., 2F)
     poles() = zero_array(3, size(coeff, 1))
     fields = (; u = zero_array(6), r = zero_array(6), P = poles(), J = poles(), rP = poles(), rJ = poles())
-    return SheetFilmState(f, fields, film, (Val(D), Val(m.npad), Val(Nfp), Val(Ne)), film_slopes!(backend),
+    return SheetFilmState(f, fields, film, film_sources(ctx), (Val(D), Val(m.npad), Val(Nfp), Val(Ne)), film_slopes!(backend),
                           film_stage!(backend, element_group(backend)), rk_update!(backend), Ref(false))
 end
 
@@ -206,7 +208,7 @@ end
 # One stage of one film element: the rates of its fields go into their register, its poles
 # advance, and its surface fields are lifted into the elements on its two sides. The film runs
 # last, when `res` holds their complete rates.
-@kernel function film_stage!(res, q_next, fields, @Const(q), film, a, b, dt, ::Val{D}, ::Val{NP}, ::Val{NF}, ::Val{NE}) where {D,NP,NF,NE}
+@kernel function film_stage!(res, q_next, fields, @Const(q), film, drives, a, b, dt, ::Val{D}, ::Val{NP}, ::Val{NF}, ::Val{NE}) where {D,NP,NF,NE}
     e = @index(Global)
     T = eltype(q)
     @inbounds begin
@@ -272,8 +274,9 @@ end
             f[i, 5] += inv_d * u[i, 3, e + F]
             f[i, 6] -= inv_d * u[i, 2, e + F]
         end
-        # … from an absorbing layer around the film element, …
+        # … from an absorbing layer around the film element, from a mode source at its edges, …
         damp_film!(f, u, film.layer, e, F, ε, a, b, dt, Val(NF))
+        add_film_rates!(f, drives, e, F, Val(NF))
         # … and from the poles, which advance here.
         md = Int(film.medium[e])
         for part in 0:1, p in 1:Int(film.npoles[md]), i in 1:NF
@@ -359,14 +362,15 @@ end
 function apply_term!(s::SheetFilmState, ws, ::RKStage, info)
     T = eltype(ws.q)
     a, b, dt = T(info.a), T(info.b), T(info.dt)
-    s.fused[] ? run_film!(s, ws, ws.q_next, a, b, dt) : run_film!(s, ws, nothing, a, b, dt)
+    drives = film_drives(s.sources, info.t, T)
+    s.fused[] ? run_film!(s, ws, ws.q_next, a, b, dt, s.film, drives) : run_film!(s, ws, nothing, a, b, dt, s.film, drives)
     return nothing
 end
 
 # The fields advance after all film elements have read those of their neighbours.
-function run_film!(s::SheetFilmState, ws, q_next, a, b, dt, film = s.film)
+function run_film!(s::SheetFilmState, ws, q_next, a, b, dt, film, drives)
     set_slopes!(s, ws.q)
-    s.stage!(ws.res, q_next, s.fields, ws.q, film, a, b, dt, s.sizes...; ndrange = length(s.mesh))
+    s.stage!(ws.res, q_next, s.fields, ws.q, film, drives, a, b, dt, s.sizes...; ndrange = length(s.mesh))
     s.update!(s.fields.u, s.fields.r, b; ndrange = length(s.fields.u))
     return nothing
 end
@@ -392,10 +396,10 @@ const FILM_FIELDS = (((c, 0) for c in 1:6)..., (1, 1), (4, 1))
 "The weight of component c in the energy of film element e, w u²/2 per area: d for the mean or d/12 for the slope, times ε∞ for E."
 film_weight(f::FilmMesh, e, c, part) = f.thickness[e] / (part == 0 ? 1 : 12) * (c ≤ 3 ? f.media[f.medium[e]].eps_inf : 1.0)
 
-"The rates of the fields of the films without poles and absorbing layers, into `fields.r`, and what the films add to those of the elements in `ws.res`."
+"The rates of the fields of the films without poles, absorbing layers and sources, into `fields.r`, and what the films add to those of the elements in `ws.res`."
 function film_rates!(s::SheetFilmState, ws)
     T = eltype(ws.q)
-    run_film!(s, ws, nothing, zero(T), zero(T), one(T), merge(s.film, (; npoles = zero(s.film.npoles), layer = nothing)))
+    run_film!(s, ws, nothing, zero(T), zero(T), one(T), merge(s.film, (; npoles = zero(s.film.npoles), layer = nothing)), ())
     KernelAbstractions.synchronize(ws.backend)
     return nothing
 end

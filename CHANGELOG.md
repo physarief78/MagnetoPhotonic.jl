@@ -138,6 +138,30 @@ Stop 3.1 (thin films with `NodalDGTD`):
 - New example `film_rotation.jl`: the Faraday and Kerr angles of an 8 nm film next to the exact
   ones.
 
+Stop 3.2 (waveguide ports with `NodalDGTD`, in 2D and 3D, on the CPU and on CUDA):
+
+- `ModePort(; position, axis, direction, modes, window, index)` marks a cross-section of a
+  waveguide. `guided_modes(ws, port; wavelength)` returns its modes: the effective index and E
+  and H for 1 W. They solve the full vector equation of H for the whole complex permittivity
+  tensor, so TE and TM parts mix, modes may be lossy, and β₊ ≠ β₋ in a magnetized guide. The
+  finite elements follow the faces of the mesh, curved ones included.
+- `ModeSource(port; wavelength, duration, mode, power, delay)` launches a pulse of one mode in one
+  direction. The profile follows the frequency across the band of the pulse. The source reports
+  its work to an `EnergyLedger`.
+- `SParameterMonitor(ports; wavelengths)` returns the scattering parameters of a device that a
+  `ModeSource` drives, and the effective indices at each port. It measures the amplitude of a mode
+  with the mode of the reversed magnetization (Lorentz reciprocity), so it holds for lossy and
+  magnetized guides.
+- A port may cross a thin film along the guide, as a `SheetFilmGSTC` too: the mode is computed with
+  the film resolved, and the film elements get their share of the source.
+- `GmshMesher` puts element faces in the planes of the ports, under the facet names `port/<i>`.
+- `discretize` warns when the CPML layers of a 3D mesh are too strong for their elements: fields
+  then grow where layers overlap. At degree 4 and 5 the default layers are too strong for two
+  elements across in vacuum and for three in silica, at degree 3 for three in silicon. A layer in
+  a medium of index n is n times stronger than in vacuum, so `reflection = 1e-8^(1/n)` gives it
+  its strength in vacuum.
+- New example `one_way_guide.jl`: S₂₁ and S₁₂ of a Si₃N₄ guide with 8 nm of magnetized GdFeCo.
+
 ## v0.3.0 - 2026-12-07
 
 - Fixed (changes results): the magneto-optic probe update. In v0.2.0 the diagonal pole state

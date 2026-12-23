@@ -30,8 +30,9 @@ absorbed energy. The unit is V A s² in 3D, per unit length (m⁻¹) in 2D and p
 area (m⁻²) in 1D. Divided by the incident energy per unit area, |Ẽ_inc|²/Z₀, it is a cross section.
 
 `field_domain` states what the surface sees: `:total`, or `:scattered` in the
-scattered-field region of a [`PlaneWavePulse`](@ref). A mismatch, or a surface that
-crosses the boundary between the two, is an error.
+scattered-field region of a [`PlaneWavePulse`](@ref) or behind the port of a
+[`ModeSource`](@ref). A mismatch, or a surface that crosses the boundary between the two, is
+an error.
 
 On a Yee grid the surface moves to the nearest nodes. H is averaged from the two half
 nodes around it and transformed at its own times t − Δt/2. On a DG mesh the surface
@@ -105,7 +106,7 @@ end
 "Check the declared field domain of a flux monitor against those of its surfaces."
 function check_field_domain(m::FluxSpectrum, domains)
     :mixed in domains && throw(ArgumentError(
-        "the FluxSpectrum at $(flux_surface(m)) touches the boundary between total and scattered field of the PlaneWavePulse; move it away"))
+        "the FluxSpectrum at $(flux_surface(m)) touches the boundary between total and scattered field of the source; move it away"))
     seen = :scattered in domains ? :scattered : :total
     seen == :scattered && :total in domains && throw(ArgumentError(
         "the FluxSpectrum at $(flux_surface(m)) sees the total field in one part and the scattered field in another"))
@@ -306,7 +307,7 @@ function flux_faces(m::FluxSpectrum, mesh::AbstractDGMesh, ctx)
         "the FluxSpectrum at $(flux_surface(m)) reaches into an absorbing layer; move it out"))
     any(((k, f),) -> straight_face(mesh, k, f) === nothing, faces) && throw(ArgumentError(
         "the FluxSpectrum at $(flux_surface(m)) follows a curved interface; move it off the interface"))
-    check_field_domain(m, reduce(vcat, (field_domain(p, mesh, faces, units) for p in model.sources if p isa PlaneWavePulse);
+    check_field_domain(m, reduce(vcat, (field_domain(p, mesh, faces, units) for p in model.sources if p isa Union{PlaneWavePulse,ModeSource});
                                  init = Symbol[]))
     return faces
 end
@@ -318,6 +319,25 @@ function field_domain(p::PlaneWavePulse, mesh::AbstractDGMesh, faces, units)
         k2 = neighbour(mesh, k, f)
         k2 > 0 && total[k2] != total[k] ? :mixed : total[k] ? :total : :scattered
     end
+end
+
+"""
+The same for a guided mode: the total field lies on the side of the device, and only what comes
+back crosses the window of the port behind it. There is no incident field outside the window,
+so faces there belong to both, and do not count.
+"""
+function field_domain(p::ModeSource, mesh::AbstractDGMesh, faces, units)
+    function side(k)
+        x = map(c -> si(units, c, Length()), element_centre(mesh, k))
+        in_window(p.port, x) || return :both
+        return p.port.direction * (x[p.port.axis] - p.port.position) > 0 ? :total : :scattered
+    end
+    domains = map(faces) do (k, f)
+        k2 = neighbour(mesh, k, f)
+        a, b = side(k), k2 > 0 ? side(k2) : :both
+        a == :both ? b : b == :both || a == b ? a : :mixed
+    end
+    return filter(!=(:both), domains)
 end
 
 """
@@ -391,11 +411,13 @@ end
     @inbounds dft[w, i] += phase[w] * u[i]
 end
 
+"Steps between two samples of a flux monitor on a DG mesh."
+sample_interval(s::FluxSpectrumDGState, ws) = max(1, floor(Int, s.period / (FLUX_SAMPLES * ws.mesh.dt)))
+
 function sample!(s::FluxSpectrumDGState, ws)
-    dt = ws.mesh.dt
-    every = max(1, floor(Int, s.period / (FLUX_SAMPLES * dt)))
+    every = sample_interval(s, ws)
     ws.n % every == 0 || return nothing
-    s.phases!(s.phase, s.ω, ws.t, every * dt; ndrange = length(s.phase))
+    s.phases!(s.phase, s.ω, ws.t, every * ws.mesh.dt; ndrange = length(s.phase))
     foreach(surface -> sample_surface!(surface, s, ws), s.surfaces)
     return nothing
 end

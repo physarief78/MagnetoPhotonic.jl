@@ -143,7 +143,8 @@ step_allocation(ws) = minimum(_ -> @allocated(step!(ws)), 1:5)
     for ws in (slab_line(4e-6), slab_line(400e-6), coupled_line(), spheres_3d(1), spheres_3d(3), smoothed_3d(), yee_rod(),
                dg_square(), dg_rod(), dg_box_3d(), dg_sphere_3d(),
                dg_square(; alpha), dg_box_3d(; alpha), dg_sphere_3d(; alpha),
-               first(dg_cell()), first(dg_cavity()), first(dg_cell_3d()), first(dg_ball()), first(dg_film(2)), first(dg_film(3)))
+               first(dg_cell()), first(dg_cavity()), first(dg_cell_3d()), first(dg_ball()), first(dg_film(2)), first(dg_film(3)),
+               first(dg_guide(2)), first(dg_guide(3)))
         for _ in 1:20
             step!(ws)
         end
@@ -153,7 +154,8 @@ step_allocation(ws) = minimum(_ -> @allocated(step!(ws)), 1:5)
     # No runtime dispatch and no possible method errors inside step!.
     for ws in (slab_line(4e-6), coupled_line(), spheres_3d(1), smoothed_3d(), yee_rod(), dg_square(), dg_rod(), dg_box_3d(), dg_sphere_3d(),
                dg_square(; alpha), dg_box_3d(; alpha), dg_sphere_3d(; alpha),
-               first(dg_cell()), first(dg_cavity()), first(dg_cell_3d()), first(dg_ball()), first(dg_film(2)), first(dg_film(3)))
+               first(dg_cell()), first(dg_cavity()), first(dg_cell_3d()), first(dg_ball()), first(dg_film(2)), first(dg_film(3)),
+               first(dg_guide(2)), first(dg_guide(3)))
         @test_opt target_modules = (MagnetoPhotonic,) step!(ws)
         @test_call target_modules = (MagnetoPhotonic,) step!(ws)
     end

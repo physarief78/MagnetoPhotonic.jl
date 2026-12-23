@@ -122,3 +122,65 @@ function dg_ball(backend = BACKEND; every = 1000, degree = 2, precision = Float6
     ws = discretize(model, NodalDGTD(; mesh, degree); backend, precision, verbose = false)
     return ws, 30e-15
 end
+
+sin3n4() = Medium("Si3N4"; eps_inf = 4.0)
+silica() = Medium("SiO2"; eps_inf = 2.085)
+"A transparent magnet whose resonance lies far away: strong, so that its effect shows in a short guide."
+transparent_magnet() = Medium("magnet"; eps_inf = 3.6, poles = (Lorentz(delta_eps = 1.2, omega_0 = 5e15, gamma = 0.0, omega_c = 6e14),))
+
+"""
+    strip_guide(D; layers, …) -> workspace
+
+A guide along x made of `layers` = [(medium, thickness, cells), …] (m) stacked along y between
+two conducting walls, uniform along z (periodic in 3D). A layer without cells is a film: the
+mesh leaves it empty for `film`. In the absorbing layers a constant permittivity takes the place
+of a dispersive medium, and that of vacuum the place of a metal.
+"""
+function strip_guide(D; layers, L = 5e-6, dx = 0.5e-6, dz = 0.4e-6, pml = 1e-6, m = (0.0, 0.0, 1.0), film = nothing, degree = 6,
+                     sources, monitors = (;), backend = BACKEND, precision = Float64Precision())
+    λ₀ = 1.55e-6
+    edges = cumsum([0.0; [d for (_, d, _) in layers]])
+    scene = Scene(size = (L, edges[end], dz)[1:D]) do s
+        for (i, (medium, d, _)) in enumerate(layers)
+            box(medium, from, to) = add!(s, Box(medium; from = (from, edges[i], 0.0)[1:D], to = (to, edges[i] + d, dz)[1:D]))
+            ε = real(permittivity(medium, 2π * c0 / λ₀)[1])
+            isempty(medium.poles) ? box(medium, 0.0, L) : box(medium, pml, L - pml)
+            isempty(medium.poles) || ε < 1 || foreach(x -> box(Medium("matched to $(medium.name)"; eps_inf = ε), x...), ((0.0, pml), (L - pml, L)))
+        end
+    end
+    # A mesh with the given cells in each layer, cut open at the film.
+    heights, cut = Float64[0.0], nothing
+    for (i, (_, d, cells)) in enumerate(layers)
+        cells == 0 ? (cut = (heights[end], d)) : append!(heights, heights[end] .+ d .* (1:cells) ./ cells)
+    end
+    n = (round(Int, L / dx), length(heights) - 1, 1)[1:D]
+    base = uniform_mesh((L, float(n[2]), dz)[1:D], n)
+    at(y) = heights[round(Int, y) + 1]
+    mesh = typeof(base)([Base.setindex(p, at(p[2]), 2) for p in base.points], collect(MP.simplices(base)))
+    cut === nothing || (mesh = cut_mesh(mesh, 2, cut...))
+    magnet = any(l -> MP.is_gyrotropic(l[1]), layers) ? (VoigtGyrotropy(magnetization = m),) : ()
+    model = MaxwellModel(scene; terms = (LinearMaxwell(), DispersivePoles(), magnet...), sources, monitors,
+                         boundaries = (CPML(thickness = pml, axes = (:x,)), (D == 3 ? (Periodic(:z),) : ())...))
+    return discretize(model, NodalDGTD(; mesh, degree, film); backend, precision, verbose = false)
+end
+
+"A guide with ports `span` (m) apart, driven by a pulse at the first one, or at the second one if `reverse`."
+function driven_guide(D, layers; span = 2e-6, reverse = false, modes = 1, mode = 1, index = nothing, wavelengths = range(1.5e-6, 1.6e-6, 3),
+                      duration = 20e-15, more = (;), kwargs...)
+    ports = (a = ModePort(; position = 1.5e-6, modes, index), b = ModePort(; position = 1.5e-6 + span, direction = -1, modes, index))
+    source = ModeSource(reverse ? ports.b : ports.a; wavelength = 1.55e-6, duration, mode)
+    return strip_guide(D; layers, L = 3e-6 + span, sources = (source,), monitors = (; S = SParameterMonitor(ports; wavelengths), more...), kwargs...)
+end
+
+"""
+A pulse of a guided mode in a guide with an 8 nm magnetized film on its core, which crosses the
+ports, with fluxes on both sides of the source and a ledger. In 3D the guide repeats along z.
+"""
+function dg_guide(D, backend = BACKEND; every = 1000, degree = 3, precision = Float64Precision())
+    layers = [(silica(), 1e-6, 2), (sin3n4(), 0.5e-6, 1), (transparent_magnet(), 8e-9, 0), (silica(), 1e-6, 2)]
+    flux(position; kwargs...) = FluxSpectrum(; position, wavelengths = [1.5e-6, 1.6e-6], kwargs...)
+    more = (ahead = flux(2.5e-6), behind = flux(1e-6; field_domain = :scattered),
+            ledger = EnergyLedger(; every, box = ((1e-6, 0.0, 0.0)[1:D], (4e-6, 2.508e-6, 0.4e-6)[1:D])))
+    ws = driven_guide(D, layers; film = SheetFilmGSTC(), m = D == 2 ? (0.0, 0.0, 1.0) : (0.6, 0.48, 0.64), modes = D - 1, degree, more, backend, precision)
+    return ws, 110e-15
+end

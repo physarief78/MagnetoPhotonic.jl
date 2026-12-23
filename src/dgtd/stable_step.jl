@@ -242,7 +242,7 @@ end
 
 "Highest significant angular frequency ω₀ + 4/σ of a source with a pulse (internal units); 0 for other terms."
 pulse_top_frequency(t, units) = 0.0
-pulse_top_frequency(t::Union{PlaneWavePulse,PointDipole}, units) =
+pulse_top_frequency(t::Union{PlaneWavePulse,ModeSource,PointDipole}, units) =
     2π / internal(units, t.wavelength, Length()) + 4 * 2 * sqrt(log(2)) / internal(units, t.duration, Time())
 
 """

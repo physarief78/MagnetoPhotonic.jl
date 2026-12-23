@@ -173,6 +173,8 @@ cell_3d(backend) = (dg_cell_3d(backend; every = 50)[1], 27e-15)
 ball(backend) = dg_ball(backend; every = 50)
 film(backend) = (dg_film(2, backend; every = 50)[1], 27e-15)
 film_3d(backend) = (dg_film(3, backend; every = 50)[1], 27e-15)
+guide(backend) = dg_guide(2, backend; every = 50)
+guide_3d(backend) = dg_guide(3, backend; every = 50)
 
 "The fields of either kind of workspace, as one array."
 state(ws::MP.YeeWorkspace) = (Array(ws.E), Array(ws.H))
@@ -190,6 +192,7 @@ function result_difference(r1, r2)
     d = 0.0
     for name in keys(r1), field in keys(r1[name])
         x, y = getfield(r1[name], field), getfield(r2[name], field)
+        x isa NamedTuple && ((x, y) = map(z -> reduce(vcat, map(vec, Tuple(z))), (x, y)))           # the entries of the ports
         x isa AbstractArray{<:Number} || continue
         scale = maximum(abs, field === :total ? r1[name].stored : x)
         scale > 0 && (d = max(d, maximum(abs.(x .- y)) / scale))
@@ -199,7 +202,7 @@ end
 
 @testset "CPU and CUDA agree in Float64" begin
     for build in (heated_line, dipole_plane, sphere_cell, smoothed_cell, yee_rod, dg_square, dg_rod, dg3d_box, dg3d_sphere,
-                  cell, cavity, cell_3d, ball, film, film_3d)
+                  cell, cavity, cell_3d, ball, film, film_3d, guide, guide_3d)
         cpu, tstop = build(MP.KernelAbstractions.CPU())
         gpu, _ = build(CUDABackend())
         r_cpu, r_gpu = solve!(cpu; tstop), solve!(gpu; tstop)

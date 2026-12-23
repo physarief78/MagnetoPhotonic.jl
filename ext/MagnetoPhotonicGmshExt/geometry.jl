@@ -166,6 +166,12 @@ function geometry(model, scale, h_max, options, degree, films)
             layers[length(tools)] = (layer_size(t, degree, d), true)
         end
     end
+    # The planes of the ports, each once: the source and the monitor share them.
+    for (i, (a, x)) in enumerate(unique((p.axis, p.position / scale) for p in MP.mode_ports(model)))
+        a ≤ D && 1e-9 < x < L[a] - 1e-9 || throw(ArgumentError("a ModePort must lie inside the scene"))
+        push!(tools, (D, box(origin, Base.setindex(L, x, a))))
+        cuts[length(tools)] = "port/$i"
+    end
     for (name, m) in pairs(model.monitors)
         if m isa Union{FluxSpectrum,EnergyLedger}
             tag = cut_solid(m, scene.size, scale, periodic)

@@ -24,6 +24,10 @@ layers. The stretch is ``s_a(s) = 1 + σ_a/(s + α)`` with a common, constant `a
 Zero retains the original unshifted DG equations. A positive shift can suppress late-time
 growth but reduces attenuation at low frequencies. Resolve the grading on the mesh and
 check convergence in your band. `alpha_max` and `kappa_max` are Yee parameters.
+
+`reflection` holds in vacuum. In a medium of index n the same layer is n times stronger and
+reflects R^n; `reflection = R^(1/n)` gives it the strength it has in vacuum, which also allows a
+longer time step with `NodalDGTD` where the layer limits it.
 """
 struct CPML <: AbstractTerm
     thickness::Float64
@@ -214,9 +218,10 @@ covered_axes(p::CPML, m::AbstractDGMesh) = covered_axes(p, m.periodic)
 Estimate layer resolution by degree times thickness divided by the largest projected
 element width. Start at eight for cubic grading. At fixed thickness and reflection,
 σ_max scales with order + 1. Scale the estimate likewise for steeper profiles.
-This heuristic cannot certify stability or absorption.
+This heuristic cannot certify stability or absorption. Return whether it warned.
 """
 function check_layer_resolution(p::CPML, m, coords, axes_, L, units)
+    warned = false
     d = internal(units, p.thickness, Length())
     Np = nnodes(m)
     target = max(8.0, 2 * (p.order + 1))
@@ -231,12 +236,44 @@ function check_layer_resolution(p::CPML, m, coords, axes_, L, units)
         h > 0 || continue
         across = m.ref.N * d / h
         if across < target * (1 - 1e-10)
+            warned = true
             width = format_length(si(units, h, Length()))
             @warn "The CPML layer along :$(AXIS_NAMES[a]) has about $(round(across; digits = 1)) nodes across " *
                   "its thickness (degree $(m.ref.N), elements up to $width along the axis). " *
                   "Under-resolved grading can cause growing modes. Try at least $(ceil(target)) nodes " *
                   "for order $(p.order) and check convergence."
         end
+    end
+    return warned
+end
+
+"""
+    check_layer_strength(p::CPML, m, coords, axes_, L, units)
+
+Warn if fields can grow where the layers of a 3D mesh overlap. They do when σ rises too steeply
+for the elements at the wall. With the width h of such an element along the axis, the change Δσ
+across it and the index n of its medium, the growth on cubes cut into six tetrahedra began at
+n h Δσ = 9 to 11 for degree 4 and 5, and at 18 to 25 for degree 2 and 3. It is a property of the
+semi-discrete equations: a shorter step or an `alpha` does not stop it. A mesh of Gmsh was still
+stable at 13 with degree 5.
+"""
+function check_layer_strength(p::CPML, m, coords, axes_, L, units)
+    dimension(m) == 3 && length(axes_) > 1 || return nothing
+    limit = m.ref.N ≥ 4 ? 9 : 20
+    σ(a, x) = pml_sigma(p, x, L[a], units)
+    for a in axes_
+        strengths = Float64[]
+        for k in 1:nelements(m)
+            lo, hi = extrema(@view coords[a][1:nnodes(m), k])
+            at_wall = lo < 1e-6 * (hi - lo) || hi > L[a] - 1e-6 * (hi - lo)
+            at_wall && any(b -> b != a && σ(b, element_centre(m, k)[b]) > 0, axes_) || continue
+            push!(strengths, sqrt(m.media[m.medium[k]].eps_inf) * (hi - lo) * abs(σ(a, hi) - σ(a, lo)))
+        end
+        isempty(strengths) && continue
+        mean = sum(strengths) / length(strengths)
+        mean > limit && @warn "The CPML layer along :$(AXIS_NAMES[a]) is too strong for its elements: n h Δσ = $(round(mean; digits = 1)) at the " *
+                          "wall. Above $limit, fields of degree $(m.ref.N) can grow where layers overlap in 3D. Put more elements across the layer, or " *
+                          "raise `reflection`: a layer in a medium of index n reflects R^n, so R^(1/n) gives it the strength of a layer in vacuum."
     end
     return nothing
 end
@@ -438,7 +475,8 @@ function instantiate_term(p::CPML, m::DGMesh3D, ctx)
             push!(profile, σ_at(1, m.x[n, k]), σ_at(2, m.y[n, k]), σ_at(3, m.z[n, k]))
         end
     end
-    check_layer_resolution(p, m, (m.x, m.y, m.z), axes_, L, u)
+    coords = (m.x, m.y, m.z)
+    check_layer_resolution(p, m, coords, axes_, L, u) || check_layer_strength(p, m, coords, axes_, L, u)
     shift = cartesian_shift(p, u, T, length(axes_) > 1)
     Kp = length(elements)
     σ = zeros(m.npad, Kp, 3)

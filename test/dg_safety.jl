@@ -104,6 +104,24 @@
             @test MP.lsrk_amplification(complex(0., rate * ws.mesh.dt), MP.rk_method(ws)) ≤ 1
         end
     end
+    @testset "layers too strong for their elements in 3D" begin
+        a, n = 2.4e-6, sqrt(2.085)
+        build(cells; degree = 4, axes = (:x, :y), index = 1.0, reflection = 1e-8) =
+            discretize(MaxwellModel(Scene(size = (a, a, a), background = Medium("inside"; eps_inf = index^2)); terms = (LinearMaxwell(),),
+                                    boundaries = (CPML(; thickness = a / 3, axes, reflection),)),
+                       NodalDGTD(mesh = box_mesh_3d(size = (a, a, a), n = (cells, cells, cells)); degree); backend = BACKEND, verbose = false)
+        # Two elements across layers that overlap: fields of degree 4 grow by the factor e in a time d/c₀.
+        @test_logs (:warn, r"along :x is too strong") (:warn, r"along :y is too strong") build(6)
+        @test_logs build(6; axes = (:x,))
+        @test_logs build(9)
+        # A layer is n times stronger in silica, where three elements are not enough.
+        @test_logs (:warn, r"along :x is too strong") (:warn, r"along :y is too strong") build(9; index = n)
+        @test_logs build(9; index = n, reflection = 1e-8^(1 / n))
+        @test_logs build(12; index = n)
+        # Fields of degree 3 stand about twice the strength: enough for silica, too little for silicon.
+        @test_logs build(9; degree = 3, index = n)
+        @test_logs (:warn, r"along :x is too strong") (:warn, r"along :y is too strong") build(9; degree = 3, index = 3.48)
+    end
     @testset "thin CPML away from the initial pulse" begin
         a = 1.6e-6
         mesh = rectangle_mesh(size = (a,a), n = (10,10))

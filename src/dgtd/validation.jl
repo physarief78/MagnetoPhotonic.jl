@@ -104,7 +104,7 @@ function check_facet_tags(tags::MeshTags, owners)
                 a, b = minmax(tags.regions[inc[1][1]], tags.regions[inc[2][1]])
                 name == "interface/$a/$b" && a != b || throw(ArgumentError(
                     "facet $key tagged $name separates physical regions $a and $b"))
-            elseif any(kind -> startswith(name, kind), ("source/", "monitor/", "pml/"))
+            elseif any(kind -> startswith(name, kind), ("source/", "monitor/", "port/", "pml/"))
                 length(inc) == 2 || throw(ArgumentError("cut $name lies on an exterior face"))
             end
         end

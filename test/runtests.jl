@@ -6,6 +6,8 @@ const MP = MagnetoPhotonic
 include("reference/slab_rt.jl")
 include("reference/cylinder.jl")
 include("reference/layer_waves.jl")
+include("reference/guide.jl")
+include("reference/layered_guide.jl")
 include("setup.jl")
 include("toy_electron_heat.jl")
 include("dg_meshes.jl")
@@ -32,6 +34,7 @@ include("dg_models.jl")
     include("dg_monitors.jl")   # checks 2.4-D to 2.4-H: periodic axes, fluxes, dipoles and ledgers on DG meshes
     include("dg_films.jl")      # checks 3.1-A to 3.1-I: thin films and magnetized media on DG meshes
     include("film_validation.jl")
+    include("dg_ports.jl")      # checks 3.2-A to 3.2-I: guided modes, mode sources and ports on DG meshes
     include("dg_safety.jl")
     include("dg_cfs.jl")
     include("dg_cfs_bias.jl")

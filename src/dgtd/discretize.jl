@@ -241,12 +241,14 @@ supports_dg(::DispersivePoles) = true
 supports_dg(::VoigtGyrotropy) = true
 supports_dg(::PlaneWavePulse) = true
 supports_dg(::PointDipole) = true
+supports_dg(::ModeSource) = true
 supports_dg(::Periodic) = true
 supports_dg(::CPML) = true
 supports_dg(::SphericalPML) = true
 supports_dg(::FieldTrace) = true
 supports_dg(::FluxSpectrum) = true
 supports_dg(::EnergyLedger) = true
+supports_dg(::SParameterMonitor) = true
 
 function discretize(model::MaxwellModel{<:Scene{N}}, settings::NodalDGTD{GmshMesher}; kwargs...) where {N}
     mesh = generate_mesh(model, settings.mesh; degree = settings.degree, film = settings.film)

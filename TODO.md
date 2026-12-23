@@ -12,11 +12,19 @@ default and validate any positive frequency shift for the intended band.
   Keep the deliberately underresolved warning test. Check actual projected
   widths on generated meshes and repeat the source-free test under refinement.
   The cubic guideline of eight estimated nodes is empirical.
+  Stop 3.2 found a case it misses: in 3D, fields can grow where layers overlap if n h Δσ in the
+  elements at the wall (index n, width h, change Δσ of σ) exceeds about 9 at degree 4 and 5 or
+  20 at degree 2 and 3, with and without a shift and at any time step. `discretize` warns about it.
+  Dividing σ by the index of the medium in the layer would remove the factor n from the default
+  layers.
 - [ ] Measure low-frequency and grazing-incidence reflection under refinement.
   The 75° differential result was about −40 dB. Verify absolute reflection
   with calibrated 3D Si₃N₄/SiO₂ mode ports before claiming −60 dB across a band.
   Stop 2.4 measured a 2D guide of the same materials from 1.3 to 1.7 µm: at most
   −72 dB of the power comes back from layers of 0.32 to 1.5 µm (degree 4).
+  Stop 3.2 measured a 3D guide with a core of 1.0 × 0.5 µm between mode ports from 1.45 to
+  1.65 µm: at most −80 dB from layers of 0.8 µm at degree 4 and −93 dB at degree 5, with cells of
+  0.25 µm. Grazing incidence is still open.
 - [ ] Recheck exterior magnetic-field errors in the sphere cluster against
   an independent converged solution. Separate geometry, propagation and
   truncation errors by varying one at a time.
@@ -32,5 +40,19 @@ and `test/dg_safety.jl` for the package regressions.
   of flat elements 76 s and a Yee grid with 2 nm cells in the film 177 s, all within
   0.001 in T. Compare the cheapest converged run of each solver, at equal error in
   reflection, absorption and rotation too. Local time stepping (stop 5.1) changes the
-  cost of resolved films.
+  cost of resolved films. On CUDA, start with the kernel of the sheet: in a scene with 9,800
+  film elements and 58,800 tetrahedra it takes 43.5 of the 50.4 ms per step in Float32, and
+  53 ms in Float64 on a card that computes 64 times slower there. Its time goes into memory access.
 - [ ] Compare the rotation at 800 nm with a measurement. The tests cover the model alone.
+
+# Stop 3.2 follow-up — ports
+
+- [ ] Ports, `ModeSource` and `SParameterMonitor` on `YeeFDTD` (stop 4.1).
+- [ ] Warn if the mesh absorbs too much of a guided mode. A Si₃N₄ guide alone lost 3.9% of the
+  power over 4 µm at degree 3 with `h_max = 0.5e-6`, 0.07% at degree 4 with `0.4e-6` and 0.002% at
+  degree 5. The preflight knows the band of the source, the media and the size of the elements.
+- [ ] A permeability tensor in `guided_modes`. Every medium has μ = μ₀ in both solvers today.
+- [ ] A `FluxSpectrum` plane or `EnergyLedger` box across a round 3D guide. Faces of the plane have
+  curved edges there, and both refuse them. The ports take them, with a mass matrix for each
+  face (`flat_face`, `port_face_mass`).
+- [ ] `HuygensSurfaceSource`, `BlochPeriodic` and `NearToFarMonitor`, the rest of Milestone 3.

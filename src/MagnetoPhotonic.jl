@@ -12,8 +12,10 @@ module MagnetoPhotonic
 
 using Adapt: Adapt
 using KernelAbstractions
-using LinearAlgebra: Diagonal, I, SymTridiagonal, Symmetric, UpperTriangular, cholesky, dot, eigen, eigvals, ldiv!, lmul!, mul!, norm
+using LinearAlgebra: Diagonal, I, SymTridiagonal, Symmetric, UpperTriangular, cholesky, cond, det, dot, eigen, eigvals, ldiv!, lmul!,
+                     lu, mul!, norm
 using Printf
+using SparseArrays: sparse
 using StaticArrays: MArray, MMatrix, MVector
 
 export OpticalUnits, PrecisionPolicy, Float64Precision, MixedPrecision
@@ -22,6 +24,7 @@ export Scene, Scene1D, Slab, Box, Sphere, Cylinder, add!
 export MaxwellModel, LinearMaxwell, DispersivePoles, VoigtGyrotropy, PlaneWavePulse, PointDipole
 export CPML, SphericalPML, Periodic, MurBoundary
 export FluxSpectrum, FieldTrace, EnergyLedger
+export ModePort, ModeSource, SParameterMonitor, guided_modes
 export YeeFDTD, VolumeAverage, AnisotropicSubpixel
 export NodalDGTD, TriangleMesh, TetrahedronMesh, GmshMesher, generate_mesh, read_msh
 export SheetFilmGSTC, VolumetricFilm
@@ -62,12 +65,15 @@ include("dgtd/mesh.jl")
 include("dgtd/mesh3d.jl")
 include("dgtd/workspace.jl")
 include("dgtd/regions.jl")
+include("dgtd/mode_solver.jl")
+include("dgtd/ports.jl")
 include("terms/linear_maxwell.jl")
 include("terms/voigt_gyrotropy.jl")
 include("terms/dispersive_poles.jl")
 include("terms/sheet_film.jl")
 include("terms/plane_wave_pulse.jl")
 include("terms/total_field_box.jl")
+include("terms/mode_source.jl")
 include("terms/point_dipole.jl")
 include("terms/periodic.jl")
 include("terms/cpml.jl")
@@ -75,6 +81,7 @@ include("terms/spherical_pml.jl")
 include("terms/cfs_pml.jl")
 include("terms/mur_boundary.jl")
 include("monitors/flux_spectrum.jl")
+include("monitors/s_parameters.jl")
 include("monitors/field_trace.jl")
 include("monitors/energy_ledger.jl")
 include("monitors/energy_ledger_dg.jl")

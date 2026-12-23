@@ -27,7 +27,8 @@ function array_bytes(state)
     total = 0
     for f in fieldnames(typeof(state))
         x = getfield(state, f)
-        x isa Union{AbstractArray,Tuple,NamedTuple,FaceSet,FluxSurface,ElementMass,PowerIntegral} && (total += array_bytes(x))
+        x isa Union{AbstractArray,Tuple,NamedTuple,FaceSet,FluxSurface,FluxSpectrumDGState,PortJumps,PortModes,ElementMass,PowerIntegral} &&
+            (total += array_bytes(x))
     end
     return total
 end
@@ -75,6 +76,8 @@ function describe_monitor(name, m::FluxSpectrum)
            "$(length(m.wavelengths)) wavelengths"
 end
 describe_monitor(name, m::EnergyLedger) = "$name: EnergyLedger of $(describe_region(m)) every $(m.every) steps"
+describe_monitor(name, m::SParameterMonitor) =
+    "$name: SParameterMonitor of the ports $(join(keys(m.ports), ", ", " and ")), $(length(m.wavelengths)) wavelengths"
 describe_monitor(name, m::FieldTrace) = "$name: FieldTrace of $(m.field)$(AXIS_NAMES[m.component])"
 describe_monitor(name, m) = "$name: $(nameof(typeof(m)))"
 
@@ -134,6 +137,9 @@ end
 function describe(s::LinearMaxwellDG3DState)
     return " ($(length(s.straight)) straight and $(length(s.curved)) curved tetrahedra)"
 end
+
+describe(s::ModeSourceDGState) = @sprintf(" (mode %d at the %s, effective index %.6g%+.2gi)", s.mode, s.section.port,
+                                          s.section.port.direction * real(s.index), s.section.port.direction * imag(s.index))
 
 "The film elements of a mesh: how many of each medium and thickness."
 function describe_films(f::FilmMesh, u)

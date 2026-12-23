@@ -155,6 +155,21 @@ function straight_face(m::AbstractDGMesh{D}, k, f) where {D}
     return ntuple(a -> n[a, 1], D), sJ[1]
 end
 
+"""
+    flat_face(m, k, f) -> (normal, 1.0) or nothing
+
+As [`straight_face`](@ref), for a face in a plane whose edges may be curved. It has no single
+size, so whoever integrates over it needs its own mass matrix, and the size is 1.
+"""
+function flat_face(m::AbstractDGMesh{D}, k, f) where {D}
+    c = m.curved_id[k]
+    c == 0 && return first(straight_face(m, k, f)), 1.0
+    Nfq = size(m.sJq, 1) ÷ (D + 1)
+    n = m.nq[:, (f - 1) * Nfq + 1:f * Nfq, c]
+    all(p -> isapprox(n[:, p], n[:, 1]; atol = 1e-9), 1:Nfq) || return nothing
+    return ntuple(a -> n[a, 1], D), 1.0
+end
+
 "The mass matrix of the reference face, from the face rule of the element."
 face_mass(ref) = ref.Vf' * Diagonal(face_weights(ref)) * ref.Vf
 face_weights(ref::ReferenceTriangle) = ref.wf
@@ -169,10 +184,11 @@ function face_impedance(m::AbstractDGMesh, k, f)
 end
 
 """
-    FaceSet(m, faces, T, backend)
+    FaceSet(m, faces, T, backend; geometry = straight_face)
 
 Straight faces of a DG mesh, given as (element, face), on the device, each seen from its
 element: what the kernels of the monitors need to form the fields of the upwind flux on them.
+`geometry` returns the normal and the size of a face.
 """
 struct FaceSet{I,IM,A,M,V}
     element::I
@@ -184,12 +200,12 @@ struct FaceSet{I,IM,A,M,V}
     sJ::V            # size of the face over that of the reference face
 end
 
-function FaceSet(m::AbstractDGMesh, faces, T, backend)
+function FaceSet(m::AbstractDGMesh, faces, T, backend; geometry = straight_face)
     ref, Nfp = m.ref, nface_nodes(m.ref)
     frame, impedance, sJ = zeros(3, 3, length(faces)), zeros(3, length(faces)), zeros(length(faces))
     node, exterior = zeros(Int32, Nfp, length(faces)), zeros(Int32, Nfp, length(faces))
     for (j, (k, f)) in enumerate(faces)
-        n, sJ[j] = straight_face(m, k, f)
+        n, sJ[j] = geometry(m, k, f)
         frame[:, :, j] = face_frame(n)
         impedance[:, j] .= face_impedance(m, k, f)
         node[:, j] = ref.face_nodes[:, f]

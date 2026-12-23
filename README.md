@@ -1,6 +1,6 @@
 # MagnetoPhotonic.jl
 
-> **Branch `v1-dev` through Stop 3.1.** Use one `MaxwellModel` with `YeeFDTD` on
+> **Branch `v1-dev` through Stop 3.2.** Use one `MaxwellModel` with `YeeFDTD` on
 > Cartesian grids in 1D–3D or `NodalDGTD` on supplied or generated triangles and tetrahedra.
 > Load Gmsh for [automatic DG meshing](test/gmsh/README.md). The
 > [disk example](examples/automatic_mesh.jl) builds both solvers from the same scene.
@@ -27,6 +27,24 @@
 > When reusing a mesh, match the film layers used during meshing. Keep the total-field
 > injection boundary away from those layers and all dispersive media out of the CPML.
 >
+> Waveguides have ports with `NodalDGTD`, in 2D and 3D. A `ModePort` marks a cross-section,
+> `guided_modes` returns its modes for the full permittivity tensor of a magnetized medium,
+> `ModeSource` launches a pulse of one mode, and `SParameterMonitor` returns the scattering
+> parameters between the ports:
+>
+> ```julia
+> ports = (left = ModePort(position = 2e-6), right = ModePort(position = 6e-6, direction = -1))
+> sources = (ModeSource(ports.left; wavelength = 1.55e-6, duration = 20e-15),)
+> monitors = (; S = SParameterMonitor(ports; wavelengths = range(1.5e-6, 1.6e-6, 11)))
+> ```
+>
+> This run gives S₁₁ and S₂₁; one that starts at the other port gives S₁₂ and S₂₂. See
+> [a guide with a magnetized film](examples/one_way_guide.jl), where S₂₁ ≠ S₁₂.
+>
+> A coarse mesh absorbs light too. Run the guide alone once: all the power should arrive. Over
+> 4 µm of a Si₃N₄ guide at 1.55 µm, 3.9% was lost at degree 3 with `h_max = 0.5e-6`, 0.07% at
+> degree 4 with `0.4e-6` and 0.002% at degree 5.
+>
 > Absorbed-power coupling and damping feedback currently require Yee.
 > DG absorbing layers require nondispersive material and unit κ. Both `CPML` and
 > `SphericalPML` accept a constant `alpha` in rad/s. The default `alpha = 0` keeps the
@@ -44,6 +62,10 @@
 >
 > For cubic grading, start with degree × thickness / largest projected element width ≥ 8.
 > For orders above three, the warning scales this estimate by (order + 1) / 4.
+> In 3D, fields can grow where layers overlap that are too strong for their elements, above all at
+> degree 4 and 5, with or without a shift; `discretize` warns about it. Three elements across are
+> enough in vacuum. In a medium of index n a layer is n times stronger: there, use more
+> elements or `reflection = 1e-8^(1/n)`.
 > Check reflections with a thicker layer and a finer mesh, including the lowest
 > frequencies and most oblique waves of interest.
 >

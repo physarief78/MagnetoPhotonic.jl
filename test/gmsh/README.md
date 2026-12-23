@@ -34,7 +34,8 @@ cylinders together. Later shapes take precedence. A plane wave's total-field box
 or sphere creates a conformal cut, and so does the plane where a wave without a
 box enters. The surfaces of a `FluxSpectrum` (a plane, box or sphere) and the box
 or sphere of an `EnergyLedger` are cut in the same way, under the facet names
-`monitor/<name>`. A `FieldTrace` embeds a point. Keep the total-field
+`monitor/<name>`, and the planes of the `ModePort`s under `port/<i>`, across the whole
+scene. A `FieldTrace` embeds a point. Keep the total-field
 boundary in vacuum, separated from curved material cells and absorbers.
 
 Along a `Periodic` axis the mesh at one end repeats the mesh at the other. A shape
@@ -105,7 +106,7 @@ in micrometres and an unnamed physical group, use
 `read_msh(path; scale = 1e-6, regions = Dict(17 => "guide"))`.
 Imported numeric IDs remain in `tags.regions`. The solver separately orders its
 medium table by name. The reserved facet names `outer`, `interface/i/j`,
-`source/i`, `monitor/...` and `pml/...` carry incidence checks. Custom facet labels remain
+`source/i`, `monitor/...`, `port/i` and `pml/...` carry incidence checks. Custom facet labels remain
 available in `tags.facets`. The model and `boundary` setting determine the
 physics. Higher-order file elements and mixed cell types are rejected.
 
