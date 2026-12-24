@@ -69,7 +69,7 @@ The 3D tetrahedral mesh of a [`NodalDGTD`](@ref) workspace in internal units:
   [`discretize`](@ref) measures ([`stable_time_step`](@ref)); `dt`, the time step used.
   [`dg_mesh`](@ref) leaves both at 0;
 - `periodic`: the periodic axes, whose two ends `exterior` joins;
-- `film`: the film elements, as in [`DGMesh`](@ref).
+- `film`, `bloch`: the film elements and the halo of Bloch-periodic axes, as in [`DGMesh`](@ref).
 """
 struct DGMesh3D <: AbstractDGMesh{3}
     ref::ReferenceTetrahedron
@@ -95,16 +95,8 @@ struct DGMesh3D <: AbstractDGMesh{3}
     dt::Float64
     periodic::NTuple{3,Bool}
     film::Union{Nothing,FilmMesh}
+    bloch::Union{Nothing,BlochHalo}
 end
-
-"The same mesh with the measured limit `dt_limit` and the time step `dt` set."
-with_time_step(m::DGMesh3D, dt_limit, dt) =
-    DGMesh3D(m.ref, m.mesh, m.npad, m.x, m.y, m.z, m.medium, m.media, m.exterior, m.vol, m.J, m.face_n,
-             m.fscale, m.curved, m.curved_id, m.invJq, m.nq, m.sJq, m.size, Float64(dt_limit), Float64(dt), m.periodic, m.film)
-
-with_film(m::DGMesh3D, film) =
-    DGMesh3D(m.ref, m.mesh, m.npad, m.x, m.y, m.z, m.medium, m.media, m.exterior, m.vol, m.J, m.face_n,
-             m.fscale, m.curved, m.curved_id, m.invJq, m.nq, m.sJq, m.size, m.dt_limit, m.dt, m.periodic, film)
 
 nelements(m::DGMesh3D) = size(m.x, 2)
 nnodes(m::DGMesh3D) = size(m.x, 1)
@@ -516,7 +508,7 @@ function dg_mesh(scene::Scene{3}, settings::NodalDGTD{TetrahedronMesh}, units::O
     end
 
     m = DGMesh3D(ref, mesh, npad, x, y, z, medium, media, exterior, vol, Jk, face_n, fscale,
-                 curved, curved_id, invJq, nq, sJq, size_k, 0.0, 0.0, periodic, nothing)
+                 curved, curved_id, invJq, nq, sJq, size_k, 0.0, 0.0, periodic, nothing, nothing)
     isempty(sheets) && return m
     return with_film(m, film_mesh!(m, scene, layers, sheets, owners, units))
 end

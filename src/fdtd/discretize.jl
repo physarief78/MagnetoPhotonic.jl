@@ -14,7 +14,7 @@ function discretize(model::MaxwellModel{<:Scene{N}}, settings::YeeFDTD; backend 
                     verbose::Bool = true) where {N}
     free = free_memory(backend)           # before anything is put on the device
     scene = model.scene
-    grid = yee_grid(scene, settings, units, periodic_axes(model, Val(N)))
+    grid = yee_grid(scene, settings, units, periodic_axes(model, Val(N)), bloch_vector(model, units))
     terms = all_terms(model)
     for t in terms
         validate_term(t, model, grid)
@@ -57,9 +57,8 @@ function discretize(model::MaxwellModel{<:Scene{N}}, settings::YeeFDTD; backend 
     names = sort!(collect(keys(ctx.coupling)))
     coupling = NamedTuple{Tuple(names)}(Tuple(ctx.coupling[name] for name in names))
 
-    sizes = (array_size(grid)..., 3)
-    ws = YeeWorkspace(model, grid, raster, material, units, precision, backend,
-                      device_zeros(backend, T, sizes...), device_zeros(backend, T, sizes...),
+    field() = device_zeros(backend, field_number(model, precision), array_size(grid)..., 3)
+    ws = YeeWorkspace(model, grid, raster, material, units, precision, backend, field(), field(),
                       Tuple(states), [term_name(t) for t in ordered], schedule, monitors, coupling, 0, 0.0)
     verbose && preflight(stdout, ws, settings, free)
     warn_memory(ws, free)

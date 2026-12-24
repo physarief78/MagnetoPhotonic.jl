@@ -5,7 +5,8 @@ Periodic boundaries along the given axes, for example `Periodic(:x, :y)`: the sc
 repeats along them, and fields leaving one end enter at the other. Shapes that cross an
 end also appear at the other one. Axes not listed end on perfect conductors unless a
 [`CPML`](@ref) or another boundary covers them. A DG mesh must have the same faces at both
-ends of a periodic axis; [`GmshMesher`](@ref) sees to it.
+ends of a periodic axis; [`GmshMesher`](@ref) sees to it. For waves at an angle to such an axis see
+[`BlochPeriodic`](@ref).
 """
 struct Periodic <: AbstractTerm
     axes::Vector{Int}
@@ -35,7 +36,7 @@ runs_at(::PeriodicState, phase) = false
 function periodic_axes(model::MaxwellModel, ::Val{N}) where {N}
     marked = falses(N)
     for t in all_terms(model)
-        t isa Periodic || continue
+        t isa Union{Periodic,BlochPeriodic} || continue
         for a in t.axes
             a ≤ N && (marked[a] = true)
         end

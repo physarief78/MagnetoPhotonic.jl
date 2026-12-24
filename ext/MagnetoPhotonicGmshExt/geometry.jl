@@ -141,9 +141,9 @@ function geometry(model, scale, h_max, options, degree, films)
         draw_outlines(g -> outline(g, shape, L, periodic, scale))
     end
     for (i, t) in enumerate(terms)
-        if t isa PlaneWavePulse
+        if t isa Union{PlaneWavePulse,HuygensSurfaceSource}
             tag = cut_solid(t, scene.size, scale, periodic)
-            isnothing(tag) && throw(ArgumentError("the PlaneWavePulse must enter inside the scene"))
+            isnothing(tag) && throw(ArgumentError("the $(nameof(typeof(t))) must enter inside the scene"))
             push!(tools, (D, tag))
             cuts[length(tools)] = "source/$i"
             draw_outlines(g -> cut_outline(g, t, scale))
@@ -173,6 +173,7 @@ function geometry(model, scale, h_max, options, degree, films)
         cuts[length(tools)] = "port/$i"
     end
     for (name, m) in pairs(model.monitors)
+        m isa NearToFarMonitor && (m = m.near)
         if m isa Union{FluxSpectrum,EnergyLedger}
             tag = cut_solid(m, scene.size, scale, periodic)
             isnothing(tag) && continue

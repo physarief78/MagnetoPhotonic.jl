@@ -212,9 +212,9 @@ function instantiate_total_field_box(p::PlaneWavePulse, grid::YeeGrid, ctx)
                               σ, t₀, add_incident!(backend), face_work!(backend))
 end
 
-"Warn when the pulse, `τ` standard deviations away from where it enters, is already there at t = 0."
-function warn_early_pulse(τ)
-    τ < 5 && @warn "The PlaneWavePulse has already reached its total-field region at t = 0 and starts cut off. " *
+"Warn when the pulse of a source, `τ` standard deviations away from where it enters, is already there at t = 0."
+function warn_early_pulse(τ, name = "PlaneWavePulse")
+    τ < 5 && @warn "The $name has already reached its total-field region at t = 0 and starts cut off. " *
                    "Increase its delay."
     return nothing
 end

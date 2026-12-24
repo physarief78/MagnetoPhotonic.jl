@@ -35,16 +35,17 @@ where j runs over the four nearest sites of each other component. A site i of co
 and a neighbour j of component d share kᵢⱼ = (Kᵢ[c, d] + Kⱼ[d, c]) / 2, and
 Kᵢⱼ = kᵢⱼ (Vᵢ + Vⱼ) / 8Vᵢ with V the site volumes: Kᵢⱼ Vᵢ = Kⱼᵢ Vⱼ, so the scheme keeps the
 exact energy Σ E·D V/2 at these sites. On a uniform grid Kᵢⱼ = kᵢⱼ / 4, Meep's average
-of the four neighbours.
+of the four neighbours. Between the ends of a [`BlochPeriodic`](@ref) axis kᵢⱼ takes the phase of
+the fields, e^{±ikL}, and kⱼᵢ = kᵢⱼ*.
 """
-struct SubpixelTensor{I,A}
+struct SubpixelTensor{I,A,V,W}
     site::I               # linear E index of each tensor site, increasing (device)
     diag::A               # Kᵢᵢ (device)
     first::I              # off-diagonal entries of site t: first[t]:first[t+1]-1 (device)
     col::I                # tensor site j of each entry (device)
-    value::A              # Kᵢⱼ (device)
+    value::V              # Kᵢⱼ (device)
     host::@NamedTuple{site::Vector{Int}, diag::Vector{Float64}, first::Vector{Int}, col::Vector{Int},
-                      value::Vector{Float64}, volume::Vector{Float64}}
+                      value::Vector{W}, volume::Vector{Float64}}
     diagonal_sites::Int   # interface sites whose ε̃∞⁻¹ is diagonal: their class holds it
 end
 
@@ -93,7 +94,7 @@ function YeeMaterial(r::Raster, grid::YeeGrid, backend, ::Type{T}, ::Anisotropic
 
     # Couplings between E_c at a tensor site and E_d at the four nearest sites of each
     # other component d: along c the nodes on both sides, along d the half nodes on both.
-    pair = Dict{Tuple{Int,Int},Float64}()
+    pair = Dict{Tuple{Int,Int},all(ax -> ax.wrap == 1, grid.axes) ? Float64 : ComplexF64}()
     tensor_sites = sort!(collect(keys(tensor)))
     for s in tensor_sites
         I = place[s]
@@ -109,8 +110,10 @@ function YeeMaterial(r::Raster, grid::YeeGrid, backend, ::Type{T}, ::Anisotropic
                 is_active_E(d, J, n, periodic) || continue
                 j = linear[J..., d]
                 pole_site[j] && continue
-                key = s < j ? (s, j) : (j, s)
-                pair[key] = get(pair, key, 0.0) + k / 2
+                w = (jc < J₀[c] ? grid.axes[c].wrap : 1) * (jd > J₀[d] ? conj(grid.axes[d].wrap) : 1)   # across the ends
+                kw = valtype(pair)(k / 2 * w)
+                key, kw = s < j ? ((s, j), kw) : ((j, s), conj(kw))
+                pair[key] = get(pair, key, zero(kw)) + kw
             end
         end
     end
@@ -119,14 +122,14 @@ function YeeMaterial(r::Raster, grid::YeeGrid, backend, ::Type{T}, ::Anisotropic
     sites = sort!(unique!([s for key in keys(pair) for s in key]))
     position = Dict(s => t for (t, s) in enumerate(sites))
     volume = [(I = place[s]; site_volume(grid, :E, I[4], Tuple(I)[1:3])) for s in sites]
-    rows = [Tuple{Int,Float64}[] for _ in sites]
+    rows = [Tuple{Int,valtype(pair)}[] for _ in sites]
     for ((i, j), k) in pair
         ti, tj = position[i], position[j]
         A = (volume[ti] + volume[tj]) / 8
         push!(rows[ti], (tj, k * A / volume[ti]))
-        push!(rows[tj], (ti, k * A / volume[tj]))
+        push!(rows[tj], (ti, conj(k) * A / volume[tj]))
     end
-    foreach(sort!, rows)
+    foreach(row -> sort!(row; by = first), rows)
 
     # Classes: pure media, isotropic averages, diagonal tensors, and ε∞ = 1 for tensor sites.
     # Numbered in 32 bits and stored in 16 when they fit, since the E sweep reads the table at
@@ -149,11 +152,12 @@ function YeeMaterial(r::Raster, grid::YeeGrid, backend, ::Type{T}, ::Anisotropic
     stored_class = length(eps) ≤ typemax(UInt16) ? UInt16.(class) : class
 
     host = (site = sites, diag = diag, first = cumsum([1; length.(rows)]),
-            col = [j for row in rows for (j, _) in row], value = [v for row in rows for (_, v) in row], volume = volume)
+            col = [j for row in rows for (j, _) in row], value = valtype(pair)[v for row in rows for (_, v) in row], volume = volume)
+    number = valtype(pair) <: Complex ? Complex{T} : T
     t = isempty(sites) ? nothing :
         SubpixelTensor(to_device(backend, Int32.(host.site)), to_device(backend, T.(host.diag)),
                        to_device(backend, Int32.(host.first)), to_device(backend, Int32.(host.col)),
-                       to_device(backend, T.(host.value)), host, diagonal_sites)
+                       to_device(backend, number.(host.value)), host, diagonal_sites)
     return YeeMaterial(to_device(backend, stored_class), to_device(backend, T.(1 ./ eps)), eps, t)
 end
 
@@ -178,7 +182,7 @@ iteration on λmax − K (λmin). The scheme is stable when λmin > 0 and couran
 """
 function tensor_spectrum(t::SubpixelTensor; iterations = 400)
     h = t.host
-    dot(a, b) = sum(a .* b)
+    dot(a, b) = sum(real.(conj.(a) .* b))
     function largest(apply)
         x = [1.0 + 0.1 * sin(i) for i in eachindex(h.site)]
         λ = 0.0
@@ -200,11 +204,11 @@ end
 D with ε̃∞⁻¹ D = E at the tensor sites: conjugate gradients on the symmetric system
 V K D = V E, preconditioned by its diagonal, to a relative residual of 10⁻¹⁴.
 """
-function tensor_solve(t::SubpixelTensor, E::Vector{Float64})
+function tensor_solve(t::SubpixelTensor, E::Vector)
     h = t.host
     b = h.volume .* E
     all(iszero, b) && return zero(E)
-    dot(a, c) = sum(a .* c)
+    dot(a, c) = sum(real.(conj.(a) .* c))
     M(x) = h.volume .* tensor_times(h, x)
     P = 1 ./ (h.volume .* h.diag)
     x = E ./ h.diag

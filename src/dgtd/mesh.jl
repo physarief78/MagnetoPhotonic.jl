@@ -114,6 +114,19 @@ function medium_at(scene::Scene{N}, p::NTuple{N}) where {N}
 end
 
 """
+    BlochHalo
+
+How a mesh with a [`BlochPeriodic`](@ref) joins the ends of its axes (`dgtd/bloch.jl`): the ghost
+elements behind the others in the field arrays hold the fields across such an end, one for each face there.
+"""
+struct BlochHalo
+    exterior::Matrix{Int}          # as in the mesh, with the ghosts at the ends of the Bloch-periodic axes
+    source::Matrix{Int}            # the node of the same copy at the other end, Nfp × ghosts
+    twin::Vector{Int}              # how much further the node of the other copy is
+    factor::Matrix{Float64}        # what the ghost takes of each of the two, 2 × ghosts
+end
+
+"""
     DGMesh
 
 The mesh of a [`NodalDGTD`](@ref) workspace in internal units, with what every term needs:
@@ -136,7 +149,9 @@ of factors; curved ones carry their factors at the quadrature points of the
 - `size`: the size r of each element used for the time step; `dt`;
 - `periodic`: the periodic axes, whose two ends `exterior` joins;
 - `film`: the film elements ([`FilmMesh`](@ref)) of a model with [`SheetFilmGSTC`](@ref), or
-  nothing. The film acts on the faces they join, where `exterior` holds the nodes themselves.
+  nothing. The film acts on the faces they join, where `exterior` holds the nodes themselves;
+- `bloch`: with a [`BlochPeriodic`](@ref) the mesh holds two copies of the scene, one after the
+  other, for the real and the imaginary part of the fields, and this [`BlochHalo`](@ref); else nothing.
 """
 struct DGMesh <: AbstractDGMesh{2}
     ref::ReferenceTriangle
@@ -166,17 +181,15 @@ struct DGMesh <: AbstractDGMesh{2}
     dt::Float64
     periodic::NTuple{2,Bool}
     film::Union{Nothing,FilmMesh}
+    bloch::Union{Nothing,BlochHalo}
 end
 
-with_time_step(m::DGMesh, limit, dt) =
-    DGMesh(m.ref, m.mesh, m.npad, m.x, m.y, m.medium, m.media, m.exterior, m.rx, m.sx, m.ry,
-           m.sy, m.J, m.nx, m.ny, m.fscale, m.curved, m.curved_id, m.Gq, m.Wk, m.nq, m.sJq,
-           m.size, limit, dt, m.periodic, m.film)
+"The same mesh with other values of the named fields."
+remade(m::M; changes...) where {M<:AbstractDGMesh} = M((get(changes, f, getfield(m, f)) for f in fieldnames(M))...)
 
-with_film(m::DGMesh, film) =
-    DGMesh(m.ref, m.mesh, m.npad, m.x, m.y, m.medium, m.media, m.exterior, m.rx, m.sx, m.ry,
-           m.sy, m.J, m.nx, m.ny, m.fscale, m.curved, m.curved_id, m.Gq, m.Wk, m.nq, m.sJq,
-           m.size, m.dt_limit, m.dt, m.periodic, film)
+"The same mesh with the measured limit `dt_limit` and the time step `dt` set."
+with_time_step(m::AbstractDGMesh, dt_limit, dt) = remade(m; dt_limit = Float64(dt_limit), dt = Float64(dt))
+with_film(m::AbstractDGMesh, film) = remade(m; film)
 
 """
     padded_nodes(Np)
@@ -425,7 +438,7 @@ function dg_mesh(scene::Scene{2}, settings::NodalDGTD, units::OpticalUnits; peri
     ε_min = minimum(m.eps_inf for m in media)
     limit = 2 / 3 * (lobatto[2] - lobatto[1]) * minimum(size_k) * sqrt(min(1.0, ε_min))
     m = DGMesh(ref, mesh, npad, x, y, medium, media, exterior, rx, sx, ry, sy, Jk, nx, ny, fscale,
-               curved, curved_id, Gq, Wk, nq, sJq, size_k, limit, settings.courant * limit, periodic, nothing)
+               curved, curved_id, Gq, Wk, nq, sJq, size_k, limit, settings.courant * limit, periodic, nothing, nothing)
     isempty(sheets) && return m
     return with_film(m, film_mesh!(m, scene, layers, sheets, owners, units))
 end

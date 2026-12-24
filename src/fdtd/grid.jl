@@ -74,15 +74,21 @@ spacing_si(dx) = to_si(dx, Length())
 One axis of a Yee grid with n cells of widths Δᵢ (internal units). E components along the
 axis and H components across it sit at the half nodes xᵢ₊½, i = 1, …, n; the others at the
 nodes xⱼ. A bounded axis has n + 1 nodes and ends on perfect conductors; a periodic axis
-has n nodes, node n + 1 being node 1 again. An axis the scene does not have is periodic
-with a single cell of width 1.
+has n nodes, node n + 1 being node 1 again, with the fields multiplied by `wrap` if they are
+complex ([`BlochPeriodic`](@ref)). An axis the scene does not have is periodic with a single
+cell of width 1.
 """
 struct YeeAxis
     widths::Vector{Float64}       # Δᵢ, internal units
     nodes::Vector{Float64}        # xᵢ, i = 1, …, n + 1, internal units
     nodes_si::Vector{Float64}     # the same in m, for painting the scene
     periodic::Bool
+    wrap::ComplexF64              # e^{ikL}
 end
+YeeAxis(widths, nodes, nodes_si, periodic) = YeeAxis(widths, nodes, nodes_si, periodic, 1.0)
+
+"The axis for fields with the Bloch wavevector k along it (internal units)."
+with_phase(ax::YeeAxis, k) = YeeAxis(ax.widths, ax.nodes, ax.nodes_si, ax.periodic, cis(k * ax.nodes[end]))
 
 ncells(a::YeeAxis) = length(a.widths)
 
@@ -122,7 +128,7 @@ array_size(g::YeeGrid) = map(nsites, g.axes)
 ncells(g::YeeGrid) = map(ncells, g.axes)
 periodic_axes(g::YeeGrid) = map(a -> a.periodic, g.axes)
 
-function yee_grid(scene::Scene{N}, settings::YeeFDTD, units::OpticalUnits, periodic::NTuple{N,Bool}) where {N}
+function yee_grid(scene::Scene{N}, settings::YeeFDTD, units::OpticalUnits, periodic::NTuple{N,Bool}, bloch = (0.0, 0.0, 0.0)) where {N}
     spec = settings.dx
     specs = spec isa Tuple ? spec : ntuple(_ -> spec, N)
     length(specs) == N || throw(ArgumentError("dx has $(length(specs)) entries for a $(N)D scene"))
@@ -131,7 +137,7 @@ function yee_grid(scene::Scene{N}, settings::YeeFDTD, units::OpticalUnits, perio
     Δ = [minimum(axes[a].widths) for a in 1:N]
     Δ_ref = minimum(Δ)
     dt = settings.courant * Δ_ref / sqrt(sum(abs2(Δ_ref / d) for d in Δ))     # = courant Δ in 1D
-    return YeeGrid{N}(axes, dt)
+    return YeeGrid{N}(map(with_phase, axes, bloch), dt)
 end
 
 function yee_axis(dx::Float64, L::Float64, periodic::Bool, units, name)

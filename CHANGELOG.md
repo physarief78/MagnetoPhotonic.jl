@@ -162,6 +162,31 @@ Stop 3.2 (waveguide ports with `NodalDGTD`, in 2D and 3D, on the CPU and on CUDA
   its strength in vacuum.
 - New example `one_way_guide.jl`: S₂₁ and S₁₂ of a Si₃N₄ guide with 8 nm of magnetized GdFeCo.
 
+Stop 3.3 (waves in any direction, Bloch-periodic cells and far fields, in both solvers, on the CPU and on CUDA):
+
+- Changed results of runs with a medium in an absorbing layer: σ of `CPML` and `SphericalPML` is
+  divided by the refractive index of that medium, so `reflection` means the same in glass as in
+  vacuum. Before, a layer in a medium of index n was n times as strong as asked, which needed finer
+  elements. A layer that holds several media takes the smallest index, one with a dispersive medium
+  takes 1, and the two ends of an axis may differ. Runs with vacuum in the layers are unchanged to the
+  last bit. `reflection = R^n` gives the old layer of the reflection R.
+- `HuygensSurfaceSource(wave; box)`, `(wave; sphere)` with `NodalDGTD`, or `(wave; position, axis)`
+  brings a `PlaneWave` or a `GaussianBeam` into a region through the equivalent currents on its surface.
+  The wave takes any direction and any polarization, circular ones included, in any medium without
+  poles. On a Yee grid it is a wave of the grid itself, so an empty region leaks only rounding errors.
+- `BlochPeriodic(; x, y, z)` or `BlochPeriodic(wave, axes...)`: periodic boundaries with a phase from
+  cell to cell, for light at an angle, for lattices of dipoles and for the bands of photonic crystals.
+  The fields are complex. `PlaneWavePulse`, `ModeSource`, `SParameterMonitor` and `SheetFilmGSTC`
+  do not take it.
+- `NearToFarMonitor` with a `box` or a `sphere` gives the far field in the listed `directions`. With
+  the `position` of a plane across a periodic cell it gives the complex amplitude, the direction and
+  the power of each diffraction order.
+- `incident_spectrum(wave, wavelengths)` and `dipole_spectrum(dipole, wavelengths)` give the energy that a
+  source brings, in the units of `FluxSpectrum`, for cross sections and Purcell factors.
+- `GmshMesher` puts element faces on the surfaces of the new source and the new monitor, under the
+  facet names `source/<i>` and `monitor/<name>`.
+- New examples `oblique_grating.jl`, `photonic_bands.jl` and `dipole_beside_sphere.jl`.
+
 ## v0.3.0 - 2026-12-07
 
 - Fixed (changes results): the magneto-optic probe update. In v0.2.0 the diagonal pole state

@@ -13,6 +13,7 @@ const MP = MagnetoPhotonic
 si_unit(::MP.Length) = u"m"
 si_unit(::MP.Time) = u"s"
 si_unit(::MP.Rate) = u"s^-1"
+si_unit(::MP.Wavenumber) = u"m^-1"
 si_unit(::MP.ElectricField) = u"V/m"
 si_unit(::MP.MagneticField) = u"A/m"
 si_unit(::MP.EnergyDensity) = u"J/m^3"

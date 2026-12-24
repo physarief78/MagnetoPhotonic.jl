@@ -121,7 +121,7 @@ or for a critical point the whole work (E⁺ + E⁻)/2 J̄ of the field on it.
     J⁺ = c.a * J⁻ + c.b * (E⁺ + E⁻) + c.b₁ * (E⁺ - E⁻) - c.c * P⁻
     P⁺ = P⁻ + c.dt / 2 * (J⁺ + J⁻)
     J̄ = (J⁺ + J⁻) / 2
-    return J⁺, P⁺, ifelse(iszero(c.S₁), c.γ * J̄^2 / c.S, (E⁺ + E⁻) / 2 * J̄)
+    return J⁺, P⁺, ifelse(iszero(c.S₁), c.γ * mean_product(J̄, J̄) / c.S, mean_product((E⁺ + E⁻) / 2, J̄))
 end
 
 # ---------------------------------------------------------------------------------------
@@ -130,7 +130,7 @@ end
 # The entries of site s are entry_first[s]:entry_first[s+1]-1. Sites are sorted by their
 # media, then by place, so the tables do not depend on the order in which shapes were added.
 
-struct DispersivePolesState{A,Acc,I,M,Cf,D,K,KG}
+struct DispersivePolesState{A,F,Acc,I,M,Cf,D,K,KG}
     site_index::I       # linear index of each site into the E array
     site_eps::A         # ε∞ at each site
     site_volume::Vector{Float64}  # volume of each site (host), for the energy
@@ -141,7 +141,7 @@ struct DispersivePolesState{A,Acc,I,M,Cf,D,K,KG}
     coeff::Cf           # PoleCoefficients{T}, poles × media
     J::M                # pole currents, poles × entries
     P::M                # pole polarizations, poles × entries
-    E_prev::A           # E at each site after the previous step
+    E_prev::F           # E at each site after the previous step
     p_abs::A            # dissipated power of each entry, see pole_advance (provided as :absorbed_power)
     q::Acc              # dissipated energy of each entry so far (Taccum)
     damping::D          # nothing, or Val(name) of the damping-scale quantity
@@ -150,7 +150,7 @@ struct DispersivePolesState{A,Acc,I,M,Cf,D,K,KG}
 end
 
 function instantiate_term(t::DispersivePoles, grid::YeeGrid, ctx)
-    T, Tacc = field_type(ctx.precision), accum_type(ctx.precision)
+    T, F, Tacc = field_type(ctx.precision), field_number(ctx), accum_type(ctx.precision)
     r, backend = ctx.raster, ctx.backend
     T₀ = unit_scale(ctx.units, Time())
     dispersive = [is_dispersive(m) for m in r.media]
@@ -199,8 +199,8 @@ function instantiate_term(t::DispersivePoles, grid::YeeGrid, ctx)
         to_device(backend, Int32.(sites)), to_device(backend, T.(eps_inf)), volume,
         to_device(backend, entry_first), to_device(backend, entry_medium),
         to_device(backend, T.(entry_fill)), to_device(backend, npoles), to_device(backend, coeffT),
-        device_zeros(backend, T, K, ne), device_zeros(backend, T, K, ne),
-        device_zeros(backend, T, length(sites)), device_zeros(backend, T, ne),
+        device_zeros(backend, F, K, ne), device_zeros(backend, F, K, ne),
+        device_zeros(backend, F, length(sites)), device_zeros(backend, T, ne),
         device_zeros(backend, Tacc, ne), damping, update_poles!(backend), gather_sites!(backend))
 end
 
@@ -232,7 +232,7 @@ provided(s::DispersivePolesState) = (; absorbed_power = s.p_abs)
         # Advance every pole with the new field.
         for e in entries
             m, f = entry_medium[e], entry_fill[e]
-            power = zero(E⁺)
+            power = zero(den)
             for k in 1:npoles[m]
                 c = with_damping(coeff[k, m], damping_factor(σ, e))
                 J⁺, P⁺, p = pole_advance(c, J[k, e], P[k, e], E⁻, E⁺)
@@ -275,7 +275,7 @@ function refresh_term!(s::DispersivePolesState, ws)
 end
 
 function term_energetics(s::DispersivePolesState, ws, box)
-    J, P, coeff, fill = Array(s.J), Array(s.P), Array(s.coeff), Array(s.entry_fill)
+    J, P, coeff, fill = host64(s.J), host64(s.P), Array(s.coeff), Array(s.entry_fill)
     medium, npoles, first = Array(s.entry_medium), Array(s.npoles), Array(s.entry_first)
     q, sites = Array(s.q), Array(s.site_index)
     index = CartesianIndices(size(ws.E))
@@ -288,7 +288,7 @@ function term_energetics(s::DispersivePolesState, ws, box)
             for k in 1:npoles[medium[e]]
                 c = coeff[k, medium[e]]
                 iszero(c.S₁) || continue             # a critical point reports its whole work in q
-                stored += fill[e] * (Float64(J[k, e])^2 + c.ω₀² * Float64(P[k, e])^2) / (2 * c.S) * V
+                stored += fill[e] * (mean_product(J[k, e], J[k, e]) + c.ω₀² * mean_product(P[k, e], P[k, e])) / (2 * c.S) * V
             end
             dissipated += Float64(q[e]) * V
         end

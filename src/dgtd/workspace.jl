@@ -91,6 +91,8 @@ execution order, the monitors and the coupling quantities. Made by [`discretize`
 In 2D, `q` has size `(npad, 3, K)` for `(Eˣ, Eʸ, Hᶻ)`. In 3D, `q` has size `(npad, 6, K)`
 for `(Eˣ, Eʸ, Eᶻ, Hˣ, Hʸ, Hᶻ)`. The nodal values sit in the first Np of the `npad` rows
 ([`padded_nodes`](@ref) on the CPU; `npad == Np` on a 3D GPU). E and H share the time `t`.
+With a [`BlochPeriodic`](@ref) K counts the elements for the real part of the fields and then those
+for the imaginary part, and `q` has ghost elements behind them (`dgtd/bloch.jl`).
 
 With [`ElementKernels`](@ref) (the CPU) the terms that act node by node (poles, absorbing
 layers, the source's faces) do not run on their own: `locals` holds their arrays, and the
@@ -101,7 +103,7 @@ On 3D GPUs a second field buffer `q_next` lets bulk elements fuse `q_next = q + 
 the Maxwell stage kernel, swapping `(q, q_next)` after each stage so `ws.q` always holds the
 live field after any step (odd or even).
 """
-mutable struct DGWorkspace{M<:AbstractDGMesh,L,P<:PrecisionPolicy,B,A,QN,LE,St<:Tuple,Sc<:Tuple,Lo<:Tuple,Mo,C<:NamedTuple,Mod,U}
+mutable struct DGWorkspace{M<:AbstractDGMesh,L,P<:PrecisionPolicy,B,A,QN,LE,St<:Tuple,Sc<:Tuple,Lo<:Tuple,Mo,C<:NamedTuple,Mod,U,G}
     const model::Mod
     const mesh::M
     const units::OpticalUnits
@@ -119,6 +121,7 @@ mutable struct DGWorkspace{M<:AbstractDGMesh,L,P<:PrecisionPolicy,B,A,QN,LE,St<:
     const monitors::Mo
     const coupling::C
     const update!::U
+    const ghosts::G
     n::Int
     t::Float64
 end
@@ -129,7 +132,7 @@ dimension(ws::DGWorkspace) = dimension(ws.mesh)
 with_mesh(ws::DGWorkspace, mesh) =
     DGWorkspace(ws.model, mesh, ws.units, ws.precision, ws.backend, ws.layout, ws.q, ws.q_next, ws.res,
                 ws.local_elements, ws.states, ws.term_names, ws.schedule, ws.locals, ws.monitors,
-                ws.coupling, ws.update!, ws.n, ws.t)
+                ws.coupling, ws.update!, ws.ghosts, ws.n, ws.t)
 
 @kernel function rk_update!(q, @Const(res), b)
     i = @index(Global)
@@ -145,7 +148,8 @@ end
 end
 
 @inline function finish_rk_stage!(ws::DGWorkspace{M,L,P,B,A,Nothing}, b) where {M,L,P,B,A<:AbstractArray}
-    ws.update!(ws.q, ws.res, b; ndrange = length(ws.q))
+    ws.update!(ws.q, ws.res, b; ndrange = length(ws.res))
+    fill_halo!(ws)
     return nothing
 end
 
@@ -155,6 +159,7 @@ end
                    ndrange = (size(ws.q, 1), size(ws.q, 2), length(ws.local_elements)))
     end
     ws.q, ws.q_next = ws.q_next, ws.q
+    fill_halo!(ws)
     return nothing
 end
 
@@ -237,29 +242,31 @@ function results(ws::DGWorkspace)
     return map(m -> result(m, ws), ws.monitors)
 end
 
+"The fields at the nodes of the elements in double precision, complex with a [`BlochPeriodic`](@ref)."
+host_fields(ws::DGWorkspace) = joined_copies(host64(ws.q)[1:nnodes(ws.mesh), :, 1:nelements(ws.mesh)], ws.mesh)
+
 """
     fields(ws::DGWorkspace)
 
 Copies of the fields in SI units at the time `t` (s). In 2D: `(; t, x, y, E = (x, y), H = (; z))`.
-In 3D: `(; t, x, y, z, E = (x, y, z), H = (x, y, z))`.
+In 3D: `(; t, x, y, z, E = (x, y, z), H = (x, y, z))`. With a [`BlochPeriodic`](@ref) the
+fields are complex.
 """
 function fields(ws::DGWorkspace{DGMesh})
     KernelAbstractions.synchronize(ws.backend)
-    u, m = ws.units, ws.mesh
-    q = Float64.(Array(ws.q))[1:nnodes(m), :, :]
+    u, m, q, K = ws.units, ws.mesh, host_fields(ws), 1:nelements(ws.mesh) ÷ ncopies(ws.mesh)
     sE, sH = unit_scale(u, ElectricField()), unit_scale(u, MagneticField())
     sL = unit_scale(u, Length())
-    return (; t = si(u, ws.t, Time()), x = m.x .* sL, y = m.y .* sL,
+    return (; t = si(u, ws.t, Time()), x = m.x[:, K] .* sL, y = m.y[:, K] .* sL,
             E = (x = q[:, 1, :] .* sE, y = q[:, 2, :] .* sE), H = (; z = q[:, 3, :] .* sH))
 end
 
 function fields(ws::DGWorkspace{DGMesh3D})
     KernelAbstractions.synchronize(ws.backend)
-    u, m = ws.units, ws.mesh
-    q = Float64.(Array(ws.q))[1:nnodes(m), :, :]
+    u, m, q, K = ws.units, ws.mesh, host_fields(ws), 1:nelements(ws.mesh) ÷ ncopies(ws.mesh)
     sE, sH = unit_scale(u, ElectricField()), unit_scale(u, MagneticField())
     sL = unit_scale(u, Length())
-    return (; t = si(u, ws.t, Time()), x = m.x .* sL, y = m.y .* sL, z = m.z .* sL,
+    return (; t = si(u, ws.t, Time()), x = m.x[:, K] .* sL, y = m.y[:, K] .* sL, z = m.z[:, K] .* sL,
             E = (x = q[:, 1, :] .* sE, y = q[:, 2, :] .* sE, z = q[:, 3, :] .* sE),
             H = (x = q[:, 4, :] .* sH, y = q[:, 5, :] .* sH, z = q[:, 6, :] .* sH))
 end
@@ -274,6 +281,12 @@ function initial_fields_2d(Efun, H, r)
     return e, h
 end
 
+"Component c at node n of element k of a host field array takes the value v; a complex one with two copies of the scene."
+function set_node!(q, m, n, c, k, v)
+    ncopies(m) == 1 && return q[n, c, k] = v
+    q[n, c, k], q[n, c, k + nelements(m) ÷ 2] = reim(v)
+end
+
 """
     set_initial_field!(ws::DGWorkspace, E; H = nothing, pml_initialization = :zero)
 
@@ -282,6 +295,8 @@ returns `(Hˣ, Hʸ, Hᶻ)` in A/m, both at time 0 and evaluated at every node. I
 `(x, y)` and only Eˣ, Eʸ and Hᶻ exist: the other components must be zero. In 3D, `r` is
 `(x, y, z)`. On an interface between two media the elements on both sides get the same
 value, so a field that jumps there, such as a guided mode, starts with a small error.
+
+With a [`BlochPeriodic`](@ref) both functions may return complex amplitudes.
 
 By default the absorber starts with zero memory. For a pre-existing field that extends
 into a single-axis Cartesian CPML with `alpha > 0`, `pml_initialization = :normal`
@@ -293,15 +308,16 @@ function set_initial_field!(ws::DGWorkspace{DGMesh}, Efun; H = nothing, pml_init
     ws.n == 0 || throw(ArgumentError("set_initial_field! works only before the first step"))
     u, m = ws.units, ws.mesh
     q = zeros(eltype(ws.q), size(ws.q))
-    for k in axes(q, 3), n in 1:nnodes(m)
+    for k in 1:nelements(m) ÷ ncopies(m), n in 1:nnodes(m)
         r = (si(u, m.x[n, k], Length()), si(u, m.y[n, k], Length()))
         e, h = initial_fields_2d(Efun, H, r)
-        q[n, 1, k] = internal(u, to_si(e[1], ElectricField()), ElectricField())
-        q[n, 2, k] = internal(u, to_si(e[2], ElectricField()), ElectricField())
-        q[n, 3, k] = internal(u, to_si(h[3], MagneticField()), MagneticField())
+        set_node!(q, m, n, 1, k, internal(u, to_si(e[1], ElectricField()), ElectricField()))
+        set_node!(q, m, n, 2, k, internal(u, to_si(e[2], ElectricField()), ElectricField()))
+        set_node!(q, m, n, 3, k, internal(u, to_si(h[3], MagneticField()), MagneticField()))
     end
     initialize_dg_pml!(ws, q, pml_initialization)
     copyto!(ws.q, q)
+    fill_halo!(ws)
     initialize_film!(ws, Efun, H, pml_initialization)
     for s in ws.states
         refresh_term!(s, ws)
@@ -313,21 +329,21 @@ function set_initial_field!(ws::DGWorkspace{DGMesh3D}, Efun; H = nothing, pml_in
     ws.n == 0 || throw(ArgumentError("set_initial_field! works only before the first step"))
     u, m = ws.units, ws.mesh
     q = zeros(eltype(ws.q), size(ws.q))
-    for k in axes(q, 3), n in 1:nnodes(m)
+    for k in 1:nelements(m) ÷ ncopies(m), n in 1:nnodes(m)
         r = (si(u, m.x[n, k], Length()), si(u, m.y[n, k], Length()), si(u, m.z[n, k], Length()))
         e = Efun(r...)
-        q[n, 1, k] = internal(u, to_si(e[1], ElectricField()), ElectricField())
-        q[n, 2, k] = internal(u, to_si(e[2], ElectricField()), ElectricField())
-        q[n, 3, k] = internal(u, to_si(e[3], ElectricField()), ElectricField())
-        if H !== nothing
-            h = H(r...)
-            q[n, 4, k] = internal(u, to_si(h[1], MagneticField()), MagneticField())
-            q[n, 5, k] = internal(u, to_si(h[2], MagneticField()), MagneticField())
-            q[n, 6, k] = internal(u, to_si(h[3], MagneticField()), MagneticField())
+        for c in 1:3
+            set_node!(q, m, n, c, k, internal(u, to_si(e[c], ElectricField()), ElectricField()))
+        end
+        H === nothing && continue
+        h = H(r...)
+        for c in 1:3
+            set_node!(q, m, n, 3 + c, k, internal(u, to_si(h[c], MagneticField()), MagneticField()))
         end
     end
     initialize_dg_pml!(ws, q, pml_initialization)
     copyto!(ws.q, q)
+    fill_halo!(ws)
     initialize_film!(ws, Efun, H, pml_initialization)
     for s in ws.states
         refresh_term!(s, ws)
@@ -341,26 +357,27 @@ end
 The discrete electromagnetic energy in internal units (per unit length in 2D, total in 3D),
 measured with [`mass_matrix`](@ref): ½ Σₖ (ε∞ Eᵀ Mₖ E + Hᵀ Mₖ H), and that of the fields in
 the films of [`SheetFilmGSTC`](@ref). With upwind fluxes and perfect-conductor walls, W never
-grows in a closed source-free domain.
+grows in a closed source-free domain. Of complex fields it is the energy of their real part,
+averaged over the phase.
 """
 function field_energy(ws::DGWorkspace{DGMesh})
     m = ws.mesh
-    q = Float64.(Array(ws.q))[1:nnodes(m), :, :]
+    q = host64(ws.q)[1:nnodes(m), :, :]
     W = 0.0
-    for k in axes(q, 3)
+    for k in 1:nelements(m)
         M = mass_matrix(m, k)
         ε = m.media[m.medium[k]].eps_inf
         Ex, Ey, Hz = view(q, :, 1, k), view(q, :, 2, k), view(q, :, 3, k)
         W += (ε * (dot(Ex, M, Ex) + dot(Ey, M, Ey)) + dot(Hz, M, Hz)) / 2
     end
-    return W + film_energy(ws)
+    return W / ncopies(m) + film_energy(ws)
 end
 
 function field_energy(ws::DGWorkspace{DGMesh3D})
     m = ws.mesh
-    q = Float64.(Array(ws.q))[1:nnodes(m), :, :]
+    q = host64(ws.q)[1:nnodes(m), :, :]
     W = 0.0
-    for k in axes(q, 3)
+    for k in 1:nelements(m)
         M = mass_matrix(m, k)
         ε = m.media[m.medium[k]].eps_inf
         We = dot(view(q, :, 1, k), M, view(q, :, 1, k)) +
@@ -371,5 +388,5 @@ function field_energy(ws::DGWorkspace{DGMesh3D})
              dot(view(q, :, 6, k), M, view(q, :, 6, k))
         W += (ε * We + Wh) / 2
     end
-    return W + film_energy(ws)
+    return W / ncopies(m) + film_energy(ws)
 end

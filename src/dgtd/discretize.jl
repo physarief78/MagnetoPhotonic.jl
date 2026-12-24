@@ -27,7 +27,8 @@ dg_started_mask(state) = 0x01
 supports_starts_stage(state) = false
 set_starts_stage!(state, ::Bool) = nothing
 
-function _build_dg_workspace(model, mesh, settings, backend, precision, units, verbose, free; report = true)
+"Check every term and every monitor of a model against its mesh."
+function check_dg_model(model, mesh)
     terms = all_terms(model)
     check_pole_terms(terms, mesh_media(mesh))
     for t in terms
@@ -43,6 +44,11 @@ function _build_dg_workspace(model, mesh, settings, backend, precision, units, v
         need_name(need) === :absorbed_power && any(x -> x isa DispersivePoles, terms) &&
             throw(ArgumentError("DispersivePoles supplies absorbed_power on Yee grids only"))
     end
+    return nothing
+end
+
+function _build_dg_workspace(model, mesh, settings, backend, precision, units, verbose, free; report = true)
+    terms = all_terms(model)
     order = execution_order(model)
     ordered = AbstractTerm[terms[i] for i in order]
     mesh.film === nothing || push!(ordered, settings.film)      # last in every stage
@@ -68,12 +74,11 @@ function _build_dg_workspace(model, mesh, settings, backend, precision, units, v
     coupling = NamedTuple{Tuple(names)}(Tuple(ctx.coupling[name] for name in names))
     T = field_type(precision)
     K = nelements(mesh)
-    dims = (mesh.npad, ncomponents(mesh), K)
+    field() = device_zeros(backend, T, mesh.npad, ncomponents(mesh), K + nghosts(mesh))
     pingpong = mesh isa DGMesh3D && layout isa NodeKernels
-    q = device_zeros(backend, T, dims...)
-    res = device_zeros(backend, T, dims...)
+    q, res = field(), device_zeros(backend, T, mesh.npad, ncomponents(mesh), K)
     if pingpong
-        q_next = device_zeros(backend, T, dims...)
+        q_next = field()
         films = Any[s for s in schedule if s isa SheetFilmState]
         non_maxwell = [s for s in schedule if !(s isa Union{LinearMaxwellDG3DState,SheetFilmState})]
         touch = zeros(Int, K)
@@ -115,7 +120,7 @@ function _build_dg_workspace(model, mesh, settings, backend, precision, units, v
     end
     ws = DGWorkspace(model, mesh, units, precision, backend, layout, q, q_next, res, local_elements,
                      Tuple(states), [term_name(t) for t in ordered], schedule, locals, monitors,
-                     coupling, update!, 0, 0.0)
+                     coupling, update!, ghost_fill(mesh, T, backend), 0, 0.0)
     if report
         verbose && preflight(stdout, ws, settings, free)
         warn_memory(ws, free)
@@ -140,6 +145,8 @@ function discretize(model::MaxwellModel{<:Scene{2}}, settings::NodalDGTD{Triangl
     settings = resolve_films(settings, model.scene, periodic)
     mesh = dg_mesh(model.scene, settings, units; periodic)
     set_outer_boundary!(mesh, model, settings, units)
+    mesh = bloch_mesh(mesh, model, units)
+    check_dg_model(model, mesh)
     limit = maxwell_step_limit(mesh)
     limits = dg_step_limits(model, mesh, units, limit, settings.courant, rk_method(mesh, precision))
     mesh = with_time_step(mesh, limit, limits.dt)
@@ -199,17 +206,19 @@ function behind_layer(l::SphericalPML, centre, normal, D, units)
     return r ≥ internal(units, l.inner_radius, Length()) * (1 - 1e-9)
 end
 
-"Largest effective PML damping rate (internal units) of any CPML or SphericalPML in `model`."
-function pml_sigma_peak(model, units::OpticalUnits)
+"""
+Largest effective PML damping rate (internal units) of any CPML or SphericalPML in `model` on the
+mesh `m`: where layers overlap, the sum of the two strongest.
+"""
+function pml_sigma_peak(model, m::AbstractDGMesh, units::OpticalUnits)
     smax = 0.0
     for t in all_terms(model)
         if t isa CPML
-            d = internal(units, t.thickness, Length())
-            nax = isempty(t.axes) ? count(!, periodic_axes(model, Val(dimension(model.scene)))) : length(t.axes)
-            smax = max(smax, min(2, nax) * (-(t.order + 1) * log(t.reflection) / (2d)) + internal(units, t.alpha, Rate()))
+            index = layer_index(t, m, map(l -> internal(units, l, Length()), model.scene.size), units)
+            walls = sort!([wall_sigma(t, units) / minimum(index[a]) for a in covered_axes(t, m)]; rev = true)
+            smax = max(smax, sum(first(walls, 2)) + internal(units, t.alpha, Rate()))
         elseif t isa SphericalPML
-            W = internal(units, t.outer_radius - t.inner_radius, Length())
-            smax = max(smax, -(t.order + 1) * log(t.reflection) / (2W) + internal(units, t.alpha, Rate()))
+            smax = max(smax, wall_sigma(t, units) / layer_index(t, m, units) + internal(units, t.alpha, Rate()))
         end
     end
     return smax
@@ -223,6 +232,8 @@ function discretize(model::MaxwellModel{<:Scene{3}}, settings::NodalDGTD{Tetrahe
     settings = resolve_films(settings, model.scene, periodic)
     mesh = dg_mesh(model.scene, settings, units; pad = dg_layout(backend) isa ElementKernels, periodic)
     set_outer_boundary!(mesh, model, settings, units)
+    mesh = bloch_mesh(mesh, model, units)
+    check_dg_model(model, mesh)
     ws = _build_dg_workspace(model, mesh, settings, backend, precision, units, verbose, free; report = false)
     limit = stable_time_step(ws)
     limits = dg_step_limits(model, mesh, units, limit, settings.courant, rk_method(ws))
@@ -240,13 +251,16 @@ supports_dg(::LinearMaxwell) = true
 supports_dg(::DispersivePoles) = true
 supports_dg(::VoigtGyrotropy) = true
 supports_dg(::PlaneWavePulse) = true
+supports_dg(::HuygensSurfaceSource) = true
 supports_dg(::PointDipole) = true
 supports_dg(::ModeSource) = true
 supports_dg(::Periodic) = true
+supports_dg(::BlochPeriodic) = true
 supports_dg(::CPML) = true
 supports_dg(::SphericalPML) = true
 supports_dg(::FieldTrace) = true
 supports_dg(::FluxSpectrum) = true
+supports_dg(::NearToFarMonitor) = true
 supports_dg(::EnergyLedger) = true
 supports_dg(::SParameterMonitor) = true
 

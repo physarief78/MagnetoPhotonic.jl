@@ -12,9 +12,15 @@ stretched,
 
 with ``b = e^{-(σ/κ + α) Δt}`` and ``a = σ (b - 1) / (σκ + κ^2 α)``. At the depth ρ into a
 layer (0 at its inner face, 1 at the wall), ``σ = σ_\max ρ^m``, ``κ = 1 + (κ_\max - 1) ρ^m``
-and ``α = α_\max (1 - ρ)``, where m = `order` and ``σ_\max = -(m + 1) \ln R / 2d`` in
+and ``α = α_\max (1 - ρ)``, where m = `order` and ``σ_\max = -(m + 1) \ln R / 2nd`` in
 internal units, for the theoretical normal-incidence reflection R = `reflection` of a
 layer of thickness d. `alpha_max` is in rad/s. The layers end on perfect conductors.
+
+The index n = √ε∞ is that of the medium in the layer, so `reflection` means the same in glass
+as in vacuum. A match without reflections needs the same σ over the whole cross-section of a
+layer. Where a layer holds several media, such as a guide and its cladding, all of it takes
+the smallest index: guided modes and denser media are then absorbed more strongly than R asks.
+A layer with a dispersive medium takes n = 1. The two layers of an axis may differ.
 
 The stretching is a change of the curl: the curl kernels of [`LinearMaxwell`](@ref) apply it
 in the same sweep, so it works inside any medium, dispersive ones included. One CPML per axis.
@@ -24,10 +30,6 @@ layers. The stretch is ``s_a(s) = 1 + σ_a/(s + α)`` with a common, constant `a
 Zero retains the original unshifted DG equations. A positive shift can suppress late-time
 growth but reduces attenuation at low frequencies. Resolve the grading on the mesh and
 check convergence in your band. `alpha_max` and `kappa_max` are Yee parameters.
-
-`reflection` holds in vacuum. In a medium of index n the same layer is n times stronger and
-reflects R^n; `reflection = R^(1/n)` gives it the strength it has in vacuum, which also allows a
-longer time step with `NodalDGTD` where the layer limits it.
 """
 struct CPML <: AbstractTerm
     thickness::Float64
@@ -93,17 +95,75 @@ function validate_term(p::CPML, model, grid::YeeGrid{N}) where {N}
 end
 
 """
-    cpml_profile(p, x, L, dt, units) -> (b, a, κ⁻¹) or nothing
+    layer_depth(p, x, L, units) -> (side, ρ)
 
-The coefficients at the internal coordinate x on an axis of internal length L, or
-`nothing` outside the layers.
+The layer at the internal coordinate x on an axis of internal length L, 1 at the low end and 2
+at the high end, and the depth ρ in it: 0 at its inner face and outside, 1 at the wall.
 """
-function cpml_profile(p::CPML, x, L, dt, units)
+function layer_depth(p::CPML, x, L, units)
     d = internal(units, p.thickness, Length())
-    ρ = x < d ? (d - x) / d : x > L - d ? (x - (L - d)) / d : 0.0
-    ρ > 0 || return nothing
+    return x < d ? (1, (d - x) / d) : x > L - d ? (2, (x - (L - d)) / d) : (1, 0.0)
+end
+
+"σ (internal units) at the wall of a layer in vacuum."
+wall_sigma(p::CPML, units) = -(p.order + 1) * log(p.reflection) / (2 * internal(units, p.thickness, Length()))
+
+"The index that a layer with these media takes: see [`CPML`](@ref)."
+function layer_index(media)
+    n = minimum(m -> is_dispersive(m) ? 1.0 : sqrt(m.eps_inf), media; init = Inf)
+    return isfinite(n) ? n : 1.0
+end
+
+"""
+    layer_index(p::CPML, grid, raster, units) -> NTuple{3,NTuple{2,Float64}}
+    layer_index(p::CPML, m::AbstractDGMesh, L, units)
+
+For each axis, the index of the layers at its low and at its high end.
+"""
+function layer_index(p::CPML, grid::YeeGrid, raster::Raster, units)
+    covered, place = covered_axes(p, grid), CartesianIndices(raster.pure)
+    return ntuple(3) do a
+        a in covered || return (1.0, 1.0)
+        ax, found = grid.axes[a], falses(length(raster.media), 2)
+        site(c, i) = c == a ? (i ≤ ncells(ax) ? half_node(ax, i) : ax.nodes[end] / 2) : ax.nodes[i]     # padding: not in a layer
+        for c in 1:3, i in 1:nsites(ax)
+            side, ρ = layer_depth(p, site(c, i), ax.nodes[end], units)
+            ρ > 0 || continue
+            for id in selectdim(selectdim(raster.pure, 4, c), a, i)
+                iszero(id) || (found[id, side] = true)
+            end
+        end
+        for (m, s) in enumerate(raster.mixed_site)
+            side, ρ = layer_depth(p, site(place[s][4], place[s][a]), ax.nodes[end], units)
+            ρ > 0 && (found[raster.mixed_id[raster.mixed_first[m]:raster.mixed_first[m + 1]-1], side] .= true)
+        end
+        return ntuple(side -> layer_index(raster.media[found[:, side]]), 2)
+    end
+end
+
+function layer_index(p::CPML, m::AbstractDGMesh, L, units)
+    covered = covered_axes(p, m)
+    return ntuple(3) do a
+        a in covered || return (1.0, 1.0)
+        x, found = coordinates(m)[a], falses(length(m.media), 2)
+        for k in 1:nelements(m), n in 1:nnodes(m)
+            side, ρ = layer_depth(p, x[n, k], L[a], units)
+            ρ > 1e-9 && (found[m.medium[k], side] = true)
+        end
+        return ntuple(side -> layer_index(m.media[found[:, side]]), 2)
+    end
+end
+
+"""
+    cpml_profile(p, x, L, n, dt, units) -> (b, a, κ⁻¹)
+
+The coefficients at the internal coordinate x of a layer on an axis of internal length L, where
+n holds the index of the layers at its two ends.
+"""
+function cpml_profile(p::CPML, x, L, n, dt, units)
+    side, ρ = layer_depth(p, x, L, units)
     m = p.order
-    σ = -(m + 1) * log(p.reflection) / (2d) * ρ^m
+    σ = wall_sigma(p, units) / n[side] * ρ^m
     κ = 1 + (p.kappa_max - 1) * ρ^m
     α = internal(units, p.alpha_max, Rate()) * (1 - ρ)
     b = exp(-(σ / κ + α) * dt)
@@ -113,10 +173,10 @@ end
 
 # H sites sit at half nodes along an axis and stretch the derivatives of E there; E sites
 # sit at nodes and stretch the derivatives of H. The walls (nodes 1 and n + 1) never move.
-layer_slices(p::CPML, ax::YeeAxis, ::Val{:H}, dt, units) =
-    [i for i in 1:ncells(ax) if cpml_profile(p, half_node(ax, i), ax.nodes[end], dt, units) !== nothing]
-layer_slices(p::CPML, ax::YeeAxis, ::Val{:E}, dt, units) =
-    [j for j in 2:ncells(ax) if cpml_profile(p, ax.nodes[j], ax.nodes[end], dt, units) !== nothing]
+layer_slices(p::CPML, ax::YeeAxis, ::Val{:H}, units) =
+    [i for i in 1:ncells(ax) if last(layer_depth(p, half_node(ax, i), ax.nodes[end], units)) > 0]
+layer_slices(p::CPML, ax::YeeAxis, ::Val{:E}, units) =
+    [j for j in 2:ncells(ax) if last(layer_depth(p, ax.nodes[j], ax.nodes[end], units)) > 0]
 
 """
     curl_stretching(cpmls, grid, ctx) -> (; H, E)
@@ -131,19 +191,20 @@ fields with the slices in place of the axis, so neighbouring threads read neighb
 function curl_stretching(cpmls, grid::YeeGrid, ctx)
     T, backend, dt, u = field_type(ctx.precision), ctx.backend, grid.dt, ctx.units
     sizes = map(nsites, grid.axes)
+    index = map(p -> layer_index(p, grid, ctx.raster, u), cpmls)
     function stretching(a, kind, position)
         ax = grid.axes[a]
         k = findfirst(p -> a in covered_axes(p, grid), cpmls)
-        slices = k === nothing ? Int[] : layer_slices(cpmls[k], ax, kind, dt, u)
+        slices = k === nothing ? Int[] : layer_slices(cpmls[k], ax, kind, u)
         slot = zeros(Int32, nsites(ax))
         coeff = zeros(Float64, 3, length(slices))
         for (w, i) in enumerate(slices)
             slot[i] = w
-            coeff[:, w] .= cpml_profile(cpmls[k], position(ax, i), ax.nodes[end], dt, u)
+            coeff[:, w] .= cpml_profile(cpmls[k], position(ax, i), ax.nodes[end], index[k][a], dt, u)
         end
         layout = ntuple(b -> b == a ? length(slices) : sizes[b], 3)
         return (slot = to_device(backend, slot), coeff = to_device(backend, T.(coeff)),
-                ψ = device_zeros(backend, T, layout..., 2))
+                ψ = device_zeros(backend, field_number(ctx), layout..., 2))
     end
     return (H = ntuple(a -> stretching(a, Val(:H), half_node), 3),
             E = ntuple(a -> stretching(a, Val(:E), (ax, j) -> ax.nodes[j]), 3))
@@ -156,8 +217,8 @@ struct CPMLState
 end
 
 function instantiate_term(p::CPML, grid::YeeGrid, ctx)
-    layers = [(axis = a, h_index = layer_slices(p, grid.axes[a], Val(:H), grid.dt, ctx.units),
-               e_index = layer_slices(p, grid.axes[a], Val(:E), grid.dt, ctx.units)) for a in covered_axes(p, grid)]
+    layers = [(axis = a, h_index = layer_slices(p, grid.axes[a], Val(:H), ctx.units),
+               e_index = layer_slices(p, grid.axes[a], Val(:E), ctx.units)) for a in covered_axes(p, grid)]
     return CPMLState(layers, ncells(grid))
 end
 
@@ -202,12 +263,15 @@ end
 # which is ε∞ (s_y/sₓ) ∂ₜEˣ = ∂_y Hᶻ (and the like) with sₐ = 1 + σₐ/(−iω). The layers end
 # at an absorbing outer face by default. For α > 0 see cfs_pml.jl.
 
-"σ (internal units) at the internal coordinate x on an axis of internal length L, or 0."
-function pml_sigma(p::CPML, x, L, units)
-    d = internal(units, p.thickness, Length())
-    ρ = x < d ? (d - x) / d : x > L - d ? (x - (L - d)) / d : 0.0
-    ρ > 1e-9 || return 0.0
-    return -(p.order + 1) * log(p.reflection) / (2d) * ρ^p.order
+"""
+    pml_sigma(p, x, L, n, units)
+
+σ (internal units) at the internal coordinate x on an axis of internal length L whose layers
+have the indices n (low end, high end), or 0 outside them.
+"""
+function pml_sigma(p::CPML, x, L, n, units)
+    side, ρ = layer_depth(p, x, L, units)
+    return ρ > 1e-9 ? wall_sigma(p, units) / n[side] * ρ^p.order : 0.0
 end
 
 covered_axes(p::CPML, m::AbstractDGMesh) = covered_axes(p, m.periodic)
@@ -248,7 +312,7 @@ function check_layer_resolution(p::CPML, m, coords, axes_, L, units)
 end
 
 """
-    check_layer_strength(p::CPML, m, coords, axes_, L, units)
+    check_layer_strength(p::CPML, m, coords, axes_, L, index, units)
 
 Warn if fields can grow where the layers of a 3D mesh overlap. They do when σ rises too steeply
 for the elements at the wall. With the width h of such an element along the axis, the change Δσ
@@ -257,10 +321,10 @@ n h Δσ = 9 to 11 for degree 4 and 5, and at 18 to 25 for degree 2 and 3. It is
 semi-discrete equations: a shorter step or an `alpha` does not stop it. A mesh of Gmsh was still
 stable at 13 with degree 5.
 """
-function check_layer_strength(p::CPML, m, coords, axes_, L, units)
+function check_layer_strength(p::CPML, m, coords, axes_, L, index, units)
     dimension(m) == 3 && length(axes_) > 1 || return nothing
     limit = m.ref.N ≥ 4 ? 9 : 20
-    σ(a, x) = pml_sigma(p, x, L[a], units)
+    σ(a, x) = pml_sigma(p, x, L[a], index[a], units)
     for a in axes_
         strengths = Float64[]
         for k in 1:nelements(m)
@@ -273,7 +337,7 @@ function check_layer_strength(p::CPML, m, coords, axes_, L, units)
         mean = sum(strengths) / length(strengths)
         mean > limit && @warn "The CPML layer along :$(AXIS_NAMES[a]) is too strong for its elements: n h Δσ = $(round(mean; digits = 1)) at the " *
                           "wall. Above $limit, fields of degree $(m.ref.N) can grow where layers overlap in 3D. Put more elements across the layer, or " *
-                          "raise `reflection`: a layer in a medium of index n reflects R^n, so R^(1/n) gives it the strength of a layer in vacuum."
+                          "raise `reflection`."
     end
     return nothing
 end
@@ -305,8 +369,8 @@ end
 function instantiate_term(p::CPML, m::DGMesh, ctx)
     T, backend, u = field_type(ctx.precision), ctx.backend, ctx.units
     L = [internal(u, ctx.model.scene.size[a], Length()) for a in 1:2]
-    axes_ = covered_axes(p, m)
-    σ(a, v) = a in axes_ ? pml_sigma(p, v, L[a], u) : 0.0
+    axes_, index = covered_axes(p, m), layer_index(p, m, L, u)
+    σ(a, v) = a in axes_ ? pml_sigma(p, v, L[a], index[a], u) : 0.0
     elements = Int[]
     profile = Float64[]
     for k in 1:nelements(m)
@@ -453,9 +517,9 @@ function instantiate_term(p::CPML, m::DGMesh3D, ctx)
     L = (internal(u, ctx.model.scene.size[1], Length()),
          internal(u, ctx.model.scene.size[2], Length()),
          internal(u, ctx.model.scene.size[3], Length()))
-    axes_ = covered_axes(p, m)
+    axes_, index = covered_axes(p, m), layer_index(p, m, L, u)
     has_ax = (1 in axes_, 2 in axes_, 3 in axes_)
-    σ_at(a, v) = has_ax[a] ? pml_sigma(p, v, L[a], u) : 0.0
+    σ_at(a, v) = has_ax[a] ? pml_sigma(p, v, L[a], index[a], u) : 0.0
     Np = nnodes(m)
     elements = Int32[]
     profile = Float64[]
@@ -476,7 +540,7 @@ function instantiate_term(p::CPML, m::DGMesh3D, ctx)
         end
     end
     coords = (m.x, m.y, m.z)
-    check_layer_resolution(p, m, coords, axes_, L, u) || check_layer_strength(p, m, coords, axes_, L, u)
+    check_layer_resolution(p, m, coords, axes_, L, u) || check_layer_strength(p, m, coords, axes_, L, index, u)
     shift = cartesian_shift(p, u, T, length(axes_) > 1)
     Kp = length(elements)
     σ = zeros(m.npad, Kp, 3)

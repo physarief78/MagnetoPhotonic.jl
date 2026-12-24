@@ -1,6 +1,6 @@
 # MagnetoPhotonic.jl
 
-> **Branch `v1-dev` through Stop 3.2.** Use one `MaxwellModel` with `YeeFDTD` on
+> **Branch `v1-dev` through Stop 3.3.** Use one `MaxwellModel` with `YeeFDTD` on
 > Cartesian grids in 1D–3D or `NodalDGTD` on supplied or generated triangles and tetrahedra.
 > Load Gmsh for [automatic DG meshing](test/gmsh/README.md). The
 > [disk example](examples/automatic_mesh.jl) builds both solvers from the same scene.
@@ -11,9 +11,32 @@
 >
 > Include `DispersivePoles()` for dispersive media. For an instantaneous control,
 > construct a separate `Medium` with only `eps_inf`. Both solvers support Drude, Lorentz and
-> critical-point laws, `PlaneWavePulse`, `PointDipole`, `Periodic`, `FluxSpectrum`,
-> `EnergyLedger` and `FieldTrace`. Use DG for curved metals: a Yee grid mixes metal and
-> vacuum in its surface cells, which then absorb too much.
+> critical-point laws, `PlaneWavePulse`, `HuygensSurfaceSource`, `PointDipole`, `Periodic`,
+> `BlochPeriodic`, `FluxSpectrum`, `NearToFarMonitor`, `EnergyLedger` and `FieldTrace`. Use DG for
+> curved metals: a Yee grid mixes metal and vacuum in its surface cells, which then absorb too much.
+>
+> A `HuygensSurfaceSource` brings a `PlaneWave` or a `GaussianBeam` of any direction and
+> polarization into a box, a sphere or a periodic cell. At an angle to a periodic axis the fields
+> change their phase from cell to cell, which is what `BlochPeriodic` is for. A `NearToFarMonitor`
+> gives the diffraction orders of such a cell with their amplitudes, phases and powers:
+>
+> ```julia
+> wave = PlaneWave(wavelength = 600e-9, duration = 8e-15, direction = (cosd(25), sind(25)), polarization = :y)
+> sources = (HuygensSurfaceSource(wave; position = 0.6e-6),)
+> boundaries = (CPML(thickness = 0.4e-6), BlochPeriodic(wave, :y))
+> monitors = (; ahead = NearToFarMonitor(position = 1.4e-6, wavelengths = [560e-9, 600e-9, 650e-9]))
+> ```
+>
+> With a box or a sphere around a particle it gives the far field in the `directions` you list.
+> `incident_spectrum(wave, wavelengths)` turns a flux into a cross section and
+> `dipole_spectrum(dipole, wavelengths)` into a Purcell factor. See
+> [a grating of magnetized bars at 25°](examples/oblique_grating.jl),
+> [the bands of a photonic crystal](examples/photonic_bands.jl) and
+> [a dipole beside a sphere](examples/dipole_beside_sphere.jl).
+>
+> The fields of a Bloch-periodic cell are complex, so a run takes twice the memory and about twice
+> the time. One run holds the wavevector along the cell fixed. The angle therefore changes with the
+> wavelength across the pulse: a spectrum at one angle takes one run per wavelength.
 >
 > A `FluxSpectrum` plane excludes the side CPML layers in both solvers. Set
 > `include_layers = true` only to integrate the entire plane, including the absorbers.
@@ -64,8 +87,8 @@
 > For orders above three, the warning scales this estimate by (order + 1) / 4.
 > In 3D, fields can grow where layers overlap that are too strong for their elements, above all at
 > degree 4 and 5, with or without a shift; `discretize` warns about it. Three elements across are
-> enough in vacuum. In a medium of index n a layer is n times stronger: there, use more
-> elements or `reflection = 1e-8^(1/n)`.
+> enough in one medium of any index. A layer that holds several media takes the smallest of their
+> indices and is stronger in the others: a silicon guide in silica needs five elements across.
 > Check reflections with a thicker layer and a finer mesh, including the lowest
 > frequencies and most oblique waves of interest.
 >

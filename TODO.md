@@ -15,8 +15,8 @@ default and validate any positive frequency shift for the intended band.
   Stop 3.2 found a case it misses: in 3D, fields can grow where layers overlap if n h Δσ in the
   elements at the wall (index n, width h, change Δσ of σ) exceeds about 9 at degree 4 and 5 or
   20 at degree 2 and 3, with and without a shift and at any time step. `discretize` warns about it.
-  Dividing σ by the index of the medium in the layer would remove the factor n from the default
-  layers.
+  Stop 3.3 divides σ by the smallest index in the layer, so the factor is left only for denser media
+  in the same layer.
 - [ ] Measure low-frequency and grazing-incidence reflection under refinement.
   The 75° differential result was about −40 dB. Verify absolute reflection
   with calibrated 3D Si₃N₄/SiO₂ mode ports before claiming −60 dB across a band.
@@ -55,4 +55,19 @@ and `test/dg_safety.jl` for the package regressions.
 - [ ] A `FluxSpectrum` plane or `EnergyLedger` box across a round 3D guide. Faces of the plane have
   curved edges there, and both refuse them. The ports take them, with a mass matrix for each
   face (`flat_face`, `port_face_mass`).
-- [ ] `HuygensSurfaceSource`, `BlochPeriodic` and `NearToFarMonitor`, the rest of Milestone 3.
+
+# Stop 3.3 follow-up — light at an angle and far fields
+
+- [ ] `SheetFilmGSTC` with `BlochPeriodic`, for oblique light on films a few nanometres thick. Until then
+  they need `VolumetricFilm`.
+- [ ] Particles on a substrate. The surfaces of `HuygensSurfaceSource` and `NearToFarMonitor` must lie
+  in one medium. A layered background needs the incident wave of the empty layers for the
+  source, and by reciprocity the same wave for the far field.
+- [ ] A spectrum at one angle in one run. In a `BlochPeriodic` cell the angle changes with the
+  wavelength; today it takes one run per wavelength.
+- [ ] Curved faces on the surfaces of the source, `FluxSpectrum` and `NearToFarMonitor` on DG meshes. All of
+  them need straight faces, so a sphere follows the facets of its mesh.
+- [ ] Guided modes in a `HuygensSurfaceSource` on a Yee grid, together with the ports of stop 4.1.
+- [ ] A corner radius for `Box`. A right-angled corner of a metal with ε between −3 and −1/3 traps light, and results
+  converge very slowly with the mesh. Two crossed boxes with a disc in each corner converge, but their mesh has thin
+  triangles where the shapes touch and takes 25 times the time steps of the sharp box.

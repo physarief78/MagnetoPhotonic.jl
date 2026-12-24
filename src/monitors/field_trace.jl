@@ -4,7 +4,7 @@
 The time trace of one field component, `:Ex`, `:Ey`, `:Ez`, `:Hx`, `:Hy` or `:Hz`, at the
 site nearest to `position` (m), recorded on the device every `every` steps, at most
 `capacity` samples. The result holds the times (s; H is taken half a step before E) and
-the values in V/m or A/m. Both fields share the same timestamp on DG meshes.
+the values in V/m or A/m, complex with a [`BlochPeriodic`](@ref). Both fields share the same timestamp on DG meshes.
 `position` is the actual sampled site (m). On DG meshes `element` and `medium`
 identify the chosen trace at a shared node. `truncated` flags dropped samples.
 """
@@ -45,6 +45,7 @@ end
 struct FieldTraceState{A,K}
     field::Symbol
     site::Int
+    twin::Int          # on a DG mesh with complex fields the same site in the copy for the imaginary part, else 0
     every::Int
     values::A
     record!::K
@@ -53,19 +54,23 @@ end
 function instantiate_monitor(m::FieldTrace, grid::YeeGrid, ctx)
     I = trace_site(m, grid)
     site = LinearIndices((array_size(grid)..., 3))[I..., m.component]
-    return FieldTraceState(m.field, site, m.every, device_zeros(ctx.backend, field_type(ctx.precision), m.capacity),
+    return FieldTraceState(m.field, site, 0, m.every, device_zeros(ctx.backend, field_number(ctx), m.capacity),
                            record_site!(ctx.backend))
 end
 
-@kernel function record_site!(values, @Const(F), i, k)
-    @inbounds values[k] = F[i]
+"The value of type T at a site of a field array, or a complex one from it and its twin."
+@inline value_at(::Type{T}, F, i, twin) where {T} = @inbounds F[i]
+@inline value_at(::Type{T}, F::AbstractArray{<:Real}, i, twin) where {T<:Complex} = @inbounds complex(F[i], F[twin])
+
+@kernel function record_site!(values, @Const(F), i, twin, k)
+    @inbounds values[k] = value_at(eltype(values), F, i, twin)
 end
 
 function sample!(s::FieldTraceState, ws)
     ws.n % s.every == 0 || return nothing
     k = ws.n ÷ s.every + 1
     1 ≤ k ≤ length(s.values) || return nothing
-    s.record!(s.values, s.field === :E ? ws.E : ws.H, s.site, k; ndrange = 1)
+    s.record!(s.values, s.field === :E ? ws.E : ws.H, s.site, s.twin, k; ndrange = 1)
     return nothing
 end
 
@@ -79,7 +84,7 @@ function result(s::FieldTraceState, ws::YeeWorkspace{N}) where {N}
     r = site_position(ws.grid, s.field, index[4], index)
     position = ntuple(a -> si(u, r[a], Length()), N)
     truncated = ws.n ÷ s.every ≥ length(s.values)
-    return (; t, values = Float64.(Array(s.values)[1:count]) .* scale, position, truncated)
+    return (; t, values = host64(s.values)[1:count] .* scale, position, truncated)
 end
 
 # Nodal DGTD: the node nearest to the position, of the first element that has it. E and H
@@ -99,7 +104,7 @@ function instantiate_monitor(m::FieldTrace, mesh::DGMesh, ctx)
     n, k = Tuple(i)
     Np = mesh.npad
     site = n + Np * (m.component - 1) + 3Np * (k - 1)
-    return FieldTraceState(m.field, site, m.every, device_zeros(ctx.backend, field_type(ctx.precision), m.capacity),
+    return FieldTraceState(m.field, site, twin_site(mesh, site), m.every, device_zeros(ctx.backend, field_number(ctx), m.capacity),
                            record_site!(ctx.backend))
 end
 
@@ -116,7 +121,7 @@ function instantiate_monitor(m::FieldTrace, mesh::DGMesh3D, ctx)
     Np = mesh.npad
     comp = m.field === :E ? m.component : m.component + 3
     site = n + Np * (comp - 1) + 6Np * (k - 1)
-    return FieldTraceState(m.field, site, m.every, device_zeros(ctx.backend, field_type(ctx.precision), m.capacity),
+    return FieldTraceState(m.field, site, twin_site(mesh, site), m.every, device_zeros(ctx.backend, field_number(ctx), m.capacity),
                            record_site!(ctx.backend))
 end
 
@@ -124,7 +129,7 @@ function sample!(s::FieldTraceState, ws::DGWorkspace)
     ws.n % s.every == 0 || return nothing
     k = ws.n ÷ s.every + 1
     1 ≤ k ≤ length(s.values) || return nothing
-    s.record!(s.values, ws.q, s.site, k; ndrange = 1)
+    s.record!(s.values, ws.q, s.site, s.twin, k; ndrange = 1)
     return nothing
 end
 
@@ -141,5 +146,5 @@ function result(s::FieldTraceState, ws::DGWorkspace)
                        (m.x[n, element], m.y[n, element], m.z[n, element])
     position = map(x -> si(u, x, Length()), r)
     truncated = ws.n ÷ s.every ≥ length(s.values)
-    return (; t, values = Float64.(Array(s.values)[1:count]) .* scale, position, element, medium, truncated)
+    return (; t, values = host64(s.values)[1:count] .* scale, position, element, medium, truncated)
 end

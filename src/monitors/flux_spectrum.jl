@@ -27,11 +27,12 @@ F(ω) = \int \mathrm{Re}\left[\tilde{\mathbf E}(ω) × \tilde{\mathbf H}(ω)^*\r
 for fields varying as e^(−iωt). F > 0 flows towards +`axis`, or out of the box or sphere: in
 the scattered field it is the scattered energy, and minus F in the total field is the
 absorbed energy. The unit is V A s² in 3D, per unit length (m⁻¹) in 2D and per unit
-area (m⁻²) in 1D. Divided by the incident energy per unit area, |Ẽ_inc|²/Z₀, it is a cross section.
+area (m⁻²) in 1D. Divided by the incident energy per unit area, |Ẽ_inc|²/Z₀ ([`incident_spectrum`](@ref)),
+it is a cross section, and divided by the [`dipole_spectrum`](@ref) of the source a Purcell factor.
 
 `field_domain` states what the surface sees: `:total`, or `:scattered` in the
-scattered-field region of a [`PlaneWavePulse`](@ref) or behind the port of a
-[`ModeSource`](@ref). A mismatch, or a surface that crosses the boundary between the two, is
+scattered-field region of a [`HuygensSurfaceSource`](@ref) or a [`PlaneWavePulse`](@ref), or behind the
+port of a [`ModeSource`](@ref). A mismatch, or a surface that crosses the boundary between the two, is
 an error.
 
 On a Yee grid the surface moves to the nearest nodes. H is averaged from the two half
@@ -88,19 +89,25 @@ function flux_node(m::FluxSpectrum, grid::YeeGrid)
 end
 
 """
-    field_domain(p::PlaneWavePulse, grid, lo, hi) -> :total, :scattered or :mixed
+    field_domain(source, grid, lo, hi) -> :total, :scattered or :mixed
 
-Which field of the pulse the nodes lo[a]:hi[a] hold, with the half nodes next to them.
+Which field of the source the nodes lo[a]:hi[a] hold, with the half nodes next to them.
 """
 function field_domain(p::PlaneWavePulse, grid::YeeGrid, lo, hi)
     if p.box === nothing
         i0 = boundary_node(p, grid)
         return lo[p.axis] > i0 ? :total : hi[p.axis] < i0 ? :scattered : :mixed
     end
-    b = total_field_box(p, grid)
-    all(a -> b.spans[a] || (b.lo[a] < lo[a] && hi[a] < b.hi[a]), 1:3) && return :total
-    any(a -> !b.spans[a] && (hi[a] < b.lo[a] || lo[a] > b.hi[a]), 1:3) && return :scattered
-    return :mixed
+    return field_domain(total_field_box(p, grid), lo, hi)
+end
+field_domain(p::HuygensSurfaceSource, grid::YeeGrid, lo, hi) = field_domain(total_field_box(p, grid), lo, hi)
+
+function field_domain(b::BalanceBox, lo, hi)
+    past(a) = b.walls[a][1] || b.lo[a] < lo[a]                     # the low face; nothing lies beyond a wall
+    before(a) = b.walls[a][2] || hi[a] < b.hi[a]
+    all(a -> b.spans[a] || (past(a) && before(a)), 1:3) && return :total
+    out(a) = (!b.walls[a][1] && hi[a] < b.lo[a]) || (!b.walls[a][2] && lo[a] > b.hi[a])
+    return any(a -> !b.spans[a] && out(a), 1:3) ? :scattered : :mixed
 end
 
 "Check the declared field domain of a flux monitor against those of its surfaces."
@@ -146,7 +153,7 @@ function validate_monitor(m::FluxSpectrum, model, grid::YeeGrid{N}) where {N}
                 "the FluxSpectrum at $(flux_surface(m)) reaches into the CPML along :$(AXIS_NAMES[a]); make it smaller"))
         end
     end
-    check_field_domain(m, [field_domain(p, grid, lo, hi) for p in model.sources if p isa PlaneWavePulse
+    check_field_domain(m, [field_domain(p, grid, lo, hi) for p in model.sources if p isa Union{PlaneWavePulse,HuygensSurfaceSource}
                            for (_, _, _, lo, hi) in flux_planes(m, grid)])
     return nothing
 end
@@ -219,7 +226,7 @@ function instantiate_monitor(m::FluxSpectrum, grid::YeeGrid, ctx)
     return FluxSpectrumState(to_device(backend, Tacc.(ω)), Tuple(planes), plane_dft!(backend))
 end
 
-@kernel function plane_dft!(Ẽb, Ẽc, H̃b, H̃c, @Const(ω), @Const(E), @Const(H), a, i, i⁻, offset, t, dt)
+@kernel function plane_dft!(Ẽb, Ẽc, H̃b, H̃c, @Const(ω), @Const(E), @Const(H), a, i, i⁻, back, offset, t, dt)
     f, u, v = @index(Global, NTuple)
     b, c = mod1(a + 1, 3), mod1(a + 2, 3)
     I = place(a, i, u + offset[1], v + offset[2])
@@ -229,15 +236,15 @@ end
         h_phase = cis(ω[f] * (t - dt / 2)) * dt
         Ẽb[f, u, v] += E[I..., b] * e_phase
         Ẽc[f, u, v] += E[I..., c] * e_phase
-        H̃b[f, u, v] += (H[I⁻..., b] + H[I..., b]) / 2 * h_phase
-        H̃c[f, u, v] += (H[I⁻..., c] + H[I..., c]) / 2 * h_phase
+        H̃b[f, u, v] += (shifted(H[I⁻..., b], back) + H[I..., b]) / 2 * h_phase
+        H̃c[f, u, v] += (shifted(H[I⁻..., c], back) + H[I..., c]) / 2 * h_phase
     end
 end
 
 function sample!(s::FluxSpectrumState, ws)
     foreach(s.planes) do p
         s.accumulate!(p.Eb, p.Ec, p.Hb, p.Hc, s.ω, ws.E, ws.H, p.axis, p.node, prev_index(p.node, size(ws.H, p.axis)),
-                      p.offset, ws.t, ws.grid.dt; ndrange = size(p.Eb))
+                      phase_before(ws.grid, p.axis, p.node), p.offset, ws.t, ws.grid.dt; ndrange = size(p.Eb))
     end
     return nothing
 end
@@ -247,6 +254,11 @@ function flux_scale(u::OpticalUnits, N)
     T₀ = unit_scale(u, Time())
     return unit_scale(u, ElectricField()) * T₀ * unit_scale(u, MagneticField()) * T₀ * unit_scale(u, Length())^(N - 1)
 end
+
+# The physical field of a model with complex ones is their real part, (E + E*)/2. Its spectrum at the
+# positive frequencies, and at the wavevector k, is half that of E.
+"The factor from products of the spectra of a model's fields to those of the physical ones."
+spectral_weight(model) = bloch_term(model) === nothing ? 1.0 : 0.25
 
 "The flux through a plane at each frequency (internal units)."
 function plane_flux(p::FluxPlane)
@@ -263,7 +275,7 @@ end
 
 function result(s::FluxSpectrumState, ws::YeeWorkspace{N}) where {N}
     u = ws.units
-    flux = sum(plane_flux, s.planes) .* flux_scale(u, N)
+    flux = sum(plane_flux, s.planes) .* (spectral_weight(ws.model) * flux_scale(u, N))
     λ = [si(u, 2π / ω, Length()) for ω in Array(s.ω)]
     return (; wavelength = λ, flux)
 end
@@ -307,13 +319,13 @@ function flux_faces(m::FluxSpectrum, mesh::AbstractDGMesh, ctx)
         "the FluxSpectrum at $(flux_surface(m)) reaches into an absorbing layer; move it out"))
     any(((k, f),) -> straight_face(mesh, k, f) === nothing, faces) && throw(ArgumentError(
         "the FluxSpectrum at $(flux_surface(m)) follows a curved interface; move it off the interface"))
-    check_field_domain(m, reduce(vcat, (field_domain(p, mesh, faces, units) for p in model.sources if p isa Union{PlaneWavePulse,ModeSource});
+    check_field_domain(m, reduce(vcat, (field_domain(p, mesh, faces, units) for p in model.sources if p isa Union{PlaneWavePulse,HuygensSurfaceSource,ModeSource});
                                  init = Symbol[]))
     return faces
 end
 
-"Which field of the pulse each of the faces sees: :total, :scattered, or :mixed on the boundary between them."
-function field_domain(p::PlaneWavePulse, mesh::AbstractDGMesh, faces, units)
+"Which field of the source each of the faces sees: :total, :scattered, or :mixed on the boundary between them."
+function field_domain(p::Union{PlaneWavePulse,HuygensSurfaceSource}, mesh::AbstractDGMesh, faces, units)
     total = total_field_elements(p, mesh, units)
     return map(faces) do (k, f)
         k2 = neighbour(mesh, k, f)
@@ -429,14 +441,27 @@ function sample_surface!(surface::FluxSurface, s, ws)
     return nothing
 end
 
+"""
+The spectra of a [`FluxSurface`](@ref) at the frequency number w, nodes × faces × components. With two
+`copies` of the scene, the second half of the faces has the imaginary part of the fields.
+"""
+function surface_spectra(s::FluxSurface, copies, w)
+    U = reshape(ComplexF64.(Array(view(s.dft, w, :))), size(s.u))
+    copies == 1 && return U
+    n = size(U, 2) ÷ 2
+    return U[:, 1:n, :] .+ im .* U[:, n+1:2n, :]
+end
+
 "The flux through a [`FluxSurface`](@ref) at each frequency (internal units)."
-function surface_flux(s::FluxSurface)
-    U = reshape(Array(s.dft), size(s.dft, 1), size(s.u)...)
-    return [sum(sign * s.sJ[j] * real(dot(view(U, w, :, j, b), s.mass, view(U, w, :, j, a)))
-                for (a, b, sign) in poynting_products(s.dim), j in axes(U, 3)) for w in axes(U, 1)]
+function surface_flux(s::FluxSurface, copies = 1)
+    return map(axes(s.dft, 1)) do w
+        U = surface_spectra(s, copies, w)
+        sum(sign * s.sJ[j] * real(dot(view(U, :, j, b), s.mass, view(U, :, j, a))) for (a, b, sign) in poynting_products(s.dim), j in axes(U, 2))
+    end
 end
 
 function result(s::FluxSpectrumDGState, ws::DGWorkspace)
     λ = [si(ws.units, 2π / ω, Length()) for ω in Array(s.ω)]
-    return (; wavelength = λ, flux = sum(surface_flux, s.surfaces) .* flux_scale(ws.units, dimension(ws)))
+    flux = sum(surface -> surface_flux(surface, ncopies(ws.mesh)), s.surfaces)
+    return (; wavelength = λ, flux = flux .* (spectral_weight(ws.model) * flux_scale(ws.units, dimension(ws))))
 end

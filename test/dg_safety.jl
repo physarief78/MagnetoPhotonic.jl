@@ -105,7 +105,7 @@
         end
     end
     @testset "layers too strong for their elements in 3D" begin
-        a, n = 2.4e-6, sqrt(2.085)
+        a, silica, silicon = 2.4e-6, sqrt(2.085), 3.48
         build(cells; degree = 4, axes = (:x, :y), index = 1.0, reflection = 1e-8) =
             discretize(MaxwellModel(Scene(size = (a, a, a), background = Medium("inside"; eps_inf = index^2)); terms = (LinearMaxwell(),),
                                     boundaries = (CPML(; thickness = a / 3, axes, reflection),)),
@@ -114,13 +114,14 @@
         @test_logs (:warn, r"along :x is too strong") (:warn, r"along :y is too strong") build(6)
         @test_logs build(6; axes = (:x,))
         @test_logs build(9)
-        # A layer is n times stronger in silica, where three elements are not enough.
-        @test_logs (:warn, r"along :x is too strong") (:warn, r"along :y is too strong") build(9; index = n)
-        @test_logs build(9; index = n, reflection = 1e-8^(1 / n))
-        @test_logs build(12; index = n)
-        # Fields of degree 3 stand about twice the strength: enough for silica, too little for silicon.
-        @test_logs build(9; degree = 3, index = n)
-        @test_logs (:warn, r"along :x is too strong") (:warn, r"along :y is too strong") build(9; degree = 3, index = 3.48)
+        @test_logs build(6; reflection = 1e-4)
+        # The layers are as strong in a medium as in vacuum.
+        @test_logs (:warn, r"along :x is too strong") (:warn, r"along :y is too strong") build(6; index = silica)
+        @test_logs build(9; index = silica)
+        @test_logs build(9; index = silicon)
+        # Fields of degree 3 stand about twice the strength.
+        @test_logs build(9; degree = 3, reflection = 1e-16)
+        @test_logs (:warn, r"along :x is too strong") (:warn, r"along :y is too strong") build(9; degree = 3, reflection = 1e-24)
     end
     @testset "thin CPML away from the initial pulse" begin
         a = 1.6e-6

@@ -107,6 +107,7 @@ function film_layer(m::AbstractDGMesh{D}, ctx) where {D}
     i = findfirst(t -> t isa CPML, terms)
     i === nothing && return nothing
     p, units, Nfp = terms[i], ctx.units, size(f.node, 1)
+    index = layer_index(p, m, map(l -> internal(units, l, Length()), ctx.model.scene.size), units)
     σ = zeros(Nfp, 3, length(f))
     for a in covered_axes(p, m)
         L = internal(units, ctx.model.scene.size[a], Length())
@@ -122,7 +123,7 @@ function film_layer(m::AbstractDGMesh{D}, ctx) where {D}
                     throw(ArgumentError(
                         "a film of $(medium.name) reaches into a CPML: end the film before the layer. NodalDGTD keeps dispersive media out of the layers so far"))
                 end
-                σ[n, mod1(a - f.axis + 1, 3), e] = pml_sigma(p, y, L, units)
+                σ[n, mod1(a - f.axis + 1, 3), e] = pml_sigma(p, y, L, index[a], units)
             end
         end
     end

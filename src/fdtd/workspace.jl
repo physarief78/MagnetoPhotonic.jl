@@ -119,14 +119,15 @@ end
 Copies of the fields in SI units: `E.x`, `E.y`, `E.z` (V/m) at the time `t` (s), and `H.x`,
 `H.y`, `H.z` (A/m) at t − Δt/2, each an array over the axes of the scene. Component c of E
 sits at the half nodes along axis c and at the nodes along the others; H the other way
-round. `nodes` and `half_nodes` give the positions (m) along each axis.
+round. `nodes` and `half_nodes` give the positions (m) along each axis. With a
+[`BlochPeriodic`](@ref) the values are complex.
 """
 function fields(ws::YeeWorkspace{N}) where {N}
     KernelAbstractions.synchronize(ws.backend)
     u, g = ws.units, ws.grid
     shape(F) = reshape(F, size(F)[1:N])
-    E = Float64.(Array(ws.E)) .* unit_scale(u, ElectricField())
-    H = Float64.(Array(ws.H)) .* unit_scale(u, MagneticField())
+    E = host64(ws.E) .* unit_scale(u, ElectricField())
+    H = host64(ws.H) .* unit_scale(u, MagneticField())
     comps(F) = NamedTuple{(:x, :y, :z)}(ntuple(c -> shape(F[:, :, :, c]), 3))
     nodes = NamedTuple{AXIS_NAMES[1:N]}(ntuple(a -> g.axes[a].nodes_si[1:nsites(g.axes[a])], N))
     half = NamedTuple{AXIS_NAMES[1:N]}(ntuple(a -> [si(u, half_node(g.axes[a], i), Length()) for i in 1:ncells(g.axes[a])], N))
@@ -139,8 +140,10 @@ end
 Set the fields before the first step. `E(r...)` takes the position in m (one coordinate
 per dimension) and returns the three components of E in V/m; it is evaluated at each
 component's own site. `H(r...)`, in A/m, is evaluated at the time −Δt/2 at which H starts;
-without it H starts at zero. Sites on perfectly conducting walls stay zero. Then every
-term refreshes its copies of the fields ([`refresh_term!`](@ref)).
+without it H starts at zero. Sites on perfectly conducting walls stay zero. With a
+[`BlochPeriodic`](@ref) both may return complex amplitudes.
+
+Then every term refreshes its copies of the fields ([`refresh_term!`](@ref)).
 """
 function set_initial_field!(ws::YeeWorkspace{N}, Efun; H = nothing) where {N}
     ws.n == 0 || throw(ArgumentError("set_initial_field! works only before the first step"))

@@ -33,13 +33,13 @@ struct LinearMaxwell <: AbstractTerm end
 acts_on(::LinearMaxwell) = (HStep(), EStep(), EndStep())
 reports_energy(::LinearMaxwell) = true
 
-struct LinearMaxwellState{A,SH,SE,KH,KE,KD,KT}
+struct LinearMaxwellState{A,F,SH,SE,KH,KE,KD,KT}
     cH::NTuple{3,A}             # Δt/Δᵢ on each axis, for the derivatives of E
     cE::NTuple{3,A}             # Δt/Δ*ⱼ on each axis, for the derivatives of H
     stretch_H::SH               # CPML stretching of each axis, see curl_stretching
     stretch_E::SE
-    D::A                        # D = ε̃∞ E at the tensor sites (empty without smoothing)
-    E_prev::A                   # E at the tensor sites after the previous step
+    D::F                        # D = ε̃∞ E at the tensor sites (empty without smoothing)
+    E_prev::F                   # E at the tensor sites after the previous step
     ncells::NTuple{3,Int}
     periodic::NTuple{3,Bool}
     update_H!::KH
@@ -49,13 +49,13 @@ struct LinearMaxwellState{A,SH,SE,KH,KE,KD,KT}
 end
 
 function instantiate_term(::LinearMaxwell, grid::YeeGrid, ctx)
-    T, dt, backend = field_type(ctx.precision), grid.dt, ctx.backend
+    T, F, dt, backend = field_type(ctx.precision), field_number(ctx), grid.dt, ctx.backend
     cH = map(ax -> to_device(backend, T[i ≤ ncells(ax) ? dt / ax.widths[i] : 0 for i in 1:nsites(ax)]), grid.axes)
     cE = map(ax -> to_device(backend, T[dt / dual_width(ax, j) for j in 1:nsites(ax)]), grid.axes)
     stretch = curl_stretching(Tuple(t for t in ctx.terms if t isa CPML), grid, ctx)
     t = ctx.material.tensor
     nt = t === nothing ? 0 : ntensor(t)
-    return LinearMaxwellState(cH, cE, stretch.H, stretch.E, device_zeros(backend, T, nt), device_zeros(backend, T, nt),
+    return LinearMaxwellState(cH, cE, stretch.H, stretch.E, device_zeros(backend, F, nt), device_zeros(backend, F, nt),
                               ncells(grid), periodic_axes(grid), curl_update_H!(backend), curl_update_E!(backend),
                               add_to_D!(backend), tensor_field!(backend))
 end
@@ -188,7 +188,7 @@ end
 function refresh_term!(s::LinearMaxwellState, ws)
     t = ws.material.tensor
     t === nothing && return nothing
-    E = Float64.(Array(ws.E)[t.host.site])
+    E = host64(ws.E)[t.host.site]
     copyto!(s.D, eltype(s.D).(tensor_solve(t, E)))
     copyto!(s.E_prev, eltype(s.E_prev).(E))
     return nothing
@@ -198,7 +198,7 @@ end
 # energy needs is H − Δt ∇×E, computed here on the host; each site weighs box_weight.
 function term_energetics(s::LinearMaxwellState, ws, box)
     g = ws.grid
-    E, H = Float64.(Array(ws.E)), Float64.(Array(ws.H))
+    E, H = host64(ws.E), host64(ws.H)
     class = Array(ws.material.class)
     ε = ws.material.eps_inf
     n, periodic = ncells(g), periodic_axes(g)
@@ -209,27 +209,28 @@ function term_energetics(s::LinearMaxwellState, ws, box)
         c, J = I[4], Tuple(I)[1:3]
         if is_active_E(c, J, n, periodic)
             w = box_weight(box, :E, c, J)
-            w > 0 && (W += w * ε[class[I]] * E[I]^2 * site_volume(g, :E, c, J) / 2)
+            w > 0 && (W += w * ε[class[I]] * mean_product(E[I], E[I]) * site_volume(g, :E, c, J) / 2)
         end
         if is_active_H(c, J, n)
             w = box_weight(box, :H, c, J)
             w > 0 || continue
-            curl = 0.0                                  # (∇×E)_c at this H site
+            curl = zero(eltype(E))                      # (∇×E)_c at this H site
             for (a, b, sign) in ((mod1(c + 1, 3), mod1(c + 2, 3), 1.0), (mod1(c + 2, 3), mod1(c + 1, 3), -1.0))
-                J⁺ = Base.setindex(J, next_index(J[a], N[a]), a)
-                curl += sign * (E[J⁺..., b] - E[J..., b]) / (J[a] ≤ n[a] ? g.axes[a].widths[J[a]] : Inf)
+                E⁺ = E[Base.setindex(J, next_index(J[a], N[a]), a)..., b]
+                J[a] == N[a] && (E⁺ = shifted(E⁺, g.axes[a].wrap))
+                curl += sign * (E⁺ - E[J..., b]) / (J[a] ≤ n[a] ? g.axes[a].widths[J[a]] : Inf)
             end
-            W += w * H[I] * (H[I] - dt * curl) * site_volume(g, :H, c, J) / 2
+            W += w * mean_product(H[I], H[I] - dt * curl) * site_volume(g, :H, c, J) / 2
         end
     end
     t = ws.material.tensor                              # tensor sites: E·D, not ε∞ E² with ε∞ = 1
     if t !== nothing
-        D = Float64.(Array(s.D))
+        D = host64(s.D)
         place = CartesianIndices(E)
         for (k, site) in enumerate(t.host.site)
             I = place[site]
             w = box_weight(box, :E, I[4], Tuple(I)[1:3])
-            w > 0 && (W += w * (E[site] * D[k] - E[site]^2) * t.host.volume[k] / 2)
+            w > 0 && (W += w * (mean_product(E[site], D[k]) - mean_product(E[site], E[site])) * t.host.volume[k] / 2)
         end
     end
     return (; stored = W, dissipated = 0.0)
@@ -355,7 +356,7 @@ function instantiate_term(::LinearMaxwell, m::DGMesh, ctx)
     return LinearMaxwellDGState(
         layout, (Val(Np), Val(Nq), Val(Nfp), Val(Nfq), Val(nnodes(m))), dev(padded(ref.Dr, Np, Np)), dev(padded(ref.Ds, Np, Np)), dev(padded(ref.lift, Np)),
         idx(vec(ref.face_nodes)), idx(straight), dev(permutedims(hcat(m.rx, m.sx, m.ry, m.sy))),
-        dev(m.nx), dev(m.ny), dev(m.fscale), idx(m.exterior), dev(1 ./ ε), dev(Z), dev(upwind), dev(node ? zeros(5, 3, 0) : face),
+        dev(m.nx), dev(m.ny), dev(m.fscale), idx(exterior_nodes(m)), dev(1 ./ ε), dev(Z), dev(upwind), dev(node ? zeros(5, 3, 0) : face),
         device_zeros(backend, T, node ? 3Nfp : 0, node ? K : 0),
         idx(m.curved), idx(m.curved_id), dev(padded(ref.VqDr, Nq, Np)), dev(padded(ref.VqDs, Nq, Np)), dev(padded(ref.Pq, Np)),
         dev(padded(ref.liftq, Np)), dev(ref.Vf), dev(m.Gq), dev(Wk), dev(m.nq), dev(m.sJq),
@@ -369,7 +370,7 @@ function apply_term!(s::LinearMaxwellDGState{ElementKernels}, ws, ::RKStage, inf
     ops = (; s.face_nodes, s.exterior, s.Dr, s.Ds, s.lift, s.metric, s.face, s.inv_eps, s.Z, s.curved_id, s.VqDr, s.VqDs,
            s.Gq, s.Pq, s.liftq, s.Vf, s.nq, s.sJq, s.Wk, s.upwind)
     s.kernels.elements!(ws.res, ws.q, ops, ws.locals, T(info.a), T(info.b), T(info.dt), info.t, s.sizes...;
-                        ndrange = size(ws.q, 3))
+                        ndrange = size(ws.res, 3))
     return nothing
 end
 
@@ -892,7 +893,7 @@ function instantiate_term(::LinearMaxwell, m::DGMesh3D, ctx)
         (Val(Np), Val(Nq), Val(Nfp), Val(Nfq), Val(NB), Val(NBc), Val(NM)),
         dev(Drp), dev(Dsp), dev(Dtp), dev(Dpack),
         dev(padded(ref.lift, Np)), idx(vec(ref.face_nodes)), idx(straight),
-        dev(m.vol), dev(face), idx(m.exterior), dev(1 ./ ε), dev(upwind),
+        dev(m.vol), dev(face), idx(exterior_nodes(m)), dev(1 ./ ε), dev(upwind),
         idx(m.curved), idx(m.curved_id),
         dev(padded(ref.Vq, Nq, Np)), dev(padded(ref.Pq, Np)),
         dev(ref.Vf), dev(padded(ref.liftq, Np)), dev(Vlift),
@@ -911,7 +912,7 @@ end
 function maxwell_3d_elements!(s::LinearMaxwellDG3DState{ElementKernels}, ws, locals, a, b, dt, t)
     ops = (; s.face_nodes, s.exterior, s.Dr, s.Ds, s.Dt, s.lift, s.vol, s.face, s.inv_eps, s.upwind,
            s.curved_id, s.Vq, s.Pq, s.Vf, s.liftq, s.D_c, s.invJq, s.nq, s.sJq)
-    s.kernels.elements!(ws.res, ws.q, ops, locals, a, b, dt, t, s.sizes...; ndrange = size(ws.q, 3))
+    s.kernels.elements!(ws.res, ws.q, ops, locals, a, b, dt, t, s.sizes...; ndrange = size(ws.res, 3))
     return nothing
 end
 

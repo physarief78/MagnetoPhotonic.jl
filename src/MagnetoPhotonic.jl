@@ -22,8 +22,9 @@ export OpticalUnits, PrecisionPolicy, Float64Precision, MixedPrecision
 export Medium, Drude, Lorentz, CriticalPoint, permittivity, vacuum
 export Scene, Scene1D, Slab, Box, Sphere, Cylinder, add!
 export MaxwellModel, LinearMaxwell, DispersivePoles, VoigtGyrotropy, PlaneWavePulse, PointDipole
-export CPML, SphericalPML, Periodic, MurBoundary
-export FluxSpectrum, FieldTrace, EnergyLedger
+export HuygensSurfaceSource, PlaneWave, GaussianBeam, incident_spectrum, dipole_spectrum
+export CPML, SphericalPML, Periodic, BlochPeriodic, MurBoundary
+export FluxSpectrum, NearToFarMonitor, FieldTrace, EnergyLedger
 export ModePort, ModeSource, SParameterMonitor, guided_modes
 export YeeFDTD, VolumeAverage, AnisotropicSubpixel
 export NodalDGTD, TriangleMesh, TetrahedronMesh, GmshMesher, generate_mesh, read_msh
@@ -73,18 +74,23 @@ include("terms/dispersive_poles.jl")
 include("terms/sheet_film.jl")
 include("terms/plane_wave_pulse.jl")
 include("terms/total_field_box.jl")
+include("terms/incident_waves.jl")
+include("terms/huygens_source.jl")
 include("terms/mode_source.jl")
 include("terms/point_dipole.jl")
 include("terms/periodic.jl")
+include("terms/bloch_periodic.jl")
 include("terms/cpml.jl")
 include("terms/spherical_pml.jl")
 include("terms/cfs_pml.jl")
 include("terms/mur_boundary.jl")
 include("monitors/flux_spectrum.jl")
+include("monitors/near_to_far.jl")
 include("monitors/s_parameters.jl")
 include("monitors/field_trace.jl")
 include("monitors/energy_ledger.jl")
 include("monitors/energy_ledger_dg.jl")
+include("dgtd/bloch.jl")
 include("dgtd/stable_step.jl")
 include("fdtd/discretize.jl")
 include("dgtd/discretize.jl")

@@ -8,6 +8,7 @@ abstract type Dimension end
 struct Length <: Dimension end
 struct Time <: Dimension end
 struct Rate <: Dimension end            # angular frequencies and damping rates, rad/s
+struct Wavenumber <: Dimension end      # rad/m
 struct ElectricField <: Dimension end
 struct MagneticField <: Dimension end
 struct EnergyDensity <: Dimension end
@@ -28,6 +29,7 @@ c₀ = ε₀ = μ₀ = 1. Every other unit follows:
 |:------------------------ |:--------------- |:------------------------------- |
 | time                     | L₀ / c₀         | 3.33564 fs                      |
 | angular frequency, rate  | c₀ / L₀         | 2.99792 × 10¹⁴ rad/s            |
+| wavenumber               | 1 / L₀          | 10⁶ rad/m                       |
 | magnetic field           | E₀ / Z₀         | 2.65442 × 10⁻³ A/m              |
 | energy density           | ε₀ E₀²          | 8.85419 × 10⁻¹² J/m³            |
 | power density            | ε₀ E₀² c₀ / L₀  | 2654.42 W/m³                    |
@@ -53,6 +55,7 @@ The SI value of one internal unit of `dimension`.
 unit_scale(u::OpticalUnits, ::Length) = u.L₀
 unit_scale(u::OpticalUnits, ::Time) = u.L₀ / c₀
 unit_scale(u::OpticalUnits, ::Rate) = c₀ / u.L₀
+unit_scale(u::OpticalUnits, ::Wavenumber) = 1 / u.L₀
 unit_scale(u::OpticalUnits, ::ElectricField) = u.E₀
 unit_scale(u::OpticalUnits, ::MagneticField) = u.E₀ / Z₀
 unit_scale(u::OpticalUnits, ::EnergyDensity) = ε₀ * u.E₀^2
@@ -86,7 +89,8 @@ point_si(r) = Float64[to_si(x, Length()) for x in (r isa Tuple || r isa Abstract
 """
     to_si(x, dimension)
 
-Turn a user input into an SI `Float64`. A plain number is taken to be SI already. With
-Unitful loaded, a quantity is converted and its dimension checked.
+Turn a user input into an SI `Float64`, or a complex amplitude into a `ComplexF64`. A plain number
+is taken to be SI already. With Unitful loaded, a quantity is converted and its dimension checked.
 """
 to_si(x::Real, ::Dimension) = Float64(x)
+to_si(x::Complex, ::Dimension) = ComplexF64(x)

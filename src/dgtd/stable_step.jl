@@ -74,6 +74,7 @@ function maxwell_rates!(ws::DGWorkspace{DGMesh3D})
     i === nothing && throw(ArgumentError("a 3D NodalDGTD model needs LinearMaxwell"))
     s = ws.states[i]
     T = eltype(ws.q)
+    fill_halo!(ws)
     fill!(ws.res, zero(T))
     if s.layout isa ElementKernels
         maxwell_3d_elements!(s, ws, (), zero(T), zero(T), one(T), 0.0)
@@ -152,7 +153,7 @@ function stable_time_step(ws::DGWorkspace{DGMesh3D}; krylov::Int = 40)
     scale = [(comp ≤ 3 ? sqrt(m.media[m.medium[k]].eps_inf) : 1.0) * (m.curved_id[k] == 0 ? sqrt(m.J[k]) : 1.0)
              for comp in 1:6, k in 1:K]
     qh = zeros(eltype(ws.q), size(ws.q))
-    rh = similar(qh)
+    rh = zeros(eltype(ws.res), size(ws.res))
     B = zeros(Np, 6K)                    # one column per (component, element)
     Bc = zeros(Np, 6length(m.curved))    # the curved columns, transformed separately
     function to_fields!(x)
@@ -242,8 +243,9 @@ end
 
 "Highest significant angular frequency ω₀ + 4/σ of a source with a pulse (internal units); 0 for other terms."
 pulse_top_frequency(t, units) = 0.0
-pulse_top_frequency(t::Union{PlaneWavePulse,ModeSource,PointDipole}, units) =
+pulse_top_frequency(t::Union{PlaneWavePulse,ModeSource,PointDipole,IncidentWave}, units) =
     2π / internal(units, t.wavelength, Length()) + 4 * 2 * sqrt(log(2)) / internal(units, t.duration, Time())
+pulse_top_frequency(t::HuygensSurfaceSource, units) = pulse_top_frequency(t.wave, units)
 
 """
     material_rate(m, units, magnetization = nothing)
@@ -300,7 +302,7 @@ function dg_step_limits(model, mesh, units, maxwell, courant, method)
     if ω > 0 && 0.3 / ω < limit
         limit, reason = 0.3 / ω, "source resolution"
     end
-    σ = pml_sigma_peak(model, units)
+    σ = pml_sigma_peak(model, mesh, units)
     if σ > 0 && 0.75 / σ < limit
         limit, reason = 0.75 / σ, "PML damping"
     end

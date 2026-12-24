@@ -145,7 +145,7 @@ end
 
 "The incident fields of the sources that end the total field at faces of the mesh."
 incident_views(ctx) = Tuple(incident_view(p) for p in ctx.states
-                            if p isa Union{PlaneWavePulseDGState,PlaneWavePulseDG3DState,ModeSourceDGState})
+                            if p isa Union{PlaneWavePulseDGState,PlaneWavePulseDG3DState,HuygensDGState,ModeSourceDGState})
 
 function energy_meter(s::Union{LinearMaxwellDGState,LinearMaxwellDG3DState}, region, m::AbstractDGMesh{D}, ctx) where {D}
     T, Tacc, backend = field_type(ctx.precision), accum_type(ctx.precision), ctx.backend
@@ -485,11 +485,16 @@ function PulseMeter(q, faces::FaceSet, pulse, incidents, mass, sizes, T, Tacc, b
                       dg_pulse_power!(backend, element_group(backend)))
 end
 
-function energy_meter(s::Union{PlaneWavePulseDGState,PlaneWavePulseDG3DState}, region, m::AbstractDGMesh{D}, ctx) where {D}
-    T, Tacc, backend = field_type(ctx.precision), accum_type(ctx.precision), ctx.backend
+"The faces (element, face) that end the total field of a source, seen from the total field."
+function inner_faces(s::Union{PlaneWavePulseDGState,PlaneWavePulseDG3DState})
     side, elements = Array(s.side), Array(s.elements)
-    in_region(k, f) = region.inside[k] && region.inside[neighbour(m, k, f)]
-    faces = [(Int(k), f) for (e, k) in enumerate(elements) for f in 1:D+1 if side[f, e] == 1 && in_region(k, f)]
+    return [(Int(k), f) for (e, k) in enumerate(elements) for f in axes(side, 1) if side[f, e] == 1]
+end
+inner_faces(s::HuygensDGState) = s.inner
+
+function energy_meter(s::Union{PlaneWavePulseDGState,PlaneWavePulseDG3DState,HuygensDGState}, region, m::AbstractDGMesh{D}, ctx) where {D}
+    T, Tacc, backend = field_type(ctx.precision), accum_type(ctx.precision), ctx.backend
+    faces = filter(((k, f),) -> region.inside[k] && region.inside[neighbour(m, k, f)], inner_faces(s))
     return PulseMeter(nothing, FaceSet(m, faces, T, backend), incident_view(s), incident_views(ctx), face_mass(m.ref)[:, :, :],
                       (Val(D), Val(nface_nodes(m.ref))), T, Tacc, backend)
 end
@@ -560,7 +565,7 @@ energetics(m::PulseMeter, ws) = (; stored = 0.0, dissipated = -injected_work(m))
 energetics(m::ModeMeter, ws) = (; stored = 0.0, dissipated = -injected_work(m.faces) - injected_work(m.edges))
 
 # ---------------------------------------------------------------------------------------
-# PointDipole: the power −E(r₀) · ṗ.
+# PointDipole: the power −E(r₀) · ṗ, one item for each copy of the scene.
 
 struct DipoleMeter{S,P,K}
     state::S
@@ -570,20 +575,21 @@ struct DipoleMeter{S,P,K}
 end
 
 energy_meter(s::PointDipoleDGState, region, m, ctx) =
-    DipoleMeter(s, region.inside[s.element], PowerIntegral(1, accum_type(ctx.precision), ctx.backend), dg_dipole_power!(ctx.backend))
+    DipoleMeter(s, region.inside[s.element], PowerIntegral(ncopies(m), accum_type(ctx.precision), ctx.backend), dg_dipole_power!(ctx.backend))
 
-@kernel function dg_dipole_power!(injected, @Const(q), @Const(basis), k, c, J, rule)
+@kernel function dg_dipole_power!(injected, @Const(q), @Const(basis), elements, c, J, rule)
     i = @index(Global)
     E = zero(eltype(q))
     @inbounds for n in eachindex(basis)
-        E = muladd(basis[n], q[n, c, k], E)
+        E = muladd(basis[n], q[n, c, elements[i]], E)
     end
-    add_power!(injected, i, -E * J, rule)
+    add_power!(injected, i, -E * J[i], rule)
 end
 
 function sample_power!(m::DipoleMeter, ws, rule)
     s = m.state
-    m.inside && m.power!(m.injected, ws.q, s.basis, s.element, s.component, dipole_current(s, ws.t), rule; ndrange = 1)
+    m.inside && m.power!(m.injected, ws.q, s.basis, (s.element, something(s.twin, s.element)), s.component, dipole_parts(s, ws.t),
+                         rule; ndrange = length(s.elements_host))
     return nothing
 end
 
@@ -634,4 +640,5 @@ function sample!(s::EnergyLedgerDGState, ws)
     return nothing
 end
 
-result(s::EnergyLedgerDGState, ws::DGWorkspace) = ledger_table(s, ws, dimension(ws))
+# The mean of the energy of Re(F e^{iφ}) over φ is half the sum of those of the two parts of F.
+result(s::EnergyLedgerDGState, ws::DGWorkspace) = ledger_table(s, ws, dimension(ws), 1 / ncopies(ws.mesh))

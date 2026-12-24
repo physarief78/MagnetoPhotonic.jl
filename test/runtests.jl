@@ -8,11 +8,14 @@ include("reference/cylinder.jl")
 include("reference/layer_waves.jl")
 include("reference/guide.jl")
 include("reference/layered_guide.jl")
+include("reference/stack_modes.jl")
+include("reference/sphere.jl")
 include("setup.jl")
 include("toy_electron_heat.jl")
 include("dg_meshes.jl")
 include("dg_meshes3d.jl")
 include("dg_models.jl")
+include("oblique_models.jl")
 
 @testset "MagnetoPhotonic v1" begin
     include("units.jl")
@@ -36,6 +39,10 @@ include("dg_models.jl")
     include("film_validation.jl")
     include("dg_ports.jl")      # checks 3.2-A to 3.2-I: guided modes, mode sources and ports on DG meshes
     include("dg_safety.jl")
+    include("layer_media.jl")   # check 3.3-A: absorbing layers in a medium
+    include("incident_waves.jl")    # checks 3.3-B to 3.3-E: waves in any direction from a HuygensSurfaceSource
+    include("bloch.jl")         # checks 3.3-F to 3.3-I: Bloch-periodic boundaries
+    include("far_field.jl")     # checks 3.3-J to 3.3-M: far fields and diffraction orders
     include("dg_cfs.jl")
     include("dg_cfs_bias.jl")
     ON_CUDA || include("quality.jl")   # check 7: allocations, JET, Aqua (CPU only)

@@ -71,7 +71,7 @@ function face_weight(grid::YeeGrid, box::BalanceBox, a, comp, I)
     return w
 end
 
-function ledger_face(grid::YeeGrid, box::BalanceBox, (a, g, sign), T, Tacc, backend)
+function ledger_face(grid::YeeGrid, box::BalanceBox, (a, g, sign), F, Tacc, backend)
     b, c = mod1(a + 1, 3), mod1(a + 2, 3)
     sizes = plane_size(map(nsites, grid.axes), a)
     weight = zeros(sizes..., 2)
@@ -80,7 +80,7 @@ function ledger_face(grid::YeeGrid, box::BalanceBox, (a, g, sign), T, Tacc, back
         weight[u, v, 1] = face_weight(grid, box, a, b, I)      # Ēᵇ H̄ᶜ sits with Eᵇ
         weight[u, v, 2] = face_weight(grid, box, a, c, I)      # Ēᶜ H̄ᵇ sits with Eᶜ
     end
-    return LedgerFace(a, g, sign, device_zeros(backend, T, sizes..., 2), device_zeros(backend, Tacc, sizes..., 2), weight)
+    return LedgerFace(a, g, sign, device_zeros(backend, F, sizes..., 2), device_zeros(backend, Tacc, sizes..., 2), weight)
 end
 
 struct EnergyLedgerState{F<:Tuple,K}
@@ -115,26 +115,30 @@ function instantiate_monitor(m::EnergyLedger, grid::YeeGrid, ctx)
     box = m.box === nothing ? whole_grid(grid) : balance_box(grid, m.box...)
     check_tensor_box(ctx.material.tensor, box, grid, ctx.units)
     reporting = reporting_terms(m, box, grid, ctx)
-    T, Tacc, backend = field_type(ctx.precision), accum_type(ctx.precision), ctx.backend
-    faces = Tuple(ledger_face(grid, box, f, T, Tacc, backend) for f in flux_faces(box))
+    F, Tacc, backend = field_number(ctx), accum_type(ctx.precision), ctx.backend
+    faces = Tuple(ledger_face(grid, box, f, F, Tacc, backend) for f in flux_faces(box))
     return EnergyLedgerState(m.every, box, reporting, faces, face_flux!(backend),
                              Float64[], Vector{Float64}[], Vector{Float64}[], Float64[])
 end
 
 # One step of the flux through a face, per site: Δt Ēᵇ H̄ᶜ and Δt Ēᶜ H̄ᵇ, with Ē the mean
-# of E at the last sample and now, and H̄ the mean of H on the two sides of the face.
-@kernel function face_flux!(flux, E_prev, @Const(E), @Const(H), a, g, dt)
+# of E at the last sample and now, and H̄ the mean of H on the two sides of the face. `back` is
+# the factor of H on the lower side: e^{−ikL} for a face at the start of a Bloch-periodic axis.
+@kernel function face_flux!(flux, E_prev, @Const(E), @Const(H), a, g, back, dt)
     u, v = @index(Global, NTuple)
     b, c = mod1(a + 1, 3), mod1(a + 2, 3)
     I = place(a, g, u, v)
     I⁻ = place(a, prev_index(g, size(H, a)), u, v)
     @inbounds begin
         Eb, Ec = E[I..., b], E[I..., c]
-        flux[u, v, 1] += dt * (E_prev[u, v, 1] + Eb) / 2 * (H[I⁻..., c] + H[I..., c]) / 2
-        flux[u, v, 2] += dt * (E_prev[u, v, 2] + Ec) / 2 * (H[I⁻..., b] + H[I..., b]) / 2
+        flux[u, v, 1] += mean_product(dt * (E_prev[u, v, 1] + Eb) / 2, shifted(H[I⁻..., c], back) + H[I..., c]) / 2
+        flux[u, v, 2] += mean_product(dt * (E_prev[u, v, 2] + Ec) / 2, shifted(H[I⁻..., b], back) + H[I..., b]) / 2
         E_prev[u, v, 1], E_prev[u, v, 2] = Eb, Ec
     end
 end
+
+"The factor e^{−ikL} of the fields before node g of an axis if they lie across its end, else 1."
+phase_before(grid::YeeGrid, a, g) = g == 1 ? conj(grid.axes[a].wrap) : complex(1.0)
 
 "Energy (internal units) that has left through a face so far."
 function face_outflow(f::LedgerFace)
@@ -146,7 +150,8 @@ end
 function sample!(s::EnergyLedgerState, ws)
     dt = ws.n == 0 ? 0.0 : ws.grid.dt            # the call before the first step only records E
     foreach(s.faces) do f
-        s.accumulate!(f.flux, f.E_prev, ws.E, ws.H, f.axis, f.node, dt; ndrange = (size(f.E_prev, 1), size(f.E_prev, 2)))
+        s.accumulate!(f.flux, f.E_prev, ws.E, ws.H, f.axis, f.node, phase_before(ws.grid, f.axis, f.node), dt;
+                      ndrange = (size(f.E_prev, 1), size(f.E_prev, 2)))
     end
     ws.n % s.every == 0 || return nothing
     KernelAbstractions.synchronize(ws.backend)
@@ -161,8 +166,8 @@ end
 result(s::EnergyLedgerState, ws::YeeWorkspace{N}) where {N} = ledger_table(s, ws, N)
 
 "The samples of a ledger in SI units, for an N-dimensional scene."
-function ledger_table(s, ws, N)
-    W = unit_scale(ws.units, energy_dimension(N))
+function ledger_table(s, ws, N, weight = 1.0)
+    W = weight * unit_scale(ws.units, energy_dimension(N))
     table(rows) = isempty(rows) ? zeros(0, length(s.reporting)) : permutedims(reduce(hcat, rows)) .* W
     stored, dissipated, outflow = table(s.stored), table(s.dissipated), s.outflow .* W
     total = vec(sum(stored; dims = 2) .+ sum(dissipated; dims = 2)) .+ outflow

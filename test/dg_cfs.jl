@@ -66,13 +66,14 @@ using Unitful
         @test size(face.states[2].aux, 2) == 3
         corner = build_layer((), 1e4 * α)
         @test size(corner.states[2].aux, 2) == 4
-        peak0 = MP.pml_sigma_peak(plain.model, plain.units)
-        @test MP.pml_sigma_peak(corner.model, corner.units) ≈ peak0 + 1000
+        peak0 = MP.pml_sigma_peak(plain.model, plain.mesh, plain.units)
+        @test MP.pml_sigma_peak(corner.model, corner.mesh, corner.units) ≈ peak0 + 1000
         @test corner.mesh.dt < plain.mesh.dt
         @test corner.mesh.dt * (peak0 + 1000) ≤ 0.75
         smodel(alpha) = MaxwellModel(Scene(size = (L,L,L)); terms = (LinearMaxwell(),),
                                       boundaries = (SphericalPML(; ball..., alpha),))
-        @test MP.pml_sigma_peak(smodel(α), plain.units) ≈ MP.pml_sigma_peak(smodel(0.), plain.units) + 0.1
+        cube = discretize(smodel(0.), NodalDGTD(mesh = box_mesh_3d(size = (L, L, L), n = (3, 3, 3)), degree = 2); backend = BACKEND, verbose = false)
+        @test MP.pml_sigma_peak(smodel(α), cube.mesh, cube.units) ≈ MP.pml_sigma_peak(smodel(0.), cube.mesh, cube.units) + 0.1
     end
     @testset "3D corner feedback in a full stage" begin
         # Excite Q alone. The first field increment must be α σ_a σ_b Q

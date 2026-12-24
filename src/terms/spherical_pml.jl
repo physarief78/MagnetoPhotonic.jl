@@ -5,7 +5,8 @@ A spherical radial absorbing layer for 3D [`NodalDGTD`](@ref) scattering problem
 `inner_radius` ≤ r ≤ `outer_radius` (m) around `center` (m). With radial stretching
 ``s_r(r) = 1 + σ(r)/(-iω)`` and azimuthal stretching ``s_θ(r) = 1 + \bar{σ}(r)/(-iω)``
 where ``\bar{σ}(r) = r^{-1} \int_{r_0}^{r} σ(r')\,dr'`` and
-``σ(r) = -(m + 1) \ln R / (2 W) \, ((r - r_0)/W)^m``, each vector field U ∈ {E, H} obeys
+``σ(r) = -(m + 1) \ln R / (2 n W) \, ((r - r_0)/W)^m``, where n is the index that the layer takes
+from the media in it as in a [`CPML`](@ref), each vector field U ∈ {E, H} obeys
 
 ```math
 ∂_t \mathbf U = (\text{Maxwell curl}) - σ \mathbf U - \hat{\mathbf r}\big(2 d\, U_r + d^2 P_U\big),
@@ -52,8 +53,17 @@ function validate_term(p::SphericalPML, model, m::DGMesh3D)
     return nothing
 end
 
-"Evaluate unit radial vector, σ, and running mean σ̄ at internal coordinates (x, y, z)."
-function spherical_pml_profile(p::SphericalPML, x, y, z, u::OpticalUnits)
+"σ (internal units) at the outer face of a layer in vacuum."
+wall_sigma(p::SphericalPML, u) = -(p.order + 1) * log(p.reflection) / (2 * internal(u, p.outer_radius - p.inner_radius, Length()))
+
+"The index of the layer on a mesh: see [`CPML`](@ref)."
+function layer_index(p::SphericalPML, m::DGMesh3D, u)
+    inside(k) = any(n -> spherical_pml_profile(p, m.x[n, k], m.y[n, k], m.z[n, k], 1.0, u)[4] > 0, 1:nnodes(m))
+    return layer_index(m.media[unique(m.medium[k] for k in 1:nelements(m) if inside(k))])
+end
+
+"Evaluate unit radial vector, σ, and running mean σ̄ at internal coordinates (x, y, z) of a layer with the index n."
+function spherical_pml_profile(p::SphericalPML, x, y, z, n, u::OpticalUnits)
     cx, cy, cz = (internal(u, v, Length()) for v in p.center)
     r0, r1 = internal(u, p.inner_radius, Length()), internal(u, p.outer_radius, Length())
     W = r1 - r0
@@ -62,7 +72,7 @@ function spherical_pml_profile(p::SphericalPML, x, y, z, u::OpticalUnits)
     r > r0 + 1e-9 * W || return (0.0, 0.0, 0.0, 0.0, 0.0)
     ρ = clamp((r - r0) / W, 0.0, 1.0)
     m = p.order
-    σmax = -(m + 1) * log(p.reflection) / (2W)
+    σmax = -(m + 1) * log(p.reflection) / (2W) / n
     σ = σmax * ρ^m
     σbar = σmax * ρ^(m + 1) * W / ((m + 1) * r)
     return (dx / r, dy / r, dz / r, σ, σbar)
@@ -88,13 +98,13 @@ set_starts_stage!(s::SphericalPMLDGState, flag::Bool) = (s.starts_stage[] = flag
 
 function instantiate_term(p::SphericalPML, m::DGMesh3D, ctx)
     T, backend, u = field_type(ctx.precision), ctx.backend, ctx.units
-    Np = nnodes(m)
+    Np, index = nnodes(m), layer_index(p, m, u)
     elements = Int32[]
     prof_list = Float64[]
     for k in 1:nelements(m)
         any_in = false
         for n in 1:Np
-            _, _, _, σ, _ = spherical_pml_profile(p, m.x[n, k], m.y[n, k], m.z[n, k], u)
+            _, _, _, σ, _ = spherical_pml_profile(p, m.x[n, k], m.y[n, k], m.z[n, k], index, u)
             if σ > 0
                 any_in = true
                 break
@@ -105,7 +115,7 @@ function instantiate_term(p::SphericalPML, m::DGMesh3D, ctx)
             "tetrahedron $k holds the $(m.media[m.medium[k]]) inside SphericalPML; keep dispersive media out of the layer"))
         push!(elements, Int32(k))
         for n in 1:Np
-            append!(prof_list, spherical_pml_profile(p, m.x[n, k], m.y[n, k], m.z[n, k], u))
+            append!(prof_list, spherical_pml_profile(p, m.x[n, k], m.y[n, k], m.z[n, k], index, u))
         end
     end
     Kp = length(elements)

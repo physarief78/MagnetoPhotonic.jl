@@ -136,6 +136,9 @@ allocation in every step still shows.
 """
 step_allocation(ws) = minimum(_ -> @allocated(step!(ws)), 1:5)
 
+"Bloch-periodic cells and particles in a beam, for both solvers in 2D and 3D."
+lit_models() = (first(build(D, solver)) for build in (lit_cell, lit_particle), D in (2, 3), solver in (:yee, :dg))
+
 @testset "7. no allocations, type stability, package quality" begin
     alpha = 0.1 * MP.c₀ / 1e-6
     # step! allocates nothing, on small and large grids, in 1D and 3D, with smoothing too,
@@ -144,7 +147,7 @@ step_allocation(ws) = minimum(_ -> @allocated(step!(ws)), 1:5)
                dg_square(), dg_rod(), dg_box_3d(), dg_sphere_3d(),
                dg_square(; alpha), dg_box_3d(; alpha), dg_sphere_3d(; alpha),
                first(dg_cell()), first(dg_cavity()), first(dg_cell_3d()), first(dg_ball()), first(dg_film(2)), first(dg_film(3)),
-               first(dg_guide(2)), first(dg_guide(3)))
+               first(dg_guide(2)), first(dg_guide(3)), lit_models()...)
         for _ in 1:20
             step!(ws)
         end
@@ -155,7 +158,7 @@ step_allocation(ws) = minimum(_ -> @allocated(step!(ws)), 1:5)
     for ws in (slab_line(4e-6), coupled_line(), spheres_3d(1), smoothed_3d(), yee_rod(), dg_square(), dg_rod(), dg_box_3d(), dg_sphere_3d(),
                dg_square(; alpha), dg_box_3d(; alpha), dg_sphere_3d(; alpha),
                first(dg_cell()), first(dg_cavity()), first(dg_cell_3d()), first(dg_ball()), first(dg_film(2)), first(dg_film(3)),
-               first(dg_guide(2)), first(dg_guide(3)))
+               first(dg_guide(2)), first(dg_guide(3)), lit_models()...)
         @test_opt target_modules = (MagnetoPhotonic,) step!(ws)
         @test_call target_modules = (MagnetoPhotonic,) step!(ws)
     end

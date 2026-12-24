@@ -192,7 +192,7 @@ function instantiate_term(p::ModeSource, m::AbstractDGMesh{D}, ctx) where {D}
     T, backend, u = field_type(ctx.precision), ctx.backend, ctx.units
     section = PortSection(p.port, m, ctx)
     σ, ω₀, t₀ = internal(u, p.duration, Time()) / (2 * sqrt(log(2))), 2π / internal(u, p.wavelength, Length()), internal(u, p.delay, Time())
-    warn_early_pulse(t₀ / σ)
+    warn_early_pulse(t₀ / σ, "ModeSource")
     band = ModeBand(section, band_frequencies(range(ω₀ - MODE_BAND / σ, ω₀ + MODE_BAND / σ, 2MODE_FREQUENCIES), MODE_FREQUENCIES), p.port.direction)
     centre = band(p.mode, ω₀)
     warn_unconfined(section, centre)

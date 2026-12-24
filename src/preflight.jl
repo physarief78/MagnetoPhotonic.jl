@@ -27,7 +27,8 @@ function array_bytes(state)
     total = 0
     for f in fieldnames(typeof(state))
         x = getfield(state, f)
-        x isa Union{AbstractArray,Tuple,NamedTuple,FaceSet,FluxSurface,FluxSpectrumDGState,PortJumps,PortModes,ElementMass,PowerIntegral} &&
+        x isa Union{AbstractArray,Tuple,NamedTuple,FaceSet,FluxSurface,FluxSpectrumState,FluxSpectrumDGState,PortJumps,PortModes,ElementMass,PowerIntegral,
+                    FaceSites,IncidentLine,SurfaceSites,WaveLocal} &&
             (total += array_bytes(x))
     end
     return total
@@ -75,6 +76,12 @@ function describe_monitor(name, m::FluxSpectrum)
     return "$name: FluxSpectrum of the $(m.field_domain) field $(m.position === nothing ? "out of" : "through") $(flux_surface(m)), " *
            "$(length(m.wavelengths)) wavelengths"
 end
+function describe_monitor(name, m::NearToFarMonitor)
+    what = m.directions !== nothing ? "in $(length(m.directions)) directions" :
+           m.orders === nothing ? "in all diffraction orders" : "in $(length(m.orders)) diffraction orders"
+    return "$name: NearToFarMonitor of the $(m.near.field_domain) field $(m.near.position === nothing ? "out of" : "through") " *
+           "$(flux_surface(m.near)), $what, $(length(m.near.wavelengths)) wavelengths"
+end
 describe_monitor(name, m::EnergyLedger) = "$name: EnergyLedger of $(describe_region(m)) every $(m.every) steps"
 describe_monitor(name, m::SParameterMonitor) =
     "$name: SParameterMonitor of the ports $(join(keys(m.ports), ", ", " and ")), $(length(m.wavelengths)) wavelengths"
@@ -85,14 +92,16 @@ function describe_axis(u, ax::YeeAxis, name)
     w = [si(u, d, Length()) for d in ax.widths]
     spacing = maximum(w) ≤ minimum(w) * (1 + 1e-9) ? format_length(w[1]) :
               "$(format_length(minimum(w)))–$(format_length(maximum(w))) graded"
-    return "$name: $(ncells(ax)) cells of $spacing, $(ax.periodic ? "periodic" : "walls")"
+    ends = !ax.periodic ? "walls" : ax.wrap == 1 ? "periodic" : @sprintf("periodic with the phase %.4g°", rad2deg(angle(ax.wrap)))
+    return "$name: $(ncells(ax)) cells of $spacing, $ends"
 end
 
 function preflight(io::IO, ws::YeeWorkspace{N}, settings::YeeFDTD, free = nothing) where {N}
     u, g, r = ws.units, ws.grid, ws.raster
     backend = nameof(typeof(ws.backend))
     println(io, "MagnetoPhotonic ", pkgversion(@__MODULE__), " · YeeFDTD $(N)D · ", backend, " · ", ws.precision)
-    println(io, "  grid      ", join((describe_axis(u, g.axes[a], AXIS_NAMES[a]) for a in 1:N), "; "))
+    println(io, "  grid      ", join((describe_axis(u, g.axes[a], AXIS_NAMES[a]) for a in 1:N), "; "),
+            eltype(ws.E) <: Complex ? "; complex fields" : "")
     limit, reason = stability_limit(r, ws.material)
     println(io, "  time step Δt = ", format_time(si(u, g.dt, Time())), " (courant ", settings.courant,
             "); stable while courant ≤ ", @sprintf("%.4f", limit), " (", reason, ")")
@@ -141,6 +150,9 @@ end
 describe(s::ModeSourceDGState) = @sprintf(" (mode %d at the %s, effective index %.6g%+.2gi)", s.mode, s.section.port,
                                           s.section.port.direction * real(s.index), s.section.port.direction * imag(s.index))
 
+describe(s::HuygensYeeState) = " ($(length(s.H.site) + length(s.E.site)) sites, $(size(s.E.b, 2)) terms of the pulse)"
+describe(s::HuygensDGState) = " ($(size(s.view.delay, 2)) faces, $(size(s.view.b, 2)) terms of the pulse)"
+
 "The film elements of a mesh: how many of each medium and thickness."
 function describe_films(f::FilmMesh, u)
     kinds = unique(zip(f.medium, f.thickness))
@@ -156,20 +168,24 @@ function preflight(io::IO, ws::DGWorkspace, settings::NodalDGTD, free = nothing)
     label = is3d ? "NodalDGTD 3D (Eˣ, Eʸ, Eᶻ, Hˣ, Hʸ, Hᶻ)" : "NodalDGTD 2D (Eˣ, Eʸ, Hᶻ)"
     noun = is3d ? "tetrahedra" : "triangles"
     println(io, "MagnetoPhotonic ", pkgversion(@__MODULE__), " · ", label, " · ", backend, " · ", ws.precision)
-    K, Np = nelements(m), nnodes(m)
+    copies = ncopies(m)
+    K, Np = nelements(m) ÷ copies, nnodes(m)
     sizes = [si(u, r, Length()) for r in m.size]
     println(io, "  mesh      ", K, " ", noun, " of degree ", m.ref.N, " (", Np, " nodes each, ", K * Np, " in all), ",
-            length(m.curved), " curved; inscribed radius ", format_length(minimum(sizes)), "–", format_length(maximum(sizes)))
+            length(m.curved) ÷ copies, " curved; inscribed radius ", format_length(minimum(sizes)), "–", format_length(maximum(sizes)),
+            copies == 1 ? "" : "; twice, for complex fields")
     limits = dg_step_limits(ws.model, m, u, m.dt_limit, settings.courant, rk_method(ws))
     println(io, "  time step Δt = ", format_time(si(u, m.dt, Time())), " (courant ", settings.courant,
             ", limited by ", limits.reason, ", Maxwell estimate ", format_time(si(u, m.dt_limit, Time())),
             "), ", length(rk_method(ws).A), "-stage low-storage Runge–Kutta")
     nabs, npec = count(<(0), m.exterior), count(==(0), m.exterior)
-    joined = join((AXIS_NAMES[a] for a in eachindex(m.periodic) if m.periodic[a]), ", ")
+    bloch = bloch_vector(ws.model, u)
+    phase(a) = bloch[a] == 0 ? "" : @sprintf(" with the phase %.4g°", rem(rad2deg(bloch[a] * internal(u, ws.model.scene.size[a], Length())), 360, RoundNearest))
+    joined = join(("$(AXIS_NAMES[a])$(phase(a))" for a in eachindex(m.periodic) if m.periodic[a]), ", ")
     println(io, "  boundary  ", isempty(joined) ? "" : "periodic along $joined; ", "outer faces ",
             nabs == npec == 0 ? "none" : nabs == 0 ? "perfect electric conductor" :
             npec == 0 ? "absorbing (zero field outside)" : "absorbing behind the layers, conductor elsewhere")
-    counts = [count(==(i), m.medium) for i in eachindex(m.media)]
+    counts = [count(==(i), m.medium) ÷ copies for i in eachindex(m.media)]
     media = join(("$(md.name): ε∞ $(md.eps_inf), $(length(md.poles)) pole$(length(md.poles) == 1 ? "" : "s"), $(n) $(noun)"
                   for (md, n) in zip(m.media, counts)), "; ")
     println(io, "  media     ", media)

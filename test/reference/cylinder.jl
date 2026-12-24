@@ -21,18 +21,23 @@ Exact scattering and absorption widths (cross sections per unit length, m) of a 
 permittivity `ε` and the given `radius` (m) in vacuum, at the wavelength `λ` (m).
 """
 function cylinder_widths(ε, radius, λ)
+    k, s = 2π / λ, cylinder_coefficients(ε, radius, λ)
+    total(f) = f(s[1]) + 2sum(f, s[2:end])                        # s₋ₙ = sₙ
+    scattering, extinction = 4 / k * total(abs2), -4 / k * total(real)
+    return (; scattering, absorption = extinction - scattering)
+end
+
+"The coefficients s₀, s₁, … of the scattered wave: H = Σₙ iⁿ (Jₙ + sₙ Hₙ) e^(inφ) around the cylinder."
+function cylinder_coefficients(ε, radius, λ)
     k = 2π / λ
     x, m = k * radius, sqrt(complex(ε))
     M = ceil(Int, x) + 12
     H = [besselj_int(n, x) + im * y for (n, y) in zip(0:M+1, bessely_list(M + 1, x))]
     dH(n) = n == 0 ? -H[2] : H[n] - n / x * H[n+1]                # H′ₙ = Hₙ₋₁ − n Hₙ/x
-    s = map(0:M) do n
+    return map(0:M) do n
         r = dbesselj_int(n, m * x) / (m * besselj_int(n, m * x))
         -(dbesselj_int(n, x) - r * besselj_int(n, x)) / (dH(n) - r * H[n+1])
     end
-    total(f) = f(s[1]) + 2sum(f, s[2:end])                        # s₋ₙ = sₙ
-    scattering, extinction = 4 / k * total(abs2), -4 / k * total(real)
-    return (; scattering, absorption = extinction - scattering)
 end
 
 "Energy per unit area and angular frequency of a `PlaneWavePulse` of 1 V/m at the wavelength λ: |Ẽ|²/Z₀."

@@ -4,6 +4,7 @@
 
 coordinates(m::DGMesh) = (m.x, m.y)
 coordinates(m::DGMesh3D) = (m.x, m.y, m.z)
+periodic_axes(m::AbstractDGMesh) = m.periodic
 
 "The mean position of the nodes of element k (internal units)."
 element_centre(m::AbstractDGMesh, k) = map(x -> sum(@view x[:, k]) / nnodes(m), coordinates(m))
@@ -104,9 +105,9 @@ there: a field with the nodal values u has the value φ · u at r. Newton's meth
 map of the element, in one step if it is straight.
 """
 function locate(m::AbstractDGMesh{D}, r) where {D}
-    x, ref = coordinates(m), m.ref
-    distance = [sum(abs2, element_centre(m, k) .- r) for k in 1:nelements(m)]
-    for k in partialsortperm(distance, 1:min(200, nelements(m)))
+    x, ref, K = coordinates(m), m.ref, nelements(m) ÷ ncopies(m)
+    distance = [sum(abs2, element_centre(m, k) .- r) for k in 1:K]
+    for k in partialsortperm(distance, 1:min(200, K))
         ξ = reference_centre(ref)
         φ = nodal_basis(ref, ξ)
         for _ in 1:20
@@ -201,7 +202,7 @@ struct FaceSet{I,IM,A,M,V}
 end
 
 function FaceSet(m::AbstractDGMesh, faces, T, backend; geometry = straight_face)
-    ref, Nfp = m.ref, nface_nodes(m.ref)
+    ref, Nfp, across = m.ref, nface_nodes(m.ref), exterior_nodes(m)
     frame, impedance, sJ = zeros(3, 3, length(faces)), zeros(3, length(faces)), zeros(length(faces))
     node, exterior = zeros(Int32, Nfp, length(faces)), zeros(Int32, Nfp, length(faces))
     for (j, (k, f)) in enumerate(faces)
@@ -209,7 +210,7 @@ function FaceSet(m::AbstractDGMesh, faces, T, backend; geometry = straight_face)
         frame[:, :, j] = face_frame(n)
         impedance[:, j] .= face_impedance(m, k, f)
         node[:, j] = ref.face_nodes[:, f]
-        exterior[:, j] = m.exterior[(f - 1) * Nfp + 1:f * Nfp, k]
+        exterior[:, j] = across[(f - 1) * Nfp + 1:f * Nfp, k]
     end
     return FaceSet(to_device(backend, Int32[k for (k, _) in faces]), to_device(backend, Int32[f for (_, f) in faces]),
                    to_device(backend, node), to_device(backend, exterior), to_device(backend, T.(frame)),

@@ -247,16 +247,20 @@ function total_field_elements(p::PlaneWavePulse, m::AbstractDGMesh, units)
     return [element_centre(m, k)[p.axis] > x₀ for k in 1:nelements(m)]
 end
 
-"Throw if the total field of a pulse, in the elements marked `inside`, ends within a film layer of the mesh."
-function check_films(::PlaneWavePulse, m::AbstractDGMesh, inside)
-    f = m.film
+"Throw if the total field of a source, in the elements marked `inside`, ends within a film layer of the mesh."
+function check_films(p::AbstractTerm, m::AbstractDGMesh, inside)
+    f, boundary = m.film, "the boundary of the total field of the $(term_name(p))"
     f === nothing && return nothing
-    films = films_inside(m, inside, "the boundary of the total field of the PlaneWavePulse")
+    films = films_inside(m, inside, boundary)
     any(((e, s),) -> neighbour(f, e, s) > 0, surface_edges(f, films)) && throw(ArgumentError(
-        "the boundary of the total field of the PlaneWavePulse crosses a film layer. SheetFilmGSTC cannot do that: the layer, " *
+        "$boundary crosses a film layer. SheetFilmGSTC cannot do that: the layer, " *
         "which reaches across the whole scene, must lie on one side of it"))
     return nothing
 end
+
+"Check a medium at the boundary of the total field of a source."
+check_boundary_medium(::PlaneWavePulse, m::Medium) = is_vacuum(m) || throw(ArgumentError(
+    "the boundary of the total field of the PlaneWavePulse crosses the $m; it must lie in vacuum"))
 
 """
     total_field_sides(p, m, k, inside, ctx) -> Vector{Int8}
@@ -264,21 +268,18 @@ end
 For each face of element k: +1 (−1) where the total field ends, seen from the total-field
 (scattered-field) side, and 0 elsewhere. `inside` marks the total-field elements.
 """
-function total_field_sides(p::PlaneWavePulse, m::AbstractDGMesh{D}, k, inside, ctx) where {D}
-    sides = zeros(Int8, D + 1)
+function total_field_sides(p::AbstractTerm, m::AbstractDGMesh{D}, k, inside, ctx) where {D}
+    sides, boundary = zeros(Int8, D + 1), "the boundary of the total field of the $(term_name(p))"
     for f in 1:D+1
         k2 = neighbour(m, k, f)
         k2 > 0 && inside[k] != inside[k2] || continue
         for kk in (k, k2)
-            md = m.media[m.medium[kk]]
-            is_vacuum(md) || throw(ArgumentError(
-                "the boundary of the total field of the PlaneWavePulse crosses the $md; it must lie in vacuum"))
-            m.curved_id[kk] == 0 || throw(ArgumentError(
-                "the boundary of the total field of the PlaneWavePulse touches a curved element; move it away"))
+            check_boundary_medium(p, m.media[m.medium[kk]])
+            m.curved_id[kk] == 0 || throw(ArgumentError("$boundary touches a curved element; move it away"))
         end
         for n in @view m.ref.face_nodes[:, f]
             inside_layer(ctx.model, m, map(x -> si(ctx.units, x[n, k], Length()), coordinates(m))) && throw(ArgumentError(
-                "the boundary of the total field of the PlaneWavePulse reaches into an absorbing layer; move it out"))
+                "$boundary reaches into an absorbing layer; move it out"))
         end
         sides[f] = inside[k] ? 1 : -1
     end

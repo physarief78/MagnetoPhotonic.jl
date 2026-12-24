@@ -14,6 +14,7 @@ include(joinpath(@__DIR__, "..", "toy_electron_heat.jl"))
 include(joinpath(@__DIR__, "..", "dg_meshes.jl"))
 include(joinpath(@__DIR__, "..", "dg_meshes3d.jl"))
 include(joinpath(@__DIR__, "..", "dg_models.jl"))
+include(joinpath(@__DIR__, "..", "oblique_models.jl"))
 
 "A 30 nm gold slab in a closed 3 µm box, an initial pulse, lagged electron heating and a ledger."
 function heated_line(backend)
@@ -175,6 +176,9 @@ film(backend) = (dg_film(2, backend; every = 50)[1], 27e-15)
 film_3d(backend) = (dg_film(3, backend; every = 50)[1], 27e-15)
 guide(backend) = dg_guide(2, backend; every = 50)
 guide_3d(backend) = dg_guide(3, backend; every = 50)
+# Cells with complex fields and particles in a beam, stopped while the pulse is inside.
+oblique(build, D, solver) = backend -> (first(build(D, solver, backend; every = 50)), build === lit_cell ? 42e-15 : 28e-15)
+lit = [Symbol(build, "_$(D)d_", solver) => oblique(build, D, solver) for build in (lit_cell, lit_particle) for D in (2, 3) for solver in (:yee, :dg)]
 
 "The fields of either kind of workspace, as one array."
 state(ws::MP.YeeWorkspace) = (Array(ws.E), Array(ws.H))
@@ -191,6 +195,13 @@ that starts empty is zero up to rounding, so it is compared with the stored ener
 function result_difference(r1, r2)
     d = 0.0
     for name in keys(r1), field in keys(r1[name])
+        if field in (:forward, :backward)                      # diffraction orders: one scale for the waves of both sides
+            for part in (:E, :flux)
+                x, y = (vcat(vec(r.forward[part]), vec(r.backward[part])) for r in (r1[name], r2[name]))
+                d = max(d, maximum(abs.(x .- y)) / maximum(abs, x))
+            end
+            continue
+        end
         x, y = getfield(r1[name], field), getfield(r2[name], field)
         x isa NamedTuple && ((x, y) = map(z -> reduce(vcat, map(vec, Tuple(z))), (x, y)))           # the entries of the ports
         x isa AbstractArray{<:Number} || continue
@@ -201,8 +212,9 @@ function result_difference(r1, r2)
 end
 
 @testset "CPU and CUDA agree in Float64" begin
-    for build in (heated_line, dipole_plane, sphere_cell, smoothed_cell, yee_rod, dg_square, dg_rod, dg3d_box, dg3d_sphere,
-                  cell, cavity, cell_3d, ball, film, film_3d, guide, guide_3d)
+    builds = (heated_line, dipole_plane, sphere_cell, smoothed_cell, yee_rod, dg_square, dg_rod, dg3d_box, dg3d_sphere,
+              cell, cavity, cell_3d, ball, film, film_3d, guide, guide_3d)
+    for (name, build) in [(nameof.(builds) .=> builds)...; lit]
         cpu, tstop = build(MP.KernelAbstractions.CPU())
         gpu, _ = build(CUDABackend())
         r_cpu, r_gpu = solve!(cpu; tstop), solve!(gpu; tstop)
@@ -217,8 +229,8 @@ end
             step!(gpu)
             CUDA.synchronize()
         end
-        @printf("%-13s %5d steps   E %.1e   H %.1e   monitors %.1e   %d bytes per CUDA step\n",
-                build, cpu.n, dE, dH, dR, bytes)
+        @printf("%-19s %5d steps   E %.1e   H %.1e   monitors %.1e   %d bytes per CUDA step\n",
+                name, cpu.n, dE, dH, dR, bytes)
         @test cpu.n == gpu.n - 11
         @test dE < 1e-11 && dH < 1e-11 && dR < 1e-11
     end
