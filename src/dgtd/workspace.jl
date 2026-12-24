@@ -1,8 +1,9 @@
 """
     RKStage()
 
-The phase of a [`NodalDGTD`](@ref) step: one stage of the low-storage Runge–Kutta method.
-Every term of a DG workspace runs in every stage.
+The phase of a [`NodalDGTD`](@ref) step: one stage of the low-storage Runge–Kutta method. Every
+term of a DG workspace runs in every stage, except those that wait for the end of the step
+([`runs_in_stages`](@ref)).
 """
 struct RKStage end
 
@@ -97,13 +98,14 @@ for the imaginary part, and `q` has ghost elements behind them (`dgtd/bloch.jl`)
 With [`ElementKernels`](@ref) (the CPU) the terms that act node by node (poles, absorbing
 layers, the source's faces) do not run on their own: `locals` holds their arrays, and the
 element kernels of `LinearMaxwell` apply them, so each stage reads and writes every element
-once before the fields update.
+once before the fields update. `schedule` holds the states that run in every stage, and `ends`
+those that run after the last one, with their clocks.
 
 On 3D GPUs a second field buffer `q_next` lets bulk elements fuse `q_next = q + b res` into
 the Maxwell stage kernel, swapping `(q, q_next)` after each stage so `ws.q` always holds the
 live field after any step (odd or even).
 """
-mutable struct DGWorkspace{M<:AbstractDGMesh,L,P<:PrecisionPolicy,B,A,QN,LE,St<:Tuple,Sc<:Tuple,Lo<:Tuple,Mo,C<:NamedTuple,Mod,U,G}
+mutable struct DGWorkspace{M<:AbstractDGMesh,L,P<:PrecisionPolicy,B,A,QN,LE,St<:Tuple,Sc<:Tuple,En<:Tuple,Lo<:Tuple,Mo,C<:NamedTuple,Mod,U,G}
     const model::Mod
     const mesh::M
     const units::OpticalUnits
@@ -117,6 +119,7 @@ mutable struct DGWorkspace{M<:AbstractDGMesh,L,P<:PrecisionPolicy,B,A,QN,LE,St<:
     const states::St
     const term_names::Vector{String}
     const schedule::Sc
+    const ends::En
     const locals::Lo
     const monitors::Mo
     const coupling::C
@@ -131,7 +134,7 @@ dimension(ws::DGWorkspace) = dimension(ws.mesh)
 "The workspace `ws` with its mesh replaced by `mesh` (same arrays and states)."
 with_mesh(ws::DGWorkspace, mesh) =
     DGWorkspace(ws.model, mesh, ws.units, ws.precision, ws.backend, ws.layout, ws.q, ws.q_next, ws.res,
-                ws.local_elements, ws.states, ws.term_names, ws.schedule, ws.locals, ws.monitors,
+                ws.local_elements, ws.states, ws.term_names, ws.schedule, ws.ends, ws.locals, ws.monitors,
                 ws.coupling, ws.update!, ws.ghosts, ws.n, ws.t)
 
 @kernel function rk_update!(q, @Const(res), b)
@@ -170,7 +173,8 @@ rk_method(ws::DGWorkspace) = rk_method(ws.mesh, ws.precision)
 
 Advance by one time step: the stages of the low-storage Runge–Kutta method (14 in 3D with
 Float64 fields, 5 otherwise; `rk_method`), each running the terms in execution order and
-updating the fields; then the monitors sample. Allocates nothing on the CPU.
+updating the fields; then the terms that wait for the end of the step; then the monitors sample.
+Allocates nothing on the CPU.
 """
 function step!(ws::DGWorkspace)
     ws.n == 0 && sample_all!(Tuple(ws.monitors), ws)
@@ -181,6 +185,7 @@ function step!(ws::DGWorkspace)
         run_stage!(ws.schedule, ws, info)
         finish_rk_stage!(ws, eltype(ws.q)(info.b))
     end
+    run_phase!(ws.ends, ws, EndStep(), StepInfo(ws.n, ws.t, dt))
     ws.n += 1
     ws.t = ws.n * dt
     sample_all!(Tuple(ws.monitors), ws)

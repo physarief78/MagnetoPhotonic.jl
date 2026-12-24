@@ -6,7 +6,7 @@
     Shape
 
 A region of a [`Scene`](@ref) filled with one medium: [`Slab`](@ref), [`Box`](@ref),
-[`Sphere`](@ref) or [`Cylinder`](@ref).
+[`Sphere`](@ref), [`Cylinder`](@ref) or [`Polygon`](@ref), of which [`Strip`](@ref) makes guides.
 """
 abstract type Shape end
 
@@ -126,14 +126,26 @@ function is_inside(c::Cylinder, p)
     return abs(d[c.axis]) ≤ c.height / 2 && sum(abs2(d[a]) for a in 1:3 if a != c.axis) ≤ c.radius^2
 end
 
-"Shapes whose covered fraction of a box is exact; the others are sampled."
+"""
+    is_boxlike(shape)
+    is_boxlike(shape, lo, hi)
+
+Whether all faces of the shape follow the axes, or those in the box [lo, hi] do.
+"""
 is_boxlike(::Shape) = false
 is_boxlike(::Union{Slab,Box}) = true
+is_boxlike(s::Shape, lo, hi) = is_boxlike(s)
+
+"The places along axis a, inside the box [lo, hi], where a face of a boxlike shape cuts it."
+function faces_between(s::Shape, a, lo::NTuple{N}, hi::NTuple{N}) where {N}
+    from, to = bounds(s, Val(N))
+    return [x for x in (from[a], to[a]) if lo[a] < x < hi[a]]
+end
 
 """
     coverage(shape, lo, hi; plane = false) -> fraction
 
-The fraction of the box [lo, hi] inside the shape: exact for slabs and boxes, and for
+The fraction of the box [lo, hi] inside the shape: exact for shapes with flat faces, and for
 spheres and cylinders exact when the box is fully inside or outside, otherwise sampled on
 a grid of `COVERAGE_SAMPLES` points per axis, or with `plane = true` cut off by the tangent
 plane at the surface point nearest to the centre of the box ([`plane_fraction`](@ref)),
@@ -220,7 +232,11 @@ function surface_normal(c::Cylinder, p::NTuple{3})
     ρ = sqrt(sum(abs2, r))
     radial = ρ > 0 ? r ./ ρ : ntuple(k -> k == mod1(a + 1, 3) ? 1.0 : 0.0, 3)
     along = ntuple(k -> k == a ? (p[a] ≥ c.center[a] ? 1.0 : -1.0) : 0.0, 3)
-    qr, qz = ρ - c.radius, abs(p[a] - c.center[a]) - c.height / 2
+    return rim_normal(ρ - c.radius, radial, abs(p[a] - c.center[a]) - c.height / 2, along)
+end
+
+"Distance and normal from those to the side of a prism and to its nearer end, each negative inside."
+function rim_normal(qr, radial, qz, along)
     if qr > 0 || qz > 0
         vr, vz = max(qr, 0.0), max(qz, 0.0)
         d = hypot(vr, vz)

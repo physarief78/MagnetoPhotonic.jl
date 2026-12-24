@@ -98,6 +98,23 @@ schedule leaves it out of the phases where it has none. True by default.
 runs_at(state, phase) = true
 
 """
+    runs_in_stages(term) -> Bool
+
+Whether the term takes part in the Runge–Kutta stages of a [`NodalDGTD`](@ref) step. A term that
+does not, such as slow local physics, runs there in the phase `EndStep()` once the step is done.
+True by default.
+"""
+runs_in_stages(::AbstractTerm) = true
+
+"""
+    just_updated(state, info) -> Bool
+
+Whether the term wrote its provided quantities in the phase `EndStep()` of the step `info`, for the
+terms that run after it. True by default.
+"""
+just_updated(state, info) = true
+
+"""
     clock(term)
 
 How often the term runs: `EveryStep()` or `Every(n)`.

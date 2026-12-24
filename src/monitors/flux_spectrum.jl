@@ -110,7 +110,21 @@ function field_domain(b::BalanceBox, lo, hi)
     return any(a -> !b.spans[a] && out(a), 1:3) ? :scattered : :mixed
 end
 
-"Check the declared field domain of a flux monitor against those of its surfaces."
+"""
+The same for a guided mode: the total field lies on the side of the device, and only what comes
+back crosses the window of the port behind it. There is no incident field beside the window, so
+nodes there belong to `:both`.
+"""
+function field_domain(p::ModeSource, grid::YeeGrid{N}, lo, hi) where {N}
+    (; axis, position, direction, window) = p.port
+    across = [grid.axes[t].nodes_si[[lo[t], hi[t]]] for t in 1:N if t != axis]
+    window !== nothing && any(((x, from, to),) -> x[2] ≤ from || x[1] ≥ to, zip(across, window...)) && return :both
+    g = nearest_node(grid.axes[axis], position)
+    lo[axis] ≤ g ≤ hi[axis] && return :mixed
+    return (lo[axis] > g) == (direction > 0) ? :total : :scattered
+end
+
+"Check the declared field domain of a flux monitor against those of its surfaces; `:both` fits either."
 function check_field_domain(m::FluxSpectrum, domains)
     :mixed in domains && throw(ArgumentError(
         "the FluxSpectrum at $(flux_surface(m)) touches the boundary between total and scattered field of the source; move it away"))
@@ -153,7 +167,7 @@ function validate_monitor(m::FluxSpectrum, model, grid::YeeGrid{N}) where {N}
                 "the FluxSpectrum at $(flux_surface(m)) reaches into the CPML along :$(AXIS_NAMES[a]); make it smaller"))
         end
     end
-    check_field_domain(m, [field_domain(p, grid, lo, hi) for p in model.sources if p isa Union{PlaneWavePulse,HuygensSurfaceSource}
+    check_field_domain(m, [field_domain(p, grid, lo, hi) for p in model.sources if p isa Union{PlaneWavePulse,HuygensSurfaceSource,ModeSource}
                            for (_, _, _, lo, hi) in flux_planes(m, grid)])
     return nothing
 end
@@ -334,9 +348,8 @@ function field_domain(p::Union{PlaneWavePulse,HuygensSurfaceSource}, mesh::Abstr
 end
 
 """
-The same for a guided mode: the total field lies on the side of the device, and only what comes
-back crosses the window of the port behind it. There is no incident field outside the window,
-so faces there belong to both, and do not count.
+The same for a guided mode. There is no incident field beside the window of the port, so faces there
+belong to `:both`.
 """
 function field_domain(p::ModeSource, mesh::AbstractDGMesh, faces, units)
     function side(k)
@@ -344,12 +357,11 @@ function field_domain(p::ModeSource, mesh::AbstractDGMesh, faces, units)
         in_window(p.port, x) || return :both
         return p.port.direction * (x[p.port.axis] - p.port.position) > 0 ? :total : :scattered
     end
-    domains = map(faces) do (k, f)
+    return map(faces) do (k, f)
         k2 = neighbour(mesh, k, f)
         a, b = side(k), k2 > 0 ? side(k2) : :both
         a == :both ? b : b == :both || a == b ? a : :mixed
     end
-    return filter(!=(:both), domains)
 end
 
 """

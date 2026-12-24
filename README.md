@@ -1,6 +1,6 @@
 # MagnetoPhotonic.jl
 
-> **Branch `v1-dev` through Stop 3.3.** Use one `MaxwellModel` with `YeeFDTD` on
+> **Branch `v1-dev` through Stop 4.1.** Use one `MaxwellModel` with `YeeFDTD` on
 > Cartesian grids in 1D–3D or `NodalDGTD` on supplied or generated triangles and tetrahedra.
 > Load Gmsh for [automatic DG meshing](test/gmsh/README.md). The
 > [disk example](examples/automatic_mesh.jl) builds both solvers from the same scene.
@@ -14,6 +14,13 @@
 > critical-point laws, `PlaneWavePulse`, `HuygensSurfaceSource`, `PointDipole`, `Periodic`,
 > `BlochPeriodic`, `FluxSpectrum`, `NearToFarMonitor`, `EnergyLedger` and `FieldTrace`. Use DG for
 > curved metals: a Yee grid mixes metal and vacuum in its surface cells, which then absorb too much.
+> `YeeFDTD(whole_cell_metals = true)` builds them from whole cells instead. On cells of 2 nm a gold rod
+> of radius 50 nm then absorbs 5 to 9 % too much between 600 and 800 nm, against 37 to 410 % before.
+>
+> Besides slabs, boxes, spheres and cylinders there are prisms with any straight-edged outline
+> (`Polygon`). A `Strip` is a guide along a path, and `cosine_bend` and `circular_bend` give the path of
+> a bend. See [a Y-branch](examples/y_branch.jl), whose splitting both solvers agree on to 0.002, and to
+> 0.0002 on finer meshes.
 >
 > A `HuygensSurfaceSource` brings a `PlaneWave` or a `GaussianBeam` of any direction and
 > polarization into a box, a sphere or a periodic cell. At an angle to a periodic axis the fields
@@ -45,12 +52,30 @@
 > Films a few nanometres thick need no elements across them with
 > `NodalDGTD(film = SheetFilmGSTC())`; `film = VolumetricFilm()` resolves them with flat
 > elements. `VoigtGyrotropy(magnetization = (1, 0, 0))` gives the `Drude` and `Lorentz` poles
-> with an `omega_c` their magneto-optic response, with `NodalDGTD` only. See
+> with an `omega_c` their magneto-optic response in both solvers. See
 > [the light that a magnetized film turns](examples/film_rotation.jl).
 > When reusing a mesh, match the film layers used during meshing. Keep the total-field
 > injection boundary away from those layers and all dispersive media out of the CPML.
 >
-> Waveguides have ports with `NodalDGTD`, in 2D and 3D. A `ModePort` marks a cross-section,
+> A `FourTemperatureLLB` makes such a film a magnet: the light that its poles absorb heats the
+> electrons, and the temperatures of electrons, lattice and spins drive the Landau–Lifshitz–Bloch equation
+> of the two sublattices. `VoigtGyrotropy()` then turns the light with the changing magnetization.
+> `magnetic_state(ws)` takes the magnet out of a run. It evolves on in the dark with `evolve!`, starts the
+> next run, or stands still while a probe reads it:
+>
+> ```julia
+> terms = (LinearMaxwell(), DispersivePoles(), FourTemperatureLLB(gdfeco; easy_axis = :x), VoigtGyrotropy())
+> state = magnetic_state(ws)                       # after solve!(ws)
+> evolve!(state, 20e-12)
+> probe = VoigtGyrotropy(magnetization = state)    # a term of the next model
+> ```
+>
+> The magnetic cells and the heat they receive are the same in both solvers, and none of the absorbed
+> energy gets lost between the optical mesh and the cells. See
+> [a film that a pulse switches](examples/switch_and_read.jl). The rule that switches GdFeCo is calibrated
+> to experiments; `Ferrimagnet(switching = false)` leaves it out.
+>
+> Waveguides have ports in both solvers, in 2D and 3D. A `ModePort` marks a cross-section,
 > `guided_modes` returns its modes for the full permittivity tensor of a magnetized medium,
 > `ModeSource` launches a pulse of one mode, and `SParameterMonitor` returns the scattering
 > parameters between the ports:
@@ -66,9 +91,12 @@
 >
 > A coarse mesh absorbs light too. Run the guide alone once: all the power should arrive. Over
 > 4 µm of a Si₃N₄ guide at 1.55 µm, 3.9% was lost at degree 3 with `h_max = 0.5e-6`, 0.07% at
-> degree 4 with `0.4e-6` and 0.002% at degree 5.
+> degree 4 with `0.4e-6` and 0.002% at degree 5. `GmshMesher(h_media = (nitride => 0.15e-6,))` makes the
+> elements small in the core alone. A Yee grid loses nothing, but its waves run a little slow. Use
+> `AnisotropicSubpixel()`: the index of a 0.4 × 0.4 µm² Si₃N₄ guide on glass at 800 nm is then 0.3 % too
+> high on cells of 20 nm and 0.07 % on cells of 10 nm.
 >
-> Absorbed-power coupling and damping feedback currently require Yee.
+> `DispersivePoles(damping_scale = …)` requires Yee.
 > DG absorbing layers require nondispersive material and unit κ. Both `CPML` and
 > `SphericalPML` accept a constant `alpha` in rad/s. The default `alpha = 0` keeps the
 > original equations. For example, `CPML(thickness = 0.8e-6, axes = (:x,), alpha = 3e13)`

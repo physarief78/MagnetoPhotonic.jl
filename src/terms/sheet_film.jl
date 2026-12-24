@@ -65,12 +65,14 @@ the mean across film element e, and item e + F the slope.
 - `fields.P`, `J`, `rP`, `rJ` (Nfp × 3 × poles × 2F): the poles of (E₁, E₂, E₃);
 - `film`: what the kernels read, the [`FilmMesh`](@ref) with coefficients of the media, and
   `film.layer`, the [`film_layer`](@ref);
+- `gyration`: how the poles turn ([`gyration_of`](@ref));
 - `sources`: the [`film_sources`](@ref).
 """
-struct SheetFilmState{F<:NamedTuple,G<:NamedTuple,P<:Tuple,S<:Tuple,K0,K1,K2}
+struct SheetFilmState{F<:NamedTuple,G<:NamedTuple,Y,P<:Tuple,S<:Tuple,K0,K1,K2}
     mesh::FilmMesh
     fields::F
     film::G
+    gyration::Y
     sources::P
     sizes::S                         # Val(D), Val(npad), Val(Nfp), Val(edge nodes)
     slopes!::K0
@@ -84,12 +86,6 @@ function film_column(axis, c, D)
     a = mod1(axis + mod1(c, 3) - 1, 3)
     D == 3 && return c ≤ 3 ? a : a + 3
     return c ≤ 3 ? (a ≤ 2 ? a : 0) : (a == 3 ? 3 : 0)
-end
-
-"The [`gyration_table`](@ref) of the media of the films, in their frame."
-function film_gyration(f::FilmMesh, T, ctx)
-    table = gyration_table(f.media, T, ctx.units, ctx.terms)
-    return table === nothing ? nothing : map(ω -> ntuple(c -> ω[mod1(f.axis + c - 1, 3)], 3), table)
 end
 
 """
@@ -180,18 +176,19 @@ function instantiate_term(::SheetFilmGSTC, m::AbstractDGMesh{D}, ctx) where {D}
         end
     end
     npoles, coeff = pole_table(f.media, T, ctx.units)
+    gyration = gyration_for(dg_layout(backend), gyration_of(f.media, ctx, () -> turning_rule(m, f); f.axis), 2, 3, 2)
     film = (; columns = map(c -> film_column(f.axis, c, D), TANGENTIAL),
             node = idx(node), column = idx(column), element = idx(f.element), scale = dev(scale),
             slab = dev(reduce(hcat, [[1 / d, d / 12, f.media[f.medium[e]].eps_inf] for (e, d) in enumerate(f.thickness)])),
             D = dev(f.ref.D), gradient = dev(f.gradient), edge = dev(edge), edge_nodes = idx(f.ref.edge_nodes),
             edge_lift = dev(f.ref.lift), exterior = idx(f.exterior), R = dev(f.ref.R), λ = dev(f.ref.λ), L = dev(f.ref.L),
             lift = dev(padded(ref.lift, m.npad)), medium = idx(f.medium), npoles = to_device(backend, npoles),
-            coeff = to_device(backend, coeff), gyration = to_device(backend, film_gyration(f, T, ctx)),
+            coeff = to_device(backend, coeff), gyration = kernel_gyration(gyration),
             layer = film_layer(m, ctx))
     zero_array(dims...) = device_zeros(backend, T, Nfp, dims..., 2F)
     poles() = zero_array(3, size(coeff, 1))
     fields = (; u = zero_array(6), r = zero_array(6), P = poles(), J = poles(), rP = poles(), rJ = poles())
-    return SheetFilmState(f, fields, film, film_sources(ctx), (Val(D), Val(m.npad), Val(Nfp), Val(Ne)), film_slopes!(backend),
+    return SheetFilmState(f, fields, film, gyration, film_sources(ctx), (Val(D), Val(m.npad), Val(Nfp), Val(Ne)), film_slopes!(backend),
                           film_stage!(backend, element_group(backend)), rk_update!(backend), Ref(false))
 end
 
@@ -280,19 +277,22 @@ end
         add_film_rates!(f, drives, e, F, Val(NF))
         # … and from the poles, which advance here.
         md = Int(film.medium[e])
-        for part in 0:1, p in 1:Int(film.npoles[md]), i in 1:NF
+        for part in 0:1, p in 1:Int(film.npoles[md])
             k, pole = e + part * F, film.coeff[p, md]
-            Base.Cartesian.@nexprs 3 c -> (P_c = P[i, c, p, k]; J_c = J[i, c, p, k]; rP_c = rP[i, c, p, k]; rJ_c = rJ[i, c, p, k])
-            G = turning(film.gyration, p, md, (J_1, J_2, J_3))
-            Base.Cartesian.@nexprs 3 c -> begin
-                ∂P, ∂J = pole_rates(pole, P_c, J_c, u[i, c, k])
-                rP_c = a * rP_c + dt * ∂P
-                rJ_c = a * rJ_c + dt * turned(∂J, G, c)
-                f[i, 6part + c] -= ∂P
-            end
-            Base.Cartesian.@nexprs 3 c -> begin
-                rP[i, c, p, k], rJ[i, c, p, k] = rP_c, rJ_c
-                P[i, c, p, k], J[i, c, p, k] = P_c + b * rP_c, J_c + b * rJ_c
+            gyration = for_nodes(film.gyration, p, md, k, i -> (@inbounds(J[i, 1, p, k]), @inbounds(J[i, 2, p, k]), @inbounds(J[i, 3, p, k])), Val(NF))
+            for i in 1:NF
+                Base.Cartesian.@nexprs 3 c -> (P_c = P[i, c, p, k]; J_c = J[i, c, p, k]; rP_c = rP[i, c, p, k]; rJ_c = rJ[i, c, p, k])
+                G = turning_at_node(gyration, p, md, k, (J_1, J_2, J_3))
+                Base.Cartesian.@nexprs 3 c -> begin
+                    ∂P, ∂J = pole_rates(pole, P_c, J_c, u[i, c, k])
+                    rP_c = a * rP_c + dt * ∂P
+                    rJ_c = a * rJ_c + dt * turned(∂J, G, i, c)
+                    f[i, 6part + c] -= ∂P
+                end
+                Base.Cartesian.@nexprs 3 c -> begin
+                    rP[i, c, p, k], rJ[i, c, p, k] = rP_c, rJ_c
+                    P[i, c, p, k], J[i, c, p, k] = P_c + b * rP_c, J_c + b * rJ_c
+                end
             end
         end
 
@@ -371,6 +371,7 @@ end
 # The fields advance after all film elements have read those of their neighbours.
 function run_film!(s::SheetFilmState, ws, q_next, a, b, dt, film, drives)
     set_slopes!(s, ws.q)
+    turned_currents!(s.gyration, s.fields.J, s.film.medium)
     s.stage!(ws.res, q_next, s.fields, ws.q, film, drives, a, b, dt, s.sizes...; ndrange = length(s.mesh))
     s.update!(s.fields.u, s.fields.r, b; ndrange = length(s.fields.u))
     return nothing
@@ -385,11 +386,12 @@ end
 dg_active_elements(s::SheetFilmState, K::Int) = unique(Int32.(vec(s.mesh.element)))
 supports_dg(::SheetFilmGSTC) = true
 
-"The state of the film elements of a DG workspace, or nothing."
-function film_state(ws::DGWorkspace)
-    i = findfirst(s -> s isa SheetFilmState, ws.states)
-    return i === nothing ? nothing : ws.states[i]
+"The state of the film elements among the states of a DG workspace, or nothing."
+function film_part(states)
+    i = findfirst(s -> s isa SheetFilmState, states)
+    return i === nothing ? nothing : states[i]
 end
+film_state(ws::DGWorkspace) = film_part(ws.states)
 
 "The fields that a film element holds itself, as (component, part): the mean (part 0) of all six, and the slopes (1) along the normal."
 const FILM_FIELDS = (((c, 0) for c in 1:6)..., (1, 1), (4, 1))

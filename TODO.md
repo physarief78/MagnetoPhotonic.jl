@@ -43,11 +43,12 @@ and `test/dg_safety.jl` for the package regressions.
   cost of resolved films. On CUDA, start with the kernel of the sheet: in a scene with 9,800
   film elements and 58,800 tetrahedra it takes 43.5 of the 50.4 ms per step in Float32, and
   53 ms in Float64 on a card that computes 64 times slower there. Its time goes into memory access.
+  In a guide with 460 film elements and 17,700 tetrahedra (stop 4.1) it takes 2.4 of 9.8 ms. One work item
+  per node in place of one per element should help, as it did for the volume and for the heat of a magnet.
 - [ ] Compare the rotation at 800 nm with a measurement. The tests cover the model alone.
 
 # Stop 3.2 follow-up — ports
 
-- [ ] Ports, `ModeSource` and `SParameterMonitor` on `YeeFDTD` (stop 4.1).
 - [ ] Warn if the mesh absorbs too much of a guided mode. A Si₃N₄ guide alone lost 3.9% of the
   power over 4 µm at degree 3 with `h_max = 0.5e-6`, 0.07% at degree 4 with `0.4e-6` and 0.002% at
   degree 5. The preflight knows the band of the source, the media and the size of the elements.
@@ -67,7 +68,19 @@ and `test/dg_safety.jl` for the package regressions.
   wavelength; today it takes one run per wavelength.
 - [ ] Curved faces on the surfaces of the source, `FluxSpectrum` and `NearToFarMonitor` on DG meshes. All of
   them need straight faces, so a sphere follows the facets of its mesh.
-- [ ] Guided modes in a `HuygensSurfaceSource` on a Yee grid, together with the ports of stop 4.1.
 - [ ] A corner radius for `Box`. A right-angled corner of a metal with ε between −3 and −1/3 traps light, and results
   converge very slowly with the mesh. Two crossed boxes with a disc in each corner converge, but their mesh has thin
   triangles where the shapes touch and takes 25 times the time steps of the sharp box.
+
+# Stop 4.1 follow-up — magnets, polygons and guides
+
+- [ ] The noise of the `FourTemperatureLLB`, taken from v0.3.0, follows the fluctuation–dissipation relation only
+  roughly: at 300 K the transverse variance is about 1.2 times that of equilibrium. Stop 4.2 needs the exact form.
+- [ ] Memory on a GPU. A magnetization that varies keeps the turned currents of all dispersive elements, also of metals
+  without a magnetization. A scene with much gold and a small magnet could store them for the magnet alone.
+- [ ] Heat flow between the magnetic cells, and exchange between their magnetizations. Each cell stands alone today.
+- [ ] Cheaper absorbing layers for DG. They set the time step in many scenes, because (σ + α) Δt has a limit of its own:
+  24 as in a Si₃N₄ guide with a magnet, where the waves allow 34 as. An exact integration of the damping would lift that.
+  The automatic mesh also refines the layers in all directions. In that guide it makes 100,000 tetrahedra,
+  and 11,000 with `refine_pml = false`. Flat elements that are thin across the layer alone would do.
+- [ ] Ready-made media of v0.3.0 (Si₃N₄, SiO₂ and GdFeCo at 532 and 800 nm), and a monitor for Kerr and Faraday angles.

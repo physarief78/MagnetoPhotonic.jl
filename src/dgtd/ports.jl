@@ -1,5 +1,4 @@
-# Ports: the planes where a ModeSource launches a guided mode and an SParameterMonitor
-# measures the modes that arrive.
+# Ports on a DG mesh (ports/guided_modes.jl).
 #
 # A port is a set of element faces in one plane. Where a film of `SheetFilmGSTC` crosses the
 # plane, the mesh has a gap, and edges of film elements close it. The modes are computed with
@@ -8,58 +7,11 @@
 # more items of the port, next to its faces.
 
 """
-    ModePort(; position, axis = :x, direction = 1, modes = 1, window = nothing, index = nothing)
-
-The cross-section of a waveguide in the plane `axis` = `position` (m), for a
-[`ModeSource`](@ref) and an [`SParameterMonitor`](@ref). Both use the guided modes of the
-materials the plane cuts, with the full permittivity tensor of a magnetized medium, so modes
-that run in opposite directions may differ.
-
-- `direction`: +1 if the device lies on the side of larger coordinates, −1 if it lies on the
-  other side. A mode enters the device along `direction` and leaves it the other way.
-- `modes`: how many modes to use, those whose effective index is closest to `index`. The
-  default `index` is the largest refractive index of a transparent medium in the port, which
-  puts the fundamental mode first.
-- `window = (from, to)`: the part of the plane that belongs to the port, two opposite corners
-  with one coordinate (m) for each axis across the guide, numbers in 2D. By default the port
-  reaches across the scene, up to the absorbing layers.
-
-The guide must go on unchanged on both sides of the port. A thin film along the guide may
-cross the port, as a [`SheetFilmGSTC`](@ref) too. The port ends at a conductor, at a periodic
-axis or, elsewhere, where the field is taken as zero: leave enough room for the mode to decay.
-[`GmshMesher`](@ref) places element faces in the plane; a mesh of your own must have them
-there. [`guided_modes`](@ref) returns the modes.
-"""
-struct ModePort
-    position::Float64
-    axis::Int
-    direction::Int
-    modes::Int
-    window::Union{Nothing,NTuple{2,Vector{Float64}}}
-    index::Union{Nothing,Float64}
-end
-
-function ModePort(; position, axis::Symbol = :x, direction = 1, modes = 1, window = nothing, index = nothing)
-    direction in (1, -1) || throw(ArgumentError("the direction of a ModePort is +1 or -1; got $direction"))
-    modes ≥ 1 || throw(ArgumentError("a ModePort needs at least one mode; got $modes"))
-    index === nothing || index > 0 || throw(ArgumentError("the index of a ModePort must be positive; got $index"))
-    corner(v) = v isa Tuple || v isa AbstractVector ? Float64[to_si(x, Length()) for x in v] : [to_si(v, Length())]
-    w = window === nothing ? nothing : (corner(window[1]), corner(window[2]))
-    w === nothing || length(w[1]) == length(w[2]) && all(w[1] .< w[2]) ||
-        throw(ArgumentError("the window of a ModePort is (from, to) with from < to along each axis across the guide"))
-    return ModePort(to_si(position, Length()), axis_index(axis), Int(direction), Int(modes), w, index)
-end
-
-Base.:(==)(a::ModePort, b::ModePort) = all(f -> getfield(a, f) == getfield(b, f), fieldnames(ModePort))
-Base.hash(p::ModePort, h::UInt) = foldr(hash, ntuple(f -> getfield(p, f), Val(fieldcount(ModePort))); init = hash(ModePort, h))
-Base.show(io::IO, p::ModePort) = print(io, "ModePort at $(AXIS_NAMES[p.axis]) = $(format_length(p.position))")
-
-"""
     PortFilm
 
 The film elements that a port cuts: an edge of each lies in its plane.
 
-- `edges`, `inner`, `order`: as `faces`, `inner` and `order` of the [`PortSection`](@ref), for
+- `edges`, `inner`, `order`: as `faces`, `inner` and `order` of the [`DGPortSection`](@ref), for
   the pairs (film element, edge);
 - `mean`, `slope`, `moment`: the fields at the nodes of such an edge from those at the nodes
   of the elements that resolve the film in the cross-section (Ne × nodes of one strip). A film
@@ -78,7 +30,7 @@ struct PortFilm
 end
 
 """
-    PortSection
+    DGPortSection
 
 A port on a DG mesh. Its items are its faces, then the mean and then the slope of the fields
 in each film edge.
@@ -91,7 +43,7 @@ in each film edge.
 - `position`: of the nodes of the faces, along the axes across the guide (nodes × axes × faces);
 - `section`: the [`CrossSection`](@ref) in which the modes are computed, with the `media`.
 """
-struct PortSection
+struct DGPortSection <: PortSection
     port::ModePort
     faces::Vector{NTuple{2,Int}}
     inner::Vector{NTuple{2,Int}}
@@ -109,10 +61,10 @@ end
 face_coordinates(ref::ReferenceTriangle, f) = (t = lobatto_points(ref.N); [(1 .- t) ./ 2 (1 .+ t) ./ 2])
 face_coordinates(ref::ReferenceTetrahedron, f) = ref.L[ref.face_nodes[:, f], collect(TET_FACES[f])]
 
-function PortSection(port::ModePort, m::AbstractDGMesh{D}, ctx) where {D}
+function DGPortSection(port::ModePort, m::AbstractDGMesh{D}, ctx) where {D}
     (; units, model) = ctx
     a, size, across = port.axis, model.scene.size, [t for t in 1:D if t != port.axis]
-    check_port(port, model, m)
+    check_port(port, model, m, m.periodic)
     faces, inner = port_faces(port, m, model, units)
     # All faces get the corners in the order of the first one, so that they share the basis.
     λ = face_coordinates(m.ref, 1)
@@ -136,19 +88,8 @@ function PortSection(port::ModePort, m::AbstractDGMesh{D}, ctx) where {D}
     L = Tuple(internal(units, size[t], Length()) for t in across)
     section = CrossSection(a, D, positions, medium, λ, L, Tuple(m.periodic[t] for t in across),
                            [conducting_ends(m, t) for t in across]; degree = m.ref.N + 1)
-    return PortSection(port, faces, inner, matching_nodes(m, faces, inner), film, mass, stack(positions[1:length(faces)]), section,
-                       media, something(magnetization(all_terms(model)), (0.0, 0.0, 0.0)), units)
-end
-
-function check_port(port::ModePort, model, m::AbstractDGMesh{D}) where {D}
-    a, x₀ = port.axis, port.position
-    a ≤ D || throw(ArgumentError("a ModePort along :$(AXIS_NAMES[a]) needs a scene with that axis"))
-    m.periodic[a] && throw(ArgumentError("the $port lies on a periodic axis; end the guide with a CPML"))
-    0 < x₀ < model.scene.size[a] || throw(ArgumentError("the $port must lie inside the scene"))
-    inside_cpml(model, m, a, x₀) && throw(ArgumentError("the $port lies inside a CPML layer; move it out"))
-    port.window === nothing || length(port.window[1]) == D - 1 || throw(ArgumentError(
-        "the window of a ModePort in a $(D)D scene needs $(D - 1) coordinate$(D == 2 ? "" : "s") at each corner"))
-    return nothing
+    return DGPortSection(port, faces, inner, matching_nodes(m, faces, inner), film, mass, stack(positions[1:length(faces)]), section,
+                       media, port_magnetization(model, media[unique(medium)], port), units)
 end
 
 layer_message(port) = "the $port touches an absorbing layer: keep it at least one element away from a layer across the guide, " *
@@ -280,7 +221,7 @@ function strip_projection(places, λ)
 end
 
 "A field at the nodes of the elements of the cross-section (nodes × 3 × elements), on the items of the port."
-function on_items(s::PortSection, X)
+function on_items(s::DGPortSection, X)
     film = s.film
     film === nothing && return X
     n, m, strips = length(s.faces), length(film.edges), length(s.section.across)
@@ -329,59 +270,26 @@ function port_face_mass(m::AbstractDGMesh{D}, k, f) where {D}
     return m.ref.Vf' * Diagonal(face_weights(m.ref) .* sJ) * m.ref.Vf
 end
 
+used_media(s::DGPortSection) = unique(s.section.medium)
+
+reaction(s::DGPortSection, mode, dual; kwargs...) = reaction(mode[2], mode[3], dual[2], dual[3], s.port.axis, s.mass; kwargs...)
+amplitude(s::DGPortSection, m::GuidedMode, E, H) = reaction(E, H, m.E′, m.H′, s.port.axis, s.mass)
+overlap(s::DGPortSection, m::GuidedMode, x::GuidedMode) = amplitude(s, m, x.E, x.H)
+mode_power(s::DGPortSection, m::GuidedMode, ω) = real(reaction(m.E, zero(m.H), zero(m.E), conj.(m.H), s.port.axis, s.mass)) / 2
+
+port_area(s::DGPortSection) = sum(sum, s.mass)
+
 "The permittivity tensor of each medium at the frequency ω (internal units)."
-function port_permittivity(s::PortSection, ω)
+function port_permittivity(s::DGPortSection, ω)
     ω_si = ω * unit_scale(s.units, Rate())
     return [permittivity(md, ω_si, s.magnetization) for md in s.media]
 end
 
-"The largest refractive index of the transparent media (Re ε > 0, loss tangent below 0.1) in a port."
-function core_index(s::PortSection, ε)
-    transparent = [real(e[1, 1]) for e in ε[unique(s.section.medium)] if real(e[1, 1]) > 0 && abs(imag(e[1, 1])) < 0.1 * real(e[1, 1])]
-    isempty(transparent) && throw(ArgumentError("no medium in the $(s.port) is transparent: give it an `index` close to that of the mode"))
-    return sqrt(maximum(transparent))
-end
-
-"""
-    GuidedMode
-
-A mode of a port at one frequency: β (internal units), its fields E and H and those of its
-dual, E′ and H′, on the items of the port (nodes × 3 × items). ½ Re ∫ (E × H*) · â dA = ±1,
-and ∫ (E × H′ − E′ × H) · â dA is 1 for the mode itself and 0 for the others.
-"""
-struct GuidedMode
-    β::ComplexF64
-    E::Array{ComplexF64,3}
-    H::Array{ComplexF64,3}
-    E′::Array{ComplexF64,3}
-    H′::Array{ComplexF64,3}
-end
-
-"The mode times c: its dual, which measures it, gets the factor 1/c."
-scaled(m::GuidedMode, c) = GuidedMode(m.β, c .* m.E, c .* m.H, m.E′ ./ c, m.H′ ./ c)
-
-"Whether the modes of a port that run in opposite directions are mirror images, as they are without magnetization."
-is_reciprocal(s::PortSection) = all(iszero, s.magnetization) || !any(i -> is_gyrotropic(s.media[i]), unique(s.section.medium))
-
-"The mirror image of E times c across a plane normal to `axis`. That of H, an axial vector, is `mirrored(H, axis, -1)`."
-mirrored(E, axis, c = 1) = (F = c .* E; F[:, axis, :] .*= -1; F)
-mirrored(m::GuidedMode, axis) = GuidedMode(-m.β, mirrored(m.E, axis), mirrored(m.H, axis, -1), mirrored(m.E′, axis, -1), mirrored(m.H′, axis))
-
-"The amplitude of a mode in the fields E, H on the items of its port."
-amplitude(s::PortSection, m::GuidedMode, E, H) = reaction(E, H, m.E′, m.H′, s.port.axis, s.mass)
-
-"""
-    guided_modes(s::PortSection, ω, direction; count, near = nothing) -> Vector{GuidedMode}
-
-The `count` modes of a port that run along ±`axis` for `direction` = ±1, at the frequency ω
-(internal units), in the order of the distance of β from the target: the core index of the
-port, or `near`.
-"""
-function guided_modes(s::PortSection, ω, direction; count, near = nothing)
-    cs, ε = s.section, port_permittivity(s, ω)
-    used = unique(cs.medium)
+function mode_solutions(s::DGPortSection, ω, direction, near)
+    cs, ε, used = s.section, port_permittivity(s, ω), used_media(s)
     η = [i in used ? inv(ε[i]) : zero(ε[i]) for i in eachindex(ε)]
-    index = s.port.index === nothing ? core_index(s, ε) : s.port.index
+    index = s.port.index
+    index === nothing && (index = core_index(s.port, [ε[i][1, 1] for i in used]))
     # A little beyond the target, where the matrix is regular even if the target is the β of a mode, as in an empty guide.
     σ = (1 + 1e-3) * (near === nothing ? direction * ω * index : near)
     # The solutions H = ∇φ lie at half the lowest index of a dielectric or below, away from the guided modes.
@@ -405,173 +313,41 @@ function guided_modes(s::PortSection, ω, direction; count, near = nothing)
         end
         return list
     end
-    wanted = count + 2
-    while true
-        wanted = min(wanted, length(free))
+    function both(wanted)
         modes = solutions(x -> Q₀ \ x, Q₁, A₂, η, 1, wanted)
         duals = is_reciprocal(s) ? [(β, mirrored(E, s.port.axis), mirrored(H, s.port.axis, -1), e) for (β, E, H, e) in modes] :
                 solutions(x -> transpose(Q₀) \ x, Q₁ᵀ, A₂ᵀ, ηᵀ, -1, wanted)
-        if min(length(modes), length(duals)) > count
-            found = paired(s, modes, duals)
-            length(found) ≥ count && return [normalized(s, m) for m in found[1:count]]
-        end
-        wanted == length(free) && throw(ArgumentError("the $(s.port) has fewer than $count modes"))
-        wanted *= 2
+        return modes, duals
     end
+    return both, length(free)
 end
 
-"""
-    paired(s, modes, duals) -> Vector{GuidedMode}
-
-Give each mode the dual that sees only it. Degenerate modes are first combined so that each
-has its electric field along one axis as far as possible, the first across axis first.
-
-Modes count as degenerate if the mesh cannot tell them apart. The energy of ∇ · H, over that of
-ω²|H|², is zero in an exact mode and falls with the error of the mesh: in round and square
-guides it was 4 to 40 times the fraction by which the mesh split β of the two polarizations.
-"""
-function paired(s::PortSection, modes, duals)
-    (; port, mass) = s
-    found = 1:min(length(modes), length(duals))
-    table(; pairs...) = [reaction(modes[j][2], modes[j][3], duals[i][2], duals[i][3], port.axis, mass; pairs...) for i in found, j in found]
-    N = table()
-    # The last solutions may be half of a degenerate pair, whose dual is missing.
-    regular(n) = n == 1 || cond(N[1:n, 1:n] ./ maximum(abs, N[1:n, 1:n]; dims = 2)) < 1e8
-    degenerate(a, b) = abs(b[1] - a[1]) < max(a[4], b[4], 1e-7) * abs(a[1])
-    n = something(findlast(regular, found))
-    V = Matrix{ComplexF64}(I, n, n)
-    i = 1
-    while i ≤ n
-        j = i
-        while j < n && degenerate(modes[i], modes[j+1])
-            j += 1
-        end
-        if j > i
-            # The part of the reaction from E along the first axis across: 1 or 0 for a polarized mode.
-            T = table(pairs = (port.axis == 2 ? (2, 1, -1) : (1, 2, 1),))
-            F = eigen(N[i:j, i:j] \ T[i:j, i:j])
-            V[i:j, i:j] = F.vectors[:, sortperm(F.values; by = real, rev = true)]
-        end
-        i = j + 1
-    end
-    W, V⁻¹ = inv(N[1:n, 1:n] * V), inv(V)
-    β(j) = sum(V⁻¹[j, k] * modes[k][1] * V[k, j] for k in 1:n)
-    combine(list, part, c) = sum(c[k] .* list[k][part] for k in 1:n)
-    return [GuidedMode(β(j), combine(modes, 2, V[:, j]), combine(modes, 3, V[:, j]), combine(duals, 2, W[j, :]), combine(duals, 3, W[j, :]))
-            for j in 1:n]
-end
-
-"""
-    normalized(s, m) -> GuidedMode
-
-The mode with ½ |Re ∫ (E × H*) · â dA| = 1 and a fixed phase: at the point where E across the
-guide is largest, its largest component is real and positive.
-"""
-function normalized(s::PortSection, m::GuidedMode)
-    a, across = s.port.axis, s.section.across
-    power = real(reaction(m.E, zero(m.H), zero(m.E), conj.(m.H), a, s.mass)) / 2
-    m = scaled(m, 1 / sqrt(abs(power)))
-    E = [m.E[l, t, e] for l in axes(m.E, 1), e in eachindex(s.faces), t in across]
+function peak_value(s::DGPortSection, m::GuidedMode)
+    E = [m.E[l, t, e] for l in axes(m.E, 1), e in eachindex(s.faces), t in s.section.across]
     strength = dropdims(maximum(abs, E; dims = 3); dims = 3)
     # Of several points with the same field, take the first one along the axes across.
     peak = argmin(I -> node_position(s, I), findall(>(0.999 * maximum(strength)), strength))
-    v = E[peak, argmax(abs.(E[peak, :]))]
-    return scaled(m, abs(v) / v)
-end
-
-"Warn if a mode has not decayed where its port ends away from a conductor."
-function warn_unconfined(s::PortSection, m::GuidedMode)
-    cs = s.section
-    strength(l, e) = norm(view(m.E, l, :, e))
-    at_end = maximum((strength(l, e) for e in eachindex(s.faces) for (l, n) in cs.element.corners if cs.node[n, e] in cs.open); init = 0.0)
-    part = at_end / maximum(strength(l, e) for l in axes(m.E, 1), e in eachindex(s.faces))
-    part > 0.01 && @warn "The mode at the $(s.port) still has $(round(100part; sigdigits = 2)) % of its largest field where the port ends. " *
-                         "Give it more room: a wider scene or window."
-    return nothing
+    return E[peak, argmax(abs.(E[peak, :]))]
 end
 
 "The place of node l of face e across the guide, on a coarse grid that hides rounding errors."
-function node_position(s::PortSection, I)
+function node_position(s::DGPortSection, I)
     (l, e) = Tuple(I)
     return Tuple(round.(s.position[l, :, e]; digits = 6))
 end
 
-"""
-    ModeBand
-
-Modes of a port along one direction at a few frequencies, as polynomials of ω between them.
-`modes[k][m]` is mode m at the frequency `ω[k]`; its phase follows that at the middle one.
-"""
-struct ModeBand
-    ω::Vector{Float64}
-    modes::Vector{Vector{GuidedMode}}
+function edge_part(s::DGPortSection, m::GuidedMode)
+    cs = s.section
+    strength(l, e) = norm(view(m.E, l, :, e))
+    at_end = maximum((strength(l, e) for e in eachindex(s.faces) for (l, n) in cs.element.corners if cs.node[n, e] in cs.open); init = 0.0)
+    return at_end / maximum(strength(l, e) for l in axes(m.E, 1), e in eachindex(s.faces))
 end
 
-"The frequencies of a band: those of the list if there are at most `n`, or n Chebyshev points over it."
-function band_frequencies(ω, n)
-    list = sort!(unique(collect(Float64, ω)))
-    length(list) ≤ n && return list
-    lo, hi = extrema(list)
-    return [(lo + hi) / 2 - (hi - lo) / 2 * cos((2k - 1) * π / (2n)) for k in 1:n]
-end
-
-function ModeBand(s::PortSection, ω, direction)
-    middle, count = cld(length(ω), 2), s.port.modes
-    modes = Vector{Vector{GuidedMode}}(undef, length(ω))
-    modes[middle] = guided_modes(s, ω[middle], direction; count)
-    for (range, step) in ((middle+1:length(ω), -1), (middle-1:-1:1, 1)), k in range
-        last = modes[k + step]
-        modes[k] = [followed(s, m, ω[k], ω[k] / ω[k + step], direction) for m in last]
-    end
-    return ModeBand(ω, modes)
-end
-
-"The band of the modes that run the other way, against those of `band` along `direction`."
-reversed(s::PortSection, band::ModeBand, direction) =
-    is_reciprocal(s) ? ModeBand(band.ω, [map(m -> mirrored(m, s.port.axis), modes) for modes in band.modes]) : ModeBand(s, band.ω, -direction)
-
-"The mode at the frequency ω that continues the mode `m` of a frequency nearby, with the same phase."
-function followed(s::PortSection, m::GuidedMode, ω, ratio, direction)
-    found = guided_modes(s, ω, direction; count = s.port.modes + 1, near = m.β * ratio)
-    c = [amplitude(s, m, x.E, x.H) for x in found]
-    best = argmax(abs.(c))
-    return scaled(found[best], abs(c[best]) / c[best])
-end
-
-"Mode m of a band at the frequency ω."
-function (b::ModeBand)(m, ω)
-    w = [prod((ω - b.ω[j]) / (b.ω[k] - b.ω[j]) for j in eachindex(b.ω) if j != k; init = 1.0) for k in eachindex(b.ω)]
-    mix(f) = sum(w[k] .* getfield(b.modes[k][m], f) for k in eachindex(w))
-    return GuidedMode(mix(:β), mix(:E), mix(:H), mix(:E′), mix(:H′))
-end
-
-"All ports of the sources and monitors of a model."
-mode_ports(model) = [(p.port for p in model.sources if p isa ModeSource)...;
-                     (port for m in model.monitors if m isa SParameterMonitor for port in m.ports)...]
-
-guided_modes(::YeeWorkspace, ::ModePort; kwargs...) = throw(ArgumentError("YeeFDTD does not compute guided modes yet; use NodalDGTD"))
-
-"""
-    guided_modes(ws, port; wavelength, direction = port.direction) -> Vector
-
-The modes of a [`ModePort`](@ref) at one `wavelength` (m), for a workspace of
-[`NodalDGTD`](@ref): `port.modes` of them, that run along +`axis` or −`axis` for `direction` = ±1.
-Each is a NamedTuple with
-
-- `index`: the effective index, n = `direction` β c₀/ω for fields ∝ e^{i(βx − ωt)}. Im n > 0 if the
-  mode decays along its way;
-- `E` (V/m) and `H` (A/m): its complex fields at the nodes of the port, nodes × 3 × faces, for a
-  power of 1 W (in 2D 1 W/m). Where E across the guide is largest, its largest component is
-  real and positive;
-- `position` (m): of these nodes, nodes × axes of the scene × faces.
-"""
-function guided_modes(ws::DGWorkspace, port::ModePort; wavelength, direction = port.direction)
-    direction in (1, -1) || throw(ArgumentError("the direction of a mode is +1 or -1; got $direction"))
+function port_modes(ws::DGWorkspace, port::ModePort, λ, direction)
     (; units, mesh) = ws
-    s = PortSection(port, mesh, (; units, ws.model))
-    ω, n, D = 2π / internal(units, to_si(wavelength, Length()), Length()), length(s.faces), dimension(mesh)
-    power = unit_scale(units, ElectricField()) * unit_scale(units, MagneticField()) * unit_scale(units, Length())^(D - 1)
-    scale_E, scale_H = (unit_scale(units, x()) / sqrt(power) for x in (ElectricField, MagneticField))
+    s = DGPortSection(port, mesh, (; units, ws.model))
+    ω, n = 2π / internal(units, λ, Length()), length(s.faces)
+    scale_E, scale_H = mode_units(units, dimension(mesh))
     position = stack([si(units, c[i, k], Length()) for i in mesh.ref.face_nodes[:, f], c in coordinates(mesh)] for (k, f) in s.faces)
     return map(guided_modes(s, ω, direction; count = port.modes)) do m
         warn_unconfined(s, m)

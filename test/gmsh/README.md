@@ -17,7 +17,8 @@ ws = discretize(model, NodalDGTD(degree = 3))
 
 To control sizing, pass `mesh = GmshMesher(h_max = 0.15e-6, curvature_grading = 64)`
 to `NodalDGTD`. The default maximum target is one eighth of the shortest scene
-side. The minimum target defaults to zero. Curvature grading requests elements
+side. `h_media = (guide => 0.05e-6,)` gives the elements of single media a size of
+their own, from which the target grows with the distance as it does from a curve. The minimum target defaults to zero. Curvature grading requests elements
 per full circle where a disk, sphere or cylinder side meets another medium.
 From there the target grows by `growth` (0.3 by default) per unit distance, up to
 the maximum. The default is 64 elements per circle in 2D and 48 in 3D, where finer
@@ -29,8 +30,8 @@ A target size is approximate.
 ## Geometry and units
 
 The OpenCASCADE model uses normalized lengths. The package accepts and returns
-SI coordinates. It fragments slabs, boxes, disks, spheres and axis-aligned
-cylinders together. Later shapes take precedence. A plane wave's total-field box
+SI coordinates. It fragments slabs, boxes, disks, spheres, axis-aligned
+cylinders and prisms (`Polygon` and `Strip`) together. Later shapes take precedence. A plane wave's total-field box
 or sphere creates a conformal cut, and so does the plane where a wave without a
 box enters. The surfaces of a `FluxSpectrum` (a plane, box or sphere) and the box
 or sphere of an `EnergyLedger` are cut in the same way, under the facet names

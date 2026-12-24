@@ -33,8 +33,6 @@ function SParameterMonitor(ports::NamedTuple; wavelengths)
     return SParameterMonitor(ports, [to_si(λ, Length()) for λ in wavelengths])
 end
 
-validate_monitor(::SParameterMonitor, model, ::YeeGrid) = throw(ArgumentError("YeeFDTD does not take an SParameterMonitor yet; use NodalDGTD"))
-
 "The source that drives one of the ports of the monitor."
 function driving_source(m::SParameterMonitor, model)
     sources = [s for s in model.sources if s isa ModeSource && any(==(s.port), m.ports)]
@@ -43,7 +41,7 @@ function driving_source(m::SParameterMonitor, model)
     return only(sources)
 end
 
-function validate_monitor(m::SParameterMonitor, model, ::AbstractDGMesh)
+function validate_monitor(m::SParameterMonitor, model, grid)
     lo, hi = source_band(driving_source(m, model))
     all(λ -> lo ≤ λ ≤ hi, m.wavelengths) || @warn "The SParameterMonitor has wavelengths outside $(format_length(lo)) to $(format_length(hi)), " *
         "where the pulse of the ModeSource is almost zero. The S-parameters there are not reliable: use a shorter pulse or fewer wavelengths."
@@ -53,15 +51,127 @@ end
 "How many frequencies an SParameterMonitor computes the modes at: those between follow by interpolation."
 const MONITOR_FREQUENCIES = 9
 
+"The state of the source that drives the ports, and the number of its port among them."
+function driving_state(m::SParameterMonitor, ctx)
+    source = driving_source(m, ctx.model)
+    state = only(s for s in ctx.states if s isa Union{ModeSourceDGState,ModeSourceYeeState} && s.section.port == source.port && s.mode == source.mode)
+    return state, something(findfirst(==(source.port), Tuple(m.ports)))
+end
+
+"The modes into and out of the device at a port, over the frequencies ω."
+function port_bands(s::PortSection, ω)
+    into = ModeBand(s, band_frequencies(ω, MONITOR_FREQUENCIES), s.port.direction)
+    return into, reversed(s, into, s.port.direction)
+end
+
+"""
+    scattering_table(fields, ports, ω, a, units)
+
+The result of an [`SParameterMonitor`](@ref). Each of the `ports` has a `section` and the modes `into` and `out`
+of the device, `fields(p)` gives the spectra of E and H outside port p (points × 3 × items × frequencies),
+and `a` is the amplitude of the mode that enters at each frequency ω.
+"""
+function scattering_table(fields, ports, ω, a, units)
+    each = map(ports) do p
+        (; port) = p.section
+        E, H = fields(p)
+        S, index_in, index_out = (zeros(ComplexF64, length(ω), port.modes) for _ in 1:3)
+        for w in eachindex(ω), mode in 1:port.modes
+            enter, leave = p.into(mode, ω[w]), p.out(mode, ω[w])
+            S[w, mode] = amplitude(p.section, leave, view(E, :, :, :, w), view(H, :, :, :, w)) / a[w]
+            index_in[w, mode], index_out[w, mode] = port.direction * enter.β / ω[w], -port.direction * leave.β / ω[w]
+        end
+        map(x -> port.modes == 1 ? vec(x) : x, (; S, index_in, index_out))
+    end
+    return (; wavelength = [si(units, 2π / x, Length()) for x in ω], S = map(x -> x.S, each),
+            index_in = map(x -> x.index_in, each), index_out = map(x -> x.index_out, each))
+end
+
+# ---------------------------------------------------------------------------------------
+# Yee grid: running DFTs of the fields in the half cell outside each port, where a mode has the amplitude that
+# `amplitude(s, m, E, H)` finds with E at the nodes behind the plane of the port and H at the half nodes between.
+
+"One port of an `SParameterMonitor` on a Yee grid: its modes, and the DFTs of the components across the guide."
+struct PortPlane{C}
+    section::YeePortSection
+    into::ModeBand
+    out::ModeBand
+    E::C                         # frequencies × nodes of the port × the two axes across
+    H::C
+end
+
+struct SParameterYeeState{V,P<:NamedTuple,K}
+    ω::V
+    ω_host::Vector{Float64}
+    a::Vector{ComplexF64}        # the amplitude of the mode that enters
+    ports::P
+    accumulate!::K
+end
+
+function instantiate_monitor(m::SParameterMonitor, grid::YeeGrid, ctx)
+    Tacc, backend = accum_type(ctx.precision), ctx.backend
+    ω = [2π / internal(ctx.units, λ, Length()) for λ in m.wavelengths]
+    source, driven = driving_state(m, ctx)
+    dft(s) = device_zeros(backend, Complex{Tacc}, length(ω), length.(s.range)..., 2)
+    known = Tuple{YeePortSection,NTuple{2,ModeBand}}[]                         # ports of the same guide share its modes
+    ports = map(m.ports) do port
+        s = port == source.section.port ? source.section : YeePortSection(port, grid, ctx)
+        k = findfirst(((other, _),) -> same_guide(s, other, first(ω)), known)
+        k === nothing && push!(known, (s, port_bands(s, ω)))
+        (other, bands) = known[something(k, length(known))]
+        PortPlane(s, (port.direction == other.port.direction ? bands : reverse(bands))..., dft(s), dft(s))
+    end
+    # The pulse A/√2π ∫ dx e^{−x²/2} c(x) cos(ω(t − t₀)) with x = (ω − ω₀) σ has the DFT below times c.
+    (; A, ω₀, σ, t₀) = source.pulse
+    a = map(ω) do w
+        A / 2 * sqrt(2π) * σ * exp(-((w - ω₀) * σ)^2 / 2) * cis(w * t₀) * overlap(source.section, ports[driven].into(source.mode, w), source.band(source.mode, w))
+    end
+    return SParameterYeeState(to_device(backend, Tacc.(ω)), ω, a, ports, port_dft!(backend))
+end
+
+@kernel function port_dft!(Ẽ, H̃, @Const(ω), @Const(E), @Const(H), a, across, i, i½, offset, t, dt)
+    f, u, v, c = @index(Global, NTuple)
+    J = (u + offset[1], v + offset[2])
+    @inbounds begin
+        Ẽ[f, u, v, c] += E[place(a, i, J...)..., across[c]] * cis(ω[f] * t) * dt
+        H̃[f, u, v, c] += H[place(a, i½, J...)..., across[c]] * cis(ω[f] * (t - dt / 2)) * dt
+    end
+end
+
+function sample!(s::SParameterYeeState, ws)
+    foreach(s.ports) do p
+        (; port, node, across, range) = p.section
+        behind = node - port.direction
+        s.accumulate!(p.E, p.H, s.ω, ws.E, ws.H, port.axis, across, behind, min(node, behind), first.(range) .- 1, ws.t, ws.grid.dt; ndrange = size(p.E))
+    end
+    return nothing
+end
+
+function result(s::SParameterYeeState, ws::YeeWorkspace)
+    return scattering_table(s.ports, s.ω_host, s.a, ws.units) do p
+        N, nω = size(p.section.area, 1), length(s.ω_host)
+        map((p.E, p.H)) do dft
+            F, values = zeros(ComplexF64, N, 3, 1, nω), reshape(Array(dft), nω, N, 2)
+            for (c, t) in enumerate(p.section.across), w in 1:nω
+                F[:, t, 1, w] = view(values, w, :, c)
+            end
+            F
+        end
+    end
+end
+
+# ---------------------------------------------------------------------------------------
+# Nodal DGTD: running DFTs of the flux values of E and H on the faces of the ports.
+
 """
     PortModes
 
-One port of an `SParameterMonitor`: its modes into and out of the device, the `surfaces` with
+One port of an `SParameterMonitor` on a DG mesh: its modes into and out of the device, the `surfaces` with
 the running DFTs of the fields on its faces and film edges, and for each item of the port the
 `frame` (normal and tangents, along the axes of the scene) and the `impedance` of the upwind flux.
 """
 struct PortModes{S<:Tuple}
-    section::PortSection
+    section::DGPortSection
     into::ModeBand
     out::ModeBand
     surfaces::S
@@ -81,24 +191,20 @@ end
 
 function instantiate_monitor(m::SParameterMonitor, mesh::AbstractDGMesh, ctx)
     Tacc, backend = accum_type(ctx.precision), ctx.backend
-    source = driving_source(m, ctx.model)
-    state = only(s for s in ctx.states if s isa ModeSourceDGState && s.section.port == source.port && s.mode == source.mode)
+    source, driven = driving_state(m, ctx)
     ω = [2π / internal(ctx.units, λ, Length()) for λ in m.wavelengths]
-    nodes = band_frequencies(ω, MONITOR_FREQUENCIES)
     ports = map(m.ports) do port
-        section = port == source.port ? state.section : PortSection(port, mesh, ctx)
-        into = ModeBand(section, nodes, port.direction)
-        PortModes(section, into, reversed(section, into, port.direction), port_surfaces(section, mesh, length(ω), ctx)...)
+        section = port == source.section.port ? source.section : DGPortSection(port, mesh, ctx)
+        PortModes(section, port_bands(section, ω)..., port_surfaces(section, mesh, length(ω), ctx)...)
     end
     fields = FluxSpectrumDGState(to_device(backend, Tacc.(ω)), 2π / maximum(ω), device_zeros(backend, Complex{Tacc}, length(ω)),
                                  reduce((a, b) -> (a..., b...), map(p -> p.surfaces, Tuple(ports))),
                                  dg_face_fields!(backend), dft_phases!(backend), add_to_dft!(backend))
-    return SParameterState(fields, ports, state, something(findfirst(==(source.port), Tuple(m.ports))), source.mode, ω,
-                           zeros(ComplexF64, length(state.jumps.signals.terms), length(ω)))
+    return SParameterState(fields, ports, source, driven, source.mode, ω, zeros(ComplexF64, length(source.jumps.signals.terms), length(ω)))
 end
 
 "The surfaces of a port for the kernels, and the frames and impedances of its items."
-function port_surfaces(s::PortSection, mesh::AbstractDGMesh{D}, frequencies, ctx) where {D}
+function port_surfaces(s::DGPortSection, mesh::AbstractDGMesh{D}, frequencies, ctx) where {D}
     T, Tacc, backend = field_type(ctx.precision), accum_type(ctx.precision), ctx.backend
     surface(q, faces, nodes, dim) = FluxSurface(q, faces, zeros(nodes, 0), Float64[], dim, frequencies, T, Tacc, backend)
     faces = FaceSet(mesh, s.faces, T, backend; geometry = flat_face)
@@ -167,21 +273,9 @@ function result(s::SParameterState, ws::DGWorkspace)
     # The amplitude of the mode that enters, from the incident field at the samples of the monitor.
     U = [sum(view(s.source.profile, :, :, j, :) .* s.spectrum[j, w] for j in axes(s.spectrum, 1)) for w in eachindex(ω)]
     a = [amplitude(driven.section, driven.into(s.mode, ω[w]), U[w][:, 1:3, :], U[w][:, 4:6, :]) for w in eachindex(ω)]
-    each = map(s.ports) do p
-        (; port) = p.section
+    return scattering_table(s.ports, ω, a, ws.units) do p
         E, H = port_fields(p)
-        S, index_in, index_out = (zeros(ComplexF64, length(ω), port.modes) for _ in 1:3)
-        for w in eachindex(ω)
-            Eω, Hω = E[:, :, :, w], H[:, :, :, w]
-            p === driven && without_incident!(Eω, Hω, U[w], p)
-            for mode in 1:port.modes
-                enter, leave = p.into(mode, ω[w]), p.out(mode, ω[w])
-                S[w, mode] = amplitude(p.section, leave, Eω, Hω) / a[w]
-                index_in[w, mode], index_out[w, mode] = port.direction * enter.β / ω[w], -port.direction * leave.β / ω[w]
-            end
-        end
-        map(x -> port.modes == 1 ? vec(x) : x, (; S, index_in, index_out))
+        p === driven && foreach(w -> without_incident!(view(E, :, :, :, w), view(H, :, :, :, w), U[w], p), eachindex(ω))
+        E, H
     end
-    return (; wavelength = [si(ws.units, 2π / x, Length()) for x in ω], S = map(x -> x.S, each),
-            index_in = map(x -> x.index_in, each), index_out = map(x -> x.index_out, each))
 end

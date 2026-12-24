@@ -52,6 +52,8 @@ function add!(scene::Scene{N}, shape::Shape) where {N}
     d = shape_dimension(shape)
     d == 0 || d == N || throw(ArgumentError("a $(nameof(typeof(shape))) for $d dimensions cannot go into a $(N)D scene"))
     shape isa Slab && shape.axis > N && throw(ArgumentError("a Slab along $(AXIS_NAMES[shape.axis]) cannot go into a $(N)D scene"))
+    shape isa Polygon && (N == 1 || N == 2 && (shape.axis != 3 || isfinite(shape.from) || isfinite(shape.to))) && throw(ArgumentError(
+        N == 1 ? "a Polygon cannot go into a 1D scene" : "a Polygon in a 2D scene lies in its plane: leave out axis, from and to"))
     push!(scene.shapes, shape)
     return scene
 end
@@ -67,7 +69,11 @@ function media_in(scene::Scene{N}, lo::NTuple{N}, hi::NTuple{N}) where {N}
     for shape in scene.shapes
         slo, shi = bounds(shape, Val(N))
         all(overlap(slo[a], shi[a], lo[a], hi[a]) > 0 for a in 1:N) || continue
-        is_boxlike(shape) && coverage(shape, lo, hi) == 1 && empty!(found)
+        if is_boxlike(shape) || shape isa Polygon                                      # their fraction is exact
+            f = coverage(shape, lo, hi)
+            f == 0 && continue
+            f == 1 && empty!(found)
+        end
         push!(found, shape.medium)
     end
     return unique(found)

@@ -74,8 +74,7 @@ function check_bloch(p::BlochPeriodic, model, D)
         t isa PlaneWavePulse && throw(ArgumentError(
             "a PlaneWavePulse drives real fields only: with BlochPeriodic use HuygensSurfaceSource(PlaneWave(…); …)"))
     end
-    any(t -> t isa ModeSource, all_terms(model)) || any(m -> m isa SParameterMonitor, model.monitors) || return nothing
-    throw(ArgumentError("guided modes are real fields: a ModeSource and an SParameterMonitor do not take BlochPeriodic boundaries"))
+    return nothing
 end
 validate_term(p::BlochPeriodic, model, ::YeeGrid{N}) where {N} = check_bloch(p, model, N)
 

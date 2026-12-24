@@ -388,14 +388,15 @@ function hermite_rule(J)
 end
 
 """
-    pulse_terms(values, w, tolerance; warn = true) -> b
+    pulse_terms(values, w, tolerance; rules = (8, 16, 32), warn = true) -> b
 
 The coefficients b (terms × points) of a wave whose complex amplitudes u e^{−i(ω − ω₀)s} at the
-frequency ω are the vector `values(ω)`. Terms below the `tolerance`, relative to the largest, are left out;
-a warning says when 32 terms are not enough.
+frequency ω are the vector `values(ω)`. `w` has the amplitude A, the frequency ω₀ and the width σ of the
+pulse. Terms below the `tolerance`, relative to the largest, are left out. The `rules` are tried in order
+until one has enough points; a warning says when 32 are not enough.
 """
-function pulse_terms(values, w::WaveInMedium, tolerance; warn = true)
-    for J in (8, 16, 32)
+function pulse_terms(values, w, tolerance; rules = (8, 16, 32), warn = true)
+    for J in rules
         x, Q = hermite_rule(J)
         c = stack(values(w.ω₀ + xⱼ / w.σ) for xⱼ in x)
         b = Matrix{ComplexF64}(w.A .* (-1.0im) .^ (0:J-1) .* Q) * transpose(c)
@@ -404,7 +405,7 @@ function pulse_terms(values, w::WaveInMedium, tolerance; warn = true)
         rest = largest[M] / maximum(largest)
         warn && J == 32 && M > J - 2 && rest > 1e-6 && @warn "The HuygensSurfaceSource cuts its pulse off at $(@sprintf("%.0e", rest)) of its " *
             "field: so short a pulse spreads too much on its way through the region. Use a finer grid, a longer pulse or a smaller region."
-        (M ≤ J - 2 || J == 32) && return b[1:M, :]
+        (M ≤ J - 2 || J == last(rules)) && return b[1:M, :]
     end
 end
 

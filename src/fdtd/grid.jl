@@ -9,9 +9,9 @@ mixes metal and vacuum across the field has a mean ε near zero at some waveleng
 absorbs too much there, the more so the lower the loss of the metal. On cells of 2 nm a gold
 rod of radius 50 nm absorbs 1.4 to 5 times the exact power, depending on the wavelength between
 600 and 800 nm; a rod with ε = −1.4 + 26i, close to GdFeCo, 1.07 times. Use
-[`NodalDGTD`](@ref) with a mesh that follows the surface. On a Yee grid, build the shape from
-boxes of whole cells: for the gold rod that leaves an error of 9 % at 2 nm, which halves with
-the cell size.
+[`NodalDGTD`](@ref) with a mesh that follows the surface. On a Yee grid, `whole_cell_metals = true`
+builds the shape from the cells whose centres lie in it: for the gold rod that leaves an error
+of 5 to 9 % at 2 nm, which falls roughly in proportion to the cell size.
 """
 struct VolumeAverage end
 
@@ -27,15 +27,17 @@ symmetric way that keeps the exact energy of the Yee scheme. Sites holding a dis
 medium keep the volume average, as in Meep.
 
 On a row of rods with ε = 12, E along the rods (TM) converges as dx² and E in their plane
-(TE) as dx^1.5, with errors 13 to 120 times smaller than with [`VolumeAverage`](@ref). At a
-flat face along the grid the tensor is diagonal, so no components are coupled there.
+(TE) as dx^1.5, with errors 13 to 120 times smaller than with [`VolumeAverage`](@ref). Along a
+straight slanted wall the errors of the sites do not average out. There E in the plane converges
+as dx, with about a tenth of the error of `VolumeAverage`. At a flat face along the grid the tensor
+is diagonal, so no components are coupled there.
 Recommended for dielectric waveguides and resonators. `VolumeAverage` stays the default,
 since switching changes the results of existing scripts.
 """
 struct AnisotropicSubpixel end
 
 """
-    YeeFDTD(; dx, courant = 0.99, subpixel = VolumeAverage())
+    YeeFDTD(; dx, courant = 0.99, subpixel = VolumeAverage(), whole_cell_metals = false)
 
 Yee finite differences. `dx` sets the cells (m): one spacing for every axis, a tuple with
 one spacing per axis, or, for a graded axis, a vector of node positions from 0 to the
@@ -46,13 +48,19 @@ scene size in place of its spacing: `dx = (2e-9, 2e-9, z_nodes)`. The time step 
 so `courant = 1` is the stability limit in vacuum; in 1D it also makes propagation in
 vacuum exact. Media with ε∞ < 1 need courant ≤ √(min ε∞). `subpixel` chooses how ε∞ is
 averaged where interfaces cross cells: [`VolumeAverage`](@ref) or [`AnisotropicSubpixel`](@ref).
+
+Neither suits a curved or slanted surface of a metal. With `whole_cell_metals = true` a shape of a
+metal (a medium with a [`Drude`](@ref) pole) with such a surface becomes the cells whose centres lie
+in it, and so does one that cuts into a metal added before it, such as a hole. Slabs, boxes and
+polygons with all edges along the axes keep their exact faces.
 """
 struct YeeFDTD{D,S}
     dx::D
     courant::Float64
     subpixel::S
-    function YeeFDTD(dx::D, courant::Real, subpixel::S) where {D,S}
-        new{D,S}(dx, checked_courant(courant), subpixel)
+    whole_cell_metals::Bool
+    function YeeFDTD(dx::D, courant::Real, subpixel::S, whole_cell_metals::Bool = false) where {D,S}
+        new{D,S}(dx, checked_courant(courant), subpixel, whole_cell_metals)
     end
 end
 
@@ -61,8 +69,8 @@ function checked_courant(courant)
     isfinite(c) && c > 0 || throw(ArgumentError("courant must be positive and finite"))
     return c
 end
-YeeFDTD(; dx, courant = 0.99, subpixel::Union{VolumeAverage,AnisotropicSubpixel} = VolumeAverage()) =
-    YeeFDTD(spacing_si(dx), Float64(courant), subpixel)
+YeeFDTD(; dx, courant = 0.99, subpixel::Union{VolumeAverage,AnisotropicSubpixel} = VolumeAverage(), whole_cell_metals::Bool = false) =
+    YeeFDTD(spacing_si(dx), Float64(courant), subpixel, whole_cell_metals)
 
 spacing_si(dx::Tuple) = map(spacing_si, dx)
 spacing_si(nodes::AbstractVector) = Float64[to_si(x, Length()) for x in nodes]

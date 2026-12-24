@@ -187,6 +187,36 @@ Stop 3.3 (waves in any direction, Bloch-periodic cells and far fields, in both s
   facet names `source/<i>` and `monitor/<name>`.
 - New examples `oblique_grating.jl`, `photonic_bands.jl` and `dipole_beside_sphere.jl`.
 
+Stop 4.1 (magnets heated by light, ports on Yee grids and polygons, in both solvers, on the CPU and on CUDA):
+
+- New term `FourTemperatureLLB(medium; easy_axis)`: the light that the poles of a medium absorb heats the electrons
+  of a ferrimagnet, and the temperatures of electrons, lattice and spins drive the Landau–Lifshitz–Bloch equation of its
+  two sublattices. The physics and the parameters (`Ferrimagnet`) are those of v0.3.0 with its calibrated switching rule,
+  apart from the corrections below. The magnetic cells are boxes of their own, the same for every grid and mesh.
+- The absorbed energy goes to the magnetic cells without loss: the sum over the cells equals what the poles have taken, up
+  to rounding errors on Yee grids and in resolved films and to 1e-9 in a `SheetFilmGSTC` (3e-9 in mixed precision).
+- `VoigtGyrotropy()` without a `magnetization` follows the magnetization of the `FourTemperatureLLB`. The term also
+  runs on Yee grids now, in every direction of the magnetization. In an element of a mesh the magnetization is a
+  quadratic polynomial, no longer a constant, so a pattern may be finer than the elements.
+- `magnetic_state(ws)` gives the state of the magnet, a `MagneticState`. It evolves on without light with `evolve!`,
+  starts another run (`initial = state`), or stays fixed for a probe (`VoigtGyrotropy(magnetization = state)`). `fields`
+  lists its values, and the monitor `MagnetTrace` records the means over the magnet.
+- Corrected against v0.3.0: the anisotropy energy that the spins release now heats them. v0.3.0 took it from
+  them, against the conservation of energy. In four test pulses this moved the electron temperature by at most 0.04 K and the
+  magnetization by at most 1.3e-4. The table of the equilibrium magnetization no longer has zeros at 12 temperatures
+  between 8 and 30 K, where the Brillouin function of v0.3.0 overflowed.
+- Left out from v0.3.0: the switching models `:forced` and `:physical`.
+- `ModePort`, `guided_modes`, `ModeSource` and `SParameterMonitor` run on Yee grids, in 2D and 3D. The modes are those
+  of the grid itself, for the full permittivity tensor: along a uniform guide S₂₁ is the phase factor of the mode to 1e-9,
+  and S₁₁ stays below 3e-6.
+- `YeeFDTD(whole_cell_metals = true)` builds curved and slanted metals from the cells whose centres lie in them. A gold rod
+  of radius 50 nm on cells of 2 nm absorbs 5 to 9 % too much instead of 37 to 410 %.
+- New shapes: `Polygon`, a prism with any straight-edged outline along any axis, and `Strip`, a guide of any width along
+  a path, with `cosine_bend` and `circular_bend` for bends. Yee grids take their exact volume fractions, and automatic
+  meshes their exact faces. A thin film may cross them.
+- `GmshMesher(h_media = (medium => h,))` gives the elements of a medium a size of their own.
+- New examples `switch_and_read.jl` (a pulse reverses a GdFeCo film, and a probe reads it) and `y_branch.jl`.
+
 ## v0.3.0 - 2026-12-07
 
 - Fixed (changes results): the magneto-optic probe update. In v0.2.0 the diagonal pole state

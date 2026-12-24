@@ -31,6 +31,24 @@ function primitive(s::Cylinder, L, periodic, scale)
     return cad.addCylinder(start..., delta..., s.radius / scale)
 end
 
+function primitive(s::Polygon, L, periodic, scale)
+    length(L) == 2 && return prism(s, 2, scale)
+    from, to = limits(L, periodic)
+    lo, hi = max(from[s.axis], s.from / scale), min(to[s.axis], s.to / scale)
+    return lo < hi ? prism(s, 3, scale, lo, hi) : nothing
+end
+
+# A polygon in 2D, or its prism between two planes in 3D.
+function prism(s::Polygon, D, scale, from = 0.0, to = 0.0)
+    b, c = MP.across(s.axis)
+    corners = [cad.addPoint((a == b ? x / scale : a == c ? y / scale : from for a in 1:3)...) for (x, y) in s.points]
+    lines = [cad.addLine(corners[i], corners[mod1(i + 1, end)]) for i in eachindex(corners)]
+    face = cad.addPlaneSurface([cad.addCurveLoop(lines)])
+    D == 2 && return face
+    solid = cad.extrude([(2, face)], (a == s.axis ? to - from : 0.0 for a in 1:3)...)
+    return only(tag for (dim, tag) in solid if dim == 3)
+end
+
 primitive(s::MP.Shape, L, periodic, scale) = throw(ArgumentError(
     "GmshMesher cannot draw a $(nameof(typeof(s))). Give NodalDGTD a TriangleMesh or TetrahedronMesh that follows it."))
 
@@ -65,9 +83,39 @@ function outline(g::Gap, s::MP.Shape, L, periodic, scale)
     return nothing
 end
 
-crossing(g::Gap, lo, hi, what) = lo < g.hi - g.tol && hi > g.lo + g.tol && throw(ArgumentError(
+# A polygon along the normal of the film can end at the layer. Across it, its walls can pass straight through or end there.
+function outline(g::Gap, s::Polygon, L, periodic, scale)
+    from, to = limits(L, periodic)
+    if s.axis == g.axis
+        one_side(g, max(from[g.axis], s.from / scale), min(to[g.axis], s.to / scale)) || return nothing
+        return prism(s, 3, scale, g.lo, g.hi)
+    end
+    below, above = (MP.section(s, g.axis, x * scale) for x in (g.lo - g.tol, g.hi + g.tol))
+    length(below) == length(above) && all(((p, q),) -> all(abs.(p .- q) .< 1e-9 * scale), zip(below, above)) && return nothing
+    isempty(below) || isempty(above) || cut_differently(g, "the Polygon of $(s.medium.name)")
+    c = only(a for a in MP.across(s.axis) if a != g.axis)
+    return map(isempty(below) ? above : below) do ends
+        interval(a) = a == g.axis ? (g.lo, g.hi) : a == c ? ends ./ scale : (s.from, s.to) ./ scale
+        box(ntuple(a -> max(from[a], interval(a)[1]), length(L)), ntuple(a -> min(to[a], interval(a)[2]), length(L)))
+    end
+end
+
+crossing(g::Gap, lo, hi, what) = lo < g.hi - g.tol && hi > g.lo + g.tol && cut_differently(g, what)
+cut_differently(g::Gap, what) = throw(ArgumentError(
     "$what cuts the two sides of a film layer differently, which need the same mesh: only a Box, a Slab, a Cylinder " *
-    "along :$(MP.AXIS_NAMES[g.axis]) or a plane can pass through or end in the layer"))
+    "or Polygon along :$(MP.AXIS_NAMES[g.axis]), straight walls and planes can pass through or end in the layer"))
+
+# Guides overlap where their pieces join. Groups of such shapes, flat ones of one medium that follow each other with a polygon
+# among them, become one solid, and the mesh need not follow the faces inside. Every other shape is a group of its own.
+function solid_groups(shapes)
+    groups = Vector{MP.Shape}[]
+    flat(s) = s isa Union{Slab,Box,Polygon}
+    for s in shapes
+        together = !isempty(groups) && flat(s) && flat(groups[end][1]) && s.medium == groups[end][1].medium
+        together ? push!(groups[end], s) : push!(groups, [s])
+    end
+    return [part for g in groups for part in (any(s -> s isa Polygon, g) ? [g] : [MP.Shape[s] for s in g])]
+end
 
 # The solid whose surface the mesh follows for a source or a monitor: its box or sphere, or
 # the part of the scene before its plane. Nothing for a ledger of the whole scene.
@@ -127,18 +175,22 @@ function geometry(model, scale, h_max, options, degree, films)
     for g in gaps                                       # the first tools
         push!(tools, (D, box(Base.setindex(origin, g.lo, g.axis), Base.setindex(L, g.hi, g.axis))))
     end
-    draw_outlines(f) = for g in gaps
-        tag = f(g)
-        isnothing(tag) || push!(tools, (D, tag))
+    draw_outlines(f) = for g in gaps, tag in something(f(g), ())       # one solid, several or none
+        push!(tools, (D, tag))
     end
     margin = any(periodic) ? 1e-9 * scale : 0.0         # with periodic images that touch an end
-    for shape in Iterators.flatten(MP.images(s, scene.size, periodic, margin) for s in scene.shapes)
-        tag = primitive(shape, L, periodic, scale)
-        isnothing(tag) && continue
-        push!(tools, (D, tag))
-        materials[length(tools)] = shape.medium
-        shape isa Union{Sphere,Cylinder} && (curved[length(tools)] = shape)
-        draw_outlines(g -> outline(g, shape, L, periodic, scale))
+    for group in solid_groups(Iterators.flatten(MP.images(s, scene.size, periodic, margin) for s in scene.shapes))
+        solids = [(D, tag) for tag in (primitive(shape, L, periodic, scale) for shape in group) if !isnothing(tag)]
+        isempty(solids) && continue
+        length(solids) > 1 && (solids = first(cad.fuse(solids[1:1], solids[2:end])))
+        for solid in solids
+            push!(tools, solid)
+            materials[length(tools)] = group[1].medium
+        end
+        group[1] isa Union{Sphere,Cylinder} && (curved[length(tools)] = group[1])
+        for shape in group
+            draw_outlines(g -> outline(g, shape, L, periodic, scale))
+        end
     end
     for (i, t) in enumerate(terms)
         if t isa Union{PlaneWavePulse,HuygensSurfaceSource}
@@ -251,9 +303,15 @@ function geometry(model, scale, h_max, options, degree, films)
             fields[f] = h
         end
     end
-    if !isempty(walls) || !isempty(fields)
+    sized = Int[]
+    for (medium, h) in options.h_media
+        ids = sort!([id for (id, m) in assigned if m == medium])
+        isempty(ids) && throw(ArgumentError("h_media names $medium, of which the mesh holds nothing"))
+        append!(sized, medium_size(ids, h / scale, h_max, options.growth, D))
+    end
+    if !isempty(walls) || !isempty(fields) || !isempty(sized)
         f = grid.field.add("Min")
-        grid.field.setNumbers(f, "FieldsList", sort!([collect(keys(walls)); collect(keys(fields))]))
+        grid.field.setNumbers(f, "FieldsList", sort!([collect(keys(walls)); collect(keys(fields)); sized]))
         grid.field.setAsBackgroundMesh(f)
     end
     return fields, walls
@@ -340,6 +398,19 @@ function set_wall_size(f, h, h_max, growth)
     grid.field.setNumber(f, "DistMax", max((h_max - h) / growth, 1e-9))
     grid.field.setNumber(f, "SizeMin", h)
     grid.field.setNumber(f, "SizeMax", h_max)
+end
+
+# Target size h in some cells, growing outside of them with the distance up to h_max.
+function medium_size(ids, h, h_max, growth, D)
+    inside = grid.field.add("Constant")
+    grid.field.setNumbers(inside, D == 2 ? "SurfacesList" : "VolumesList", ids)
+    grid.field.setNumber(inside, "IncludeBoundary", 1)
+    grid.field.setNumber(inside, "VIn", h)
+    h < h_max || return [Int(inside)]
+    faces = unique!([Int(t) for (_, t) in gmsh.model.getBoundary([(D, id) for id in ids], true, false)])
+    around = wall_field(faces, 25, D)
+    set_wall_size(around, h, h_max, growth)
+    return [Int(inside), around]
 end
 
 # Gmsh sizes are targets. Leave room for edge length variation and still check

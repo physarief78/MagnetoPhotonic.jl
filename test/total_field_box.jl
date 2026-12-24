@@ -39,7 +39,7 @@ end
 A cylinder under a pulse from a total-field box: its scattering and absorption widths (m)
 from the flux out of a box in the scattered field and into one in the total field.
 """
-function cylinder_run(medium, radius, dx; subpixel = AnisotropicSubpixel(), wavelengths, tstop)
+function cylinder_run(medium, radius, dx; subpixel = AnisotropicSubpixel(), whole_cell_metals = false, wavelengths, tstop)
     L = 2 * (radius + 0.3e-6 + 0.3e-6)
     square(b) = ((L / 2 - b, L / 2 - b), (L / 2 + b, L / 2 + b))
     scene = Scene(size = (L, L)) do s
@@ -51,7 +51,7 @@ function cylinder_run(medium, radius, dx; subpixel = AnisotropicSubpixel(), wave
         monitors = (scattered = FluxSpectrum(; box = square(radius + 0.24e-6), wavelengths, field_domain = :scattered),
                     total = FluxSpectrum(; box = square(radius + 0.08e-6), wavelengths),
                     ledger = EnergyLedger(every = 50, box = square(radius + 0.24e-6))))
-    r = solve!(discretize(model, YeeFDTD(; dx, subpixel); backend = BACKEND, verbose = false); tstop)
+    r = solve!(discretize(model, YeeFDTD(; dx, subpixel, whole_cell_metals); backend = BACKEND, verbose = false); tstop)
     incident = pulse_spectrum.(Ref(source), wavelengths)
     return (; scattering = r.scattered.flux ./ incident, absorption = -r.total.flux ./ incident, ledger = r.ledger)
 end
@@ -120,6 +120,6 @@ end
         scene = add!(Scene(size = (L, L)), shape)
         discretize(MaxwellModel(scene; terms = (LinearMaxwell(), DispersivePoles())), YeeFDTD(dx = 20e-9); backend = BACKEND, verbose = false)
     end
-    @test_logs (:warn, r"curved surface of Au crosses Yee cells") place(Sphere(gold_cp(); center = (L / 2, L / 2), radius = 0.1e-6))
+    @test_logs (:warn, r"slanted surface of Au crosses Yee cells") place(Sphere(gold_cp(); center = (L / 2, L / 2), radius = 0.1e-6))
     @test_logs place(Slab(gold_cp(); from = 0.8e-6, to = 0.9e-6))
 end

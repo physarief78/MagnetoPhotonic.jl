@@ -38,7 +38,7 @@ MP.needs(::EagerSource) = (:absorbed_power,)
     ws = discretize(model, YeeFDTD(dx = 5e-9); backend = BACKEND, verbose = false)
     @test ws.term_names == ["LinearMaxwell", "DispersivePoles", "ToyElectronHeat"]
     @test length(ws.schedule.H) == 1 && length(ws.schedule.E) == 2 && length(ws.schedule.End) == 1
-    @test keys(ws.coupling) == (:absorbed_power, :hot_damping)
+    @test keys(ws.coupling) == (:absorbed_power, :hot_damping, :pole_currents)
 
     # Loud errors before allocation.
     @test_throws ArgumentError discretize(model, YeeFDTD(dx = 3e-9); backend = BACKEND, verbose = false)    # 2 µm / 3 nm

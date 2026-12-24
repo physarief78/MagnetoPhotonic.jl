@@ -323,7 +323,7 @@ end
         @test_throws "along z" build(magnetized; terms = (LinearMaxwell(), DispersivePoles(), magnet((1, 0, 0))))
         @test_throws "one VoigtGyrotropy" build(magnetized; terms = (LinearMaxwell(), DispersivePoles(), magnet((0, 0, 1)), magnet((0, 0, 1))))
         @test_throws "omega_c" yee(DispersivePoles(); shapes = (slab(at; medium = gdfeco()),))
-        @test_throws "NodalDGTD only" yee(DispersivePoles(), magnet((0, 0, 1)))
+        @test_throws "omega_c" yee(DispersivePoles(), magnet((0, 0, 1)))
         @test_throws ArgumentError magnet((1, 0))
         @test_throws ArgumentError magnet((0, 0, NaN))
     end

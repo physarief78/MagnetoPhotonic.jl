@@ -16,8 +16,9 @@ full width at half maximum of the power), P = `power` is the mean power at the p
 band of the pulse enters the guide and little of it is radiated or sent back.
 
 The total field lies on the side of the device; behind the port there is only what comes back.
-The source reports its work, so an [`EnergyLedger`](@ref) can follow it. It runs with
-[`NodalDGTD`](@ref).
+This is a [`HuygensSurfaceSource`](@ref) for guided modes. Like that one it reports its work, so an
+[`EnergyLedger`](@ref) can follow it, and on a Yee grid it launches a wave of the grid itself: a mode with the
+profile and the velocity that the grid gives it.
 """
 struct ModeSource <: AbstractTerm
     port::ModePort
@@ -35,9 +36,8 @@ function ModeSource(port::ModePort; wavelength, duration, mode = 1, power = 1.0,
     return ModeSource(port, Int(mode), to_si(wavelength, Length()), τ, Float64(power), delay === nothing ? 6τ : to_si(delay, Time()))
 end
 
+acts_on(::ModeSource) = (HStep(), EStep(), EndStep())
 reports_energy(::ModeSource) = true
-
-validate_term(::ModeSource, model, ::YeeGrid) = throw(ArgumentError("YeeFDTD does not take a ModeSource yet; use NodalDGTD"))
 
 "The frequencies at which a ModeSource computes its mode, over a band of ± MODE_BAND/σ around ω₀."
 const MODE_FREQUENCIES = 7
@@ -49,7 +49,7 @@ function source_band(p::ModeSource)
     return 2π * c₀ / (ω₀ + half), 2π * c₀ / (ω₀ - half)
 end
 
-function validate_term(p::ModeSource, model, m::AbstractDGMesh)
+function validate_term(p::ModeSource, model, grid)
     σ, ω₀ = p.duration / (2 * sqrt(log(2))), 2π * c₀ / p.wavelength
     MODE_BAND / σ ≤ 0.5ω₀ || throw(ArgumentError(
         "a pulse of $(format_time(p.duration)) has too wide a band for a ModeSource at $(format_length(p.wavelength)): " *
@@ -57,7 +57,71 @@ function validate_term(p::ModeSource, model, m::AbstractDGMesh)
     return nothing
 end
 
-# The integral over ω is exact for a mode whose profile is a polynomial Σ_m c_m u^m of
+"The pulse (A, ω₀, σ, t₀) of a source at a port of a D-dimensional scene, in internal units, and its modes over the band."
+function launched_modes(p::ModeSource, s::PortSection, u, D)
+    σ, ω₀, t₀ = internal(u, p.duration, Time()) / (2 * sqrt(log(2))), 2π / internal(u, p.wavelength, Length()), internal(u, p.delay, Time())
+    warn_early_pulse(t₀ / σ, "ModeSource")
+    band = ModeBand(s, band_frequencies(range(ω₀ - MODE_BAND / σ, ω₀ + MODE_BAND / σ, 2MODE_FREQUENCIES), MODE_FREQUENCIES), p.port.direction)
+    warn_unconfined(s, band(p.mode, ω₀))
+    A = sqrt(p.power / (unit_scale(u, ElectricField()) * unit_scale(u, MagneticField()) * unit_scale(u, Length())^(D - 1)))
+    return (; A, ω₀, σ, t₀), band
+end
+
+# ---------------------------------------------------------------------------------------
+# Yee grid: the plane of the port is the surface of a HuygensSurfaceSource, with the fields of the mode at
+# the places where the updates of the grid take them.
+
+struct ModeSourceYeeState{H<:HuygensYeeState}
+    surface::H
+    section::YeePortSection
+    pulse::NamedTuple{(:A, :ω₀, :σ, :t₀),NTuple{4,Float64}}
+    band::ModeBand
+    mode::Int
+    index::ComplexF64                # effective index at the wavelength of the source
+end
+
+function instantiate_term(p::ModeSource, grid::YeeGrid{D}, ctx) where {D}
+    s = YeePortSection(p.port, grid, ctx)
+    pulse, band = launched_modes(p, s, ctx.units, D)
+    sites(field) = SurfaceSites(s, ω -> band(p.mode, ω), pulse, grid, field, ctx)
+    present = pulse.t₀ .+ (-1, 1) .* WAVE_SPAN .* pulse.σ
+    surface = HuygensYeeState(sites(:H), sites(:E), WavePulse(pulse.ω₀, pulse.σ, pulse.t₀), (present[1] - grid.dt, present[2]),
+                              add_wave!(ctx.backend), surface_work!(ctx.backend))
+    return ModeSourceYeeState(surface, s, pulse, band, p.mode, band(p.mode, pulse.ω₀).β / pulse.ω₀)
+end
+
+"The sites of `field` that a source at a port corrects, for the pulse of a guided mode with the fields `mode(ω)`."
+function SurfaceSites(s::YeePortSection, mode, pulse, grid::YeeGrid, field, ctx)
+    (; port, node, range) = s
+    a, forward = port.axis, port.direction > 0
+    # The device side of the port: only the plane of the port counts as a face.
+    lo(t) = t == a ? (forward ? node : 1) : first(range[place_across(s, t)])
+    hi(t) = t == a ? (forward ? nsites(grid.axes[t]) : node) : last(range[place_across(s, t)])
+    around(t) = t != a && !s.closed[place_across(s, t)]
+    box = BalanceBox(ntuple(lo, 3), ntuple(hi, 3), ntuple(around, 3), ntuple(t -> t == a ? (!forward, forward) : (true, true), 3))
+    sites, patches = surface_patches(grid, box, field, 1.0)
+    ε = field === :E ? ctx.material.eps_inf[Int.(Array(ctx.material.class)[sites])] : ones(length(sites))
+    function values(ω)
+        m, C = mode(ω), zeros(ComplexF64, length(sites))
+        other = field === :E ? m.H .* outside(s, m.β) : m.E          # what the updates take from across the surface
+        for q in patches
+            C[q.index] .+= q.coef .* view(reshape(view(other, :, q.m, 1), length.(range)), axes(q.site)...)
+        end
+        return C ./ ε
+    end
+    place = CartesianIndices((array_size(grid)..., 3))
+    volume = [(I = place[k]; site_volume(grid, field, I[4], Tuple(I)[1:3])) for k in sites]
+    # The fields of a band are polynomials of ω, which the first rule takes exactly.
+    b = pulse_terms(values, pulse, pulse_tolerance(field_type(ctx.precision)); rules = (8,))
+    return SurfaceSites(sites, zeros(length(sites)), b, volume .* ε, ctx)
+end
+
+apply_term!(s::ModeSourceYeeState, ws, phase, info) = apply_term!(s.surface, ws, phase, info)
+refresh_term!(s::ModeSourceYeeState, ws) = refresh_term!(s.surface, ws)
+term_energetics(s::ModeSourceYeeState, ws, box) = term_energetics(s.surface, ws, box)
+
+# ---------------------------------------------------------------------------------------
+# On a DG mesh the integral over ω is done in closed form. It is exact for a mode whose profile is a polynomial Σ_m c_m u^m of
 # u = (ω − ω₀) σ. With T = (t − t₀)/σ and the Hermite polynomials He_m,
 #
 #     E_inc = √P e^{−T²/2} Σ_m He_m(T) Re[(−i)^m c_m e^{−iω₀(t − t₀)}],
@@ -183,22 +247,17 @@ struct ModeSourceDGState{L,I,V<:PortJumps,W<:Union{Nothing,PortJumps},K}
     mode::Int
     index::ComplexF64                # effective index at the wavelength of the source
     profile::Array{Float64,4}        # the incident field on the items of the port, nodes × 6 × functions × items (host)
-    section::PortSection
+    section::DGPortSection
     starts_stage::Base.RefValue{Bool}
     add!::K
 end
 
 function instantiate_term(p::ModeSource, m::AbstractDGMesh{D}, ctx) where {D}
     T, backend, u = field_type(ctx.precision), ctx.backend, ctx.units
-    section = PortSection(p.port, m, ctx)
-    σ, ω₀, t₀ = internal(u, p.duration, Time()) / (2 * sqrt(log(2))), 2π / internal(u, p.wavelength, Length()), internal(u, p.delay, Time())
-    warn_early_pulse(t₀ / σ, "ModeSource")
-    band = ModeBand(section, band_frequencies(range(ω₀ - MODE_BAND / σ, ω₀ + MODE_BAND / σ, 2MODE_FREQUENCIES), MODE_FREQUENCIES), p.port.direction)
-    centre = band(p.mode, ω₀)
-    warn_unconfined(section, centre)
+    section = DGPortSection(p.port, m, ctx)
+    (; A, ω₀, σ, t₀), band = launched_modes(p, section, u, D)
     terms, profile = mode_profile(band, p.mode, ω₀, σ, p.port.axis)
-    amplitude = sqrt(p.power / (unit_scale(u, ElectricField()) * unit_scale(u, MagneticField()) * unit_scale(u, Length())^(D - 1)))
-    signals = ModeSignals(terms, amplitude, ω₀, σ, t₀)
+    signals = ModeSignals(terms, A, ω₀, σ, t₀)
 
     # First the faces of the port seen from the device, then those seen from behind it.
     (; faces, inner, order, film) = section
@@ -213,7 +272,7 @@ function instantiate_term(p::ModeSource, m::AbstractDGMesh{D}, ctx) where {D}
     elements = Int32.(findall(>(0), Array(jumps.slot)))
     return ModeSourceDGState(dg_layout(backend), to_device(backend, elements), elements, jumps,
                              film === nothing ? nothing : film_jumps(film, something(m.film), view(profile, :, :, :, n+1:size(profile, 4)), signals, T, backend),
-                             p.mode, centre.β / ω₀, profile, section, Ref(false), dg_mode_rates!(backend))
+                             p.mode, band(p.mode, ω₀).β / ω₀, profile, section, Ref(false), dg_mode_rates!(backend))
 end
 
 "The [`PortJumps`](@ref) of the film elements that a port cuts, from the incident field on its film items."

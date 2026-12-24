@@ -16,6 +16,7 @@ include("dg_meshes.jl")
 include("dg_meshes3d.jl")
 include("dg_models.jl")
 include("oblique_models.jl")
+include("magnet_models.jl")
 
 @testset "MagnetoPhotonic v1" begin
     include("units.jl")
@@ -43,6 +44,11 @@ include("oblique_models.jl")
     include("incident_waves.jl")    # checks 3.3-B to 3.3-E: waves in any direction from a HuygensSurfaceSource
     include("bloch.jl")         # checks 3.3-F to 3.3-I: Bloch-periodic boundaries
     include("far_field.jl")     # checks 3.3-J to 3.3-M: far fields and diffraction orders
+    include("magnetic_media.jl")    # checks 4.1-A to 4.1-C: magnetized media on the Yee grid
+    include("magnet.jl")        # checks 4.1-D to 4.1-I: heat and magnetization of a ferrimagnet
+    include("yee_ports.jl")     # checks 4.1-J to 4.1-P: guided modes, mode sources and ports on Yee grids
+    include("whole_cells.jl")   # check 4.1-Q: curved metals from whole cells of a Yee grid
+    include("polygons.jl")      # check 4.1-R: polygons and guides along a path
     include("dg_cfs.jl")
     include("dg_cfs_bias.jl")
     ON_CUDA || include("quality.jl")   # check 7: allocations, JET, Aqua (CPU only)

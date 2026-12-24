@@ -252,8 +252,8 @@ pulse_top_frequency(t::HuygensSurfaceSource, units) = pulse_top_frequency(t.wave
 
 Fastest local electric-field and pole mode in inverse internal time. The matrix
 is the zero-curl restriction of Ampère's law and `pole_rates`, in coordinates
-(E, P₁, J̃₁, …). All poles of one medium feed back into the same E. Under a `magnetization` m
-the circular components normal to it add ±iω_c |m| to the rates of J̃.
+(E, P₁, J̃₁, …). All poles of one medium feed back into the same E. Under a magnetization of the
+size `magnetization` the circular components normal to it add ±iω_c |m| to the rates of J̃.
 """
 function material_rate(m::Medium, units, magnetization = nothing)
     isempty(m.poles) && return 0.0
@@ -270,7 +270,7 @@ function material_rate(m::Medium, units, magnetization = nothing)
         A[j, j] = -γ * T₀
         A[1, 1] -= A[p, 1] / m.eps_inf
         A[1, j] = -1 / m.eps_inf
-        magnetization === nothing || (turn[j] = gyration(law) * norm(magnetization) * T₀)
+        magnetization === nothing || (turn[j] = gyration(law) * magnetization * T₀)
     end
     all(isfinite, A) && all(isfinite, turn) || throw(ArgumentError("nonfinite pole coefficients in $m"))
     rate = maximum(abs, eigvals(A))
@@ -289,7 +289,8 @@ end
 # random fields through a thin SphericalPML blows up from 0.74 on, with LSRK5 and LSRK14 alike.
 # This is a step estimate. Coupled, nonnormal operators still need convergence tests.
 function dg_step_limits(model, mesh, units, maxwell, courant, method)
-    rate = maximum(m -> material_rate(m, units, magnetization(all_terms(model))), mesh_media(mesh))
+    M = largest_magnetization(model, mesh, units)
+    rate = maximum(m -> material_rate(m, units, M), mesh_media(mesh))
     limit, reason = maxwell, "Maxwell"
     if rate > 0
         limit = inv(inv(maxwell) + rate / floor(lsrk_reach(complex(0.0, 1.0), method)))

@@ -236,10 +236,6 @@ end
                       () -> SParameterMonitor((;); wavelengths = λs), () -> SParameterMonitor((a = port,); wavelengths = Float64[]))
             @test_throws ArgumentError wrong()
         end
-        yee(; kwargs...) = discretize(MaxwellModel(Scene(size = (5e-6, 3.5e-6)); terms = (LinearMaxwell(),), kwargs...), YeeFDTD(dx = 0.1e-6); verbose = false)
-        @test_throws "use NodalDGTD" yee(sources = (ModeSource(port; wavelength = 1.55e-6, duration = 20e-15),))
-        @test_throws "use NodalDGTD" yee(monitors = monitor)
-        @test_throws "use NodalDGTD" guided_modes(yee(), port; wavelength = 1.55e-6)
         @test_logs (:warn, r"outside 1.271 µm to 1.985 µm") match_mode = :any build(port; monitors = (; S = SParameterMonitor((a = port,); wavelengths = [1.2e-6])))
     end
 end

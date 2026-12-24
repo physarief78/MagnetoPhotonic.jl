@@ -4,8 +4,8 @@
 The scene painted onto the E sites of a Yee grid. Every site averages the media over its
 box: along the axis of its component the cell [xᵢ, xᵢ₊₁], along the other axes the dual
 cell [xⱼ₋½, xⱼ₊½]. A pure site holds one medium. A mixed site, where an interface crosses
-its box, holds several media with their volume fractions: exact for slabs and boxes,
-sampled for curved shapes. Media are numbered in the order of their names, so the raster
+its box, holds several media with their volume fractions: exact for shapes with flat faces,
+sampled for curved ones. Media are numbered in the order of their names, so the raster
 does not depend on the order in which disjoint shapes were added.
 
 For the anisotropic smoothing a mixed site of two media also holds the normal of the
@@ -67,6 +67,12 @@ end
 
 full_index(J::CartesianIndex{N}) where {N} = (Tuple(J)..., ntuple(_ -> 1, 3 - N)...)
 
+"The shapes of a scene with their periodic images near the grid, in painting order."
+function painted_shapes(scene::Scene{N}, grid::YeeGrid{N}) where {N}
+    margin = maximum(maximum(diff(ax.nodes_si)) for ax in grid.axes[1:N])
+    return reduce(vcat, (images(s, scene.size, periodic_axes(grid)[1:N], margin) for s in scene.shapes); init = Shape[])
+end
+
 """
     rasterize(scene, grid; normals = false) -> Raster
 
@@ -76,9 +82,7 @@ kept in a list, and the fractions of those sites are worked out at the end, with
 interface normals when `normals` is true.
 """
 function rasterize(scene::Scene{N}, grid::YeeGrid{N}; normals::Bool = false) where {N}
-    sizes = ntuple(a -> scene.size[a], N)
-    margin = maximum(maximum(ax.nodes_si[2:end] .- ax.nodes_si[1:end-1]) for ax in grid.axes[1:N])
-    painted = reduce(vcat, (images(s, sizes, periodic_axes(grid)[1:N], margin) for s in scene.shapes); init = Shape[])
+    painted = painted_shapes(scene, grid)
     media = media_by_name(scene)
     length(media) ≤ typemax(UInt8) || throw(ArgumentError("a scene can hold at most 255 media"))
     id = Dict(m.name => UInt8(i) for (i, m) in enumerate(media))
@@ -166,22 +170,21 @@ end
     box_mixture(here, base, id, lo, hi) -> fills
 
 The (medium id, fraction) pairs of the box [lo, hi] where the shapes `here`, in painting
-order, cover parts of a base medium: the box is cut at the faces of slabs and boxes
-(exact), or sampled when a curved shape is among them.
+order, cover parts of a base medium. The box is cut at the flat faces of the shapes (exact),
+or sampled when a curved shape or polygons along different axes are among them.
 """
 function box_mixture(here, base, id, lo::NTuple{N}, hi::NTuple{N}) where {N}
     fills = Tuple{UInt8,Float64}[]
     top(p) = (j = findlast(sh -> is_inside(sh, p), here); j === nothing ? base : id[here[j].medium.name])
     volume = prod(hi .- lo)
-    if all(is_boxlike, here)
-        cuts = ntuple(N) do a
-            faces = [x for sh in here for x in (bounds(sh, Val(N))[1][a], bounds(sh, Val(N))[2][a]) if lo[a] < x < hi[a]]
-            sort!(unique!([lo[a]; faces; hi[a]]))
+    axis = prism_axis(here, lo, hi)
+    if all(s -> is_boxlike(s, lo, hi), here)
+        for (a₀, a₁) in box_parts(here, lo, hi)
+            push!(fills, (top((a₀ .+ a₁) ./ 2), prod(a₁ .- a₀) / volume))
         end
-        for J in CartesianIndices(ntuple(a -> length(cuts[a]) - 1, N))
-            a0 = ntuple(a -> cuts[a][J[a]], N)
-            a1 = ntuple(a -> cuts[a][J[a] + 1], N)
-            push!(fills, (top((a0 .+ a1) ./ 2), prod(a1 .- a0) / volume))
+    elseif axis !== nothing
+        for (p, part) in prism_parts(here, axis, lo, hi)
+            push!(fills, (top(p), rounded(part / volume)))
         end
     else
         n = COVERAGE_SAMPLES
@@ -212,7 +215,7 @@ pad3(v::NTuple{N}) where {N} = ntuple(k -> k ≤ N ? Float64(v[k]) : 0.0, 3)
 For a site box [lo, hi] that holds two media, the unit normal of the interface between
 them and the fraction of the first medium (by id). When one shape cuts the box, the normal
 comes from its distance function at the centre of the box, and the fraction is the one
-painted (exact for slabs and boxes, from the tangent plane for curved shapes, see
+painted (exact for flat faces, from the tangent plane for curved ones, see
 [`coverage`](@ref)). When several shapes cut the box, the normal follows the change of the
 first medium's fraction across the box. The normal is zero when the box holds more than
 two media or that change vanishes.

@@ -247,40 +247,6 @@ function mode_matrices(cs::CrossSection, ω, η, s)
 end
 
 """
-    nearest_modes(solve, Q₁, Q₂, count) -> (δ, U)
-
-The `count` smallest δ with (Q₀ + δ Q₁ + δ² Q₂) u = 0, and their vectors: an Arnoldi iteration
-finds 1/δ; `solve(x)` returns Q₀⁻¹ x.
-"""
-function nearest_modes(solve, Q₁, Q₂, count; tol = 1e-13, steps = 200)
-    n = size(Q₁, 1)
-    steps = min(steps, 2n - 1)
-    X, h = zeros(ComplexF64, 2n, steps + 1), zeros(ComplexF64, steps + 1, steps)
-    X[:, 1] = [complex(sin(1.7i^1.3), cos(0.9i^1.1)) for i in 1:2n]           # holds a part of every mode
-    X[:, 1] ./= norm(view(X, :, 1))
-    for m in 1:steps
-        u, v = view(X, 1:n, m), view(X, n+1:2n, m)
-        y = [v; -solve(Q₁ * v + Q₂ * u)]                                       # (u, u/δ) → (u/δ, u/δ²)
-        for _ in 1:2
-            c = view(X, :, 1:m)' * y
-            mul!(y, view(X, :, 1:m), c, -1, 1)
-            h[1:m, m] += c
-        end
-        h[m+1, m] = norm(y)
-        last = m == steps || abs(h[m+1, m]) < 1e-14
-        last || (X[:, m+1] = y ./ h[m+1, m])
-        m ≥ min(count + 8, steps) && m % 4 == 0 || last || continue
-        F = eigen(h[1:m, 1:m])
-        best = sortperm(F.values; by = abs, rev = true)[1:min(count, m)]
-        error = maximum(abs(h[m+1, m] * F.vectors[m, j] / F.values[j]) for j in best)
-        if error < tol || last
-            error < 1e-6 || throw(ErrorException("the search for guided modes did not converge; give the ModePort an `index` close to that of the mode"))
-            return 1 ./ F.values[best], X[1:n, 1:m] * F.vectors[:, best]
-        end
-    end
-end
-
-"""
     face_fields(cs, u, β, ω, η) -> (E, H, div)
 
 H, E = (i/ω) η (∇ₜ + iβâ) × H and (∇ₜ + iβâ) · H at the nodes of the faces, from the unknowns u

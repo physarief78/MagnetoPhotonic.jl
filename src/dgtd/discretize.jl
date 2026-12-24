@@ -33,7 +33,8 @@ function check_dg_model(model, mesh)
     check_pole_terms(terms, mesh_media(mesh))
     for t in terms
         supports_dg(t) || throw(ArgumentError("$(term_name(t)) is not available with NodalDGTD yet"))
-        clock(t) isa EveryStep || throw(ArgumentError("NodalDGTD runs every term at every stage; $(term_name(t)) has $(clock(t))"))
+        clock(t) isa EveryStep || !runs_in_stages(t) ||
+            throw(ArgumentError("NodalDGTD runs $(term_name(t)) at every stage, but it has $(clock(t))"))
         validate_term(t, model, mesh)
     end
     for m in model.monitors
@@ -50,8 +51,10 @@ end
 function _build_dg_workspace(model, mesh, settings, backend, precision, units, verbose, free; report = true)
     terms = all_terms(model)
     order = execution_order(model)
-    ordered = AbstractTerm[terms[i] for i in order]
-    mesh.film === nothing || push!(ordered, settings.film)      # last in every stage
+    # The film comes last in every stage. The terms that wait for the end of the step follow it.
+    ordered = AbstractTerm[terms[i] for i in order if runs_in_stages(terms[i])]
+    mesh.film === nothing || push!(ordered, settings.film)
+    append!(ordered, terms[i] for i in order if !runs_in_stages(terms[i]))
     layout = dg_layout(backend)
     # Instantiate the terms in execution order. On a 3D GPU the stage schedule and the
     # `has_local` mask of LinearMaxwell are set afterwards, once every term's elements are known.
@@ -67,7 +70,8 @@ function _build_dg_workspace(model, mesh, settings, backend, precision, units, v
         push!(states, state)
     end
     fused = layout isa ElementKernels
-    schedule = Tuple(s for s in states if runs_at(s, RKStage()) && !(fused && dg_local(s) !== nothing))
+    schedule = Tuple(s for (s, t) in zip(states, ordered) if runs_in_stages(t) && runs_at(s, RKStage()) && !(fused && dg_local(s) !== nothing))
+    ends = Tuple((s, clock(t)) for (s, t) in zip(states, ordered) if !runs_in_stages(t) && runs_at(s, EndStep()))
     locals = fused ? Tuple(dg_local(s) for s in states if dg_local(s) !== nothing) : ()
     monitors = map(m -> instantiate_monitor(m, mesh, ctx), model.monitors)
     names = sort!(collect(keys(ctx.coupling)))
@@ -119,7 +123,7 @@ function _build_dg_workspace(model, mesh, settings, backend, precision, units, v
         update! = rk_update!(backend)
     end
     ws = DGWorkspace(model, mesh, units, precision, backend, layout, q, q_next, res, local_elements,
-                     Tuple(states), [term_name(t) for t in ordered], schedule, locals, monitors,
+                     Tuple(states), [term_name(t) for t in ordered], schedule, ends, locals, monitors,
                      coupling, update!, ghost_fill(mesh, T, backend), 0, 0.0)
     if report
         verbose && preflight(stdout, ws, settings, free)

@@ -15,6 +15,7 @@ include(joinpath(@__DIR__, "..", "dg_meshes.jl"))
 include(joinpath(@__DIR__, "..", "dg_meshes3d.jl"))
 include(joinpath(@__DIR__, "..", "dg_models.jl"))
 include(joinpath(@__DIR__, "..", "oblique_models.jl"))
+include(joinpath(@__DIR__, "..", "magnet_models.jl"))
 
 "A 30 nm gold slab in a closed 3 µm box, an initial pulse, lagged electron heating and a ledger."
 function heated_line(backend)
@@ -174,11 +175,11 @@ cell_3d(backend) = (dg_cell_3d(backend; every = 50)[1], 27e-15)
 ball(backend) = dg_ball(backend; every = 50)
 film(backend) = (dg_film(2, backend; every = 50)[1], 27e-15)
 film_3d(backend) = (dg_film(3, backend; every = 50)[1], 27e-15)
-guide(backend) = dg_guide(2, backend; every = 50)
-guide_3d(backend) = dg_guide(3, backend; every = 50)
-# Cells with complex fields and particles in a beam, stopped while the pulse is inside.
+# Cells with complex fields, particles in a beam and guides, stopped while the pulse is inside.
 oblique(build, D, solver) = backend -> (first(build(D, solver, backend; every = 50)), build === lit_cell ? 42e-15 : 28e-15)
 lit = [Symbol(build, "_$(D)d_", solver) => oblique(build, D, solver) for build in (lit_cell, lit_particle) for D in (2, 3) for solver in (:yee, :dg)]
+guides = [Symbol("guide_$(D)d_", solver) => backend -> lit_guide(D, solver, backend; every = 50) for D in (2, 3) for solver in (:yee, :dg)]
+magnets = [Symbol("magnet_$(D)d_", solver) => backend -> noisy_magnet(D, solver, backend; every = 50) for D in (2, 3) for solver in (:yee, :sheet, :volume)]
 
 "The fields of either kind of workspace, as one array."
 state(ws::MP.YeeWorkspace) = (Array(ws.E), Array(ws.H))
@@ -213,8 +214,8 @@ end
 
 @testset "CPU and CUDA agree in Float64" begin
     builds = (heated_line, dipole_plane, sphere_cell, smoothed_cell, yee_rod, dg_square, dg_rod, dg3d_box, dg3d_sphere,
-              cell, cavity, cell_3d, ball, film, film_3d, guide, guide_3d)
-    for (name, build) in [(nameof.(builds) .=> builds)...; lit]
+              cell, cavity, cell_3d, ball, film, film_3d)
+    for (name, build) in [(nameof.(builds) .=> builds)...; lit; guides; magnets]
         cpu, tstop = build(MP.KernelAbstractions.CPU())
         gpu, _ = build(CUDABackend())
         r_cpu, r_gpu = solve!(cpu; tstop), solve!(gpu; tstop)

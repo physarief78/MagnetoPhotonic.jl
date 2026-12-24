@@ -7,8 +7,8 @@
 """
     SheetFilmGSTC(; max_thickness = 20e-9)
 
-Thin films as sheets, for `NodalDGTD(film = SheetFilmGSTC())`: every [`Box`](@ref) and
-[`Slab`](@ref) of the scene at most `max_thickness` (m) thick along one axis. The mesh leaves
+Thin films as sheets, for `NodalDGTD(film = SheetFilmGSTC())`: every [`Box`](@ref), [`Slab`](@ref)
+and [`Polygon`](@ref) of the scene at most `max_thickness` (m) thick along one axis. The mesh leaves
 the layer of the film empty, and a film element joins each pair of opposite faces. It holds
 the mean E and H of the film and its pole currents, and the fields of the elements on its two
 sides set how the fields vary across it (a generalized sheet transition condition). The film
@@ -77,7 +77,7 @@ function film_layers(scene::Scene{N}, film::Union{SheetFilmGSTC,VolumetricFilm})
     media_by_name(scene)  # include media found only in the gaps
     layers = FilmLayer[]
     for shape in scene.shapes
-        shape isa Union{Slab,Box} || continue
+        shape isa Union{Slab,Box,Polygon} || continue
         lo, hi = bounds(shape, Val(N))
         lo, hi = max.(lo, 0.0), min.(hi, scene.size)
         spans(a) = lo[a] == 0 && hi[a] == scene.size[a]           # the scene can be narrower than a film is thick
@@ -89,7 +89,7 @@ function film_layers(scene::Scene{N}, film::Union{SheetFilmGSTC,VolumetricFilm})
         push!(layers, FilmLayer(only(thin), lo[only(thin)], hi[only(thin)]))
     end
     isempty(layers) && throw(ArgumentError(
-        "no Box or Slab of the scene is at most $(format_length(film.max_thickness)) thick: raise max_thickness of " *
+        "no Box, Slab or Polygon of the scene is at most $(format_length(film.max_thickness)) thick: raise max_thickness of " *
         "$(nameof(typeof(film))) or leave out the film setting"))
     a = layers[1].axis
     all(l -> l.axis == a, layers) || throw(ArgumentError("the films of a scene must share one normal"))
@@ -108,81 +108,52 @@ function film_layers(scene::Scene{N}, film::Union{SheetFilmGSTC,VolumetricFilm})
     return distinct
 end
 
-# A segment fills its bounding interval. In 3D, a rectangle inside the
-# bounding box of a triangle can still lie outside one of its inclined edges.
-intersects_footprint(vertices::NTuple{2}, axis, lo, hi, tol) = true
-function intersects_footprint(vertices::NTuple{3}, axis, lo, hi, tol)
-    b, c = mod1(axis + 1, 3), mod1(axis + 2, 3)
-    for i in 1:3
-        p, q, r = vertices[i], vertices[mod1(i + 1, 3)], vertices[mod1(i + 2, 3)]
-        # Normal in the face plane, pointing into the triangle.
-        x, y = p[c] - q[c], q[b] - p[b]
-        if x * (r[b] - p[b]) + y * (r[c] - p[c]) < 0
-            x, y = -x, -y
-        end
-        u, v = x > 0 ? hi[b] : lo[b], y > 0 ? hi[c] : lo[c]
-        x * (u - p[b]) + y * (v - p[c]) > tol * hypot(x, y) || return false
-    end
-    return true
-end
-
 """
     film_medium(scene, vertices, layer; resolved = false) -> Medium
 
-Partition the prism at every box and slab boundary. On each open sub-box
-the last covering shape is constant, even for a feature smaller than a
-quadrature spacing. Only boxes meeting the footprint in positive area count.
+The one medium of a film layer above the face with the given `vertices`. Its prism is cut at the flat faces of all shapes,
+also where one is smaller than the distance of the quadrature points, and every part has to hold the same medium.
 
-The straight edges of a sheet film cannot follow a sphere or a cylinder. A `resolved` film
-can: this skips the sub-boxes that one may reach, whose elements check their own medium. The
-result is `nothing` if that skips all of them.
+The straight edges of a sheet film cannot follow a sphere or a cylinder. A `resolved` film can: this skips the parts that
+one may reach, whose elements check their own medium. The result is `nothing` if that skips all of them.
 """
 function film_medium(scene::Scene{N}, vertices, layer; resolved = false) where {N}
     a = layer.axis
     lo = ntuple(i -> i == a ? layer.lo : minimum(p -> p[i], vertices), N)
     hi = ntuple(i -> i == a ? layer.hi : maximum(p -> p[i], vertices), N)
     tol = min(1e-10 * maximum(scene.size), 1e-6 * minimum(hi .- lo))
-    cuts = ntuple(i -> [lo[i], hi[i]], N)
-    for shape in scene.shapes
+    here = filter(scene.shapes) do shape
         left, right = bounds(shape, Val(N))
-        all(min.(hi, right) .- max.(lo, left) .> tol) || continue
-        for i in 1:N, x in (left[i], right[i])
-            lo[i] + tol < x < hi[i] - tol && push!(cuts[i], x)
-        end
+        all(min.(hi, right) .- max.(lo, left) .> tol)
     end
-    foreach(sort!, cuts)
+    flat(s) = is_boxlike(s, lo, hi) || N == 3 && s isa Polygon && s.axis == a
+    # The box around a shape with other faces stands in for it.
+    cut = Shape[flat(s) ? s : Box{N}(s.medium, bounds(s, Val(N))...) for s in here]
     medium = nothing
-    for I in CartesianIndices(ntuple(i -> length(cuts[i]) - 1, N))
-        left = ntuple(i -> cuts[i][I[i]], N)
-        right = ntuple(i -> cuts[i][I[i] + 1], N)
-        all(right .- left .> tol) || continue
-        intersects_footprint(vertices, a, left, right, tol) || continue
-        p = (left .+ right) ./ 2
-        here = boxed_medium(scene, p)
-        if here === nothing
+    for p in film_parts(cut, vertices, a, lo, hi)
+        k = findlast(s -> is_inside(s, p), cut)
+        if k !== nothing && !flat(here[k])
             resolved && continue
-            throw(ArgumentError("a curved shape may intersect $layer, where a sheet film has only straight edges. " *
+            throw(ArgumentError("a curved or slanted surface may cut through $layer, where a sheet film has only straight edges. " *
                                 "VolumetricFilm can take a Cylinder along :$(AXIS_NAMES[a])"))
         end
-        medium === nothing || medium == here || throw(ArgumentError(
-            "$layer holds $medium and $here above one face near $p m: the mesh must follow the edges of the film, " *
+        found = k === nothing ? scene.background : here[k].medium
+        medium === nothing || medium == found || throw(ArgumentError(
+            "$layer holds $medium and $found above one face near $p m: the mesh must follow the edges of the film, " *
             "and the layer must hold one medium across its thickness"))
-        medium = here
+        medium = found
     end
     return medium
 end
 
-"The medium that the boxes and slabs of a scene give the point p, or nothing if a curved shape may cover it."
-function boxed_medium(scene::Scene{N}, p) where {N}
-    for shape in Iterators.reverse(scene.shapes)
-        if is_boxlike(shape)
-            is_inside(shape, p) && return shape.medium
-        else
-            lo, hi = bounds(shape, Val(N))
-            all(lo .< p .< hi) && return nothing
-        end
-    end
-    return scene.background
+# A point in each part of a layer over a face: a segment, which fills the box [lo, hi], or a triangle in it.
+# Slivers come from the rounding of the vertices.
+film_parts(shapes, vertices::NTuple{2}, axis, lo, hi) =
+    [(l .+ r) ./ 2 for (l, r) in box_parts(shapes, lo, hi) if prod(r .- l) > 1e-6 * prod(hi .- lo)]
+function film_parts(shapes, vertices::NTuple{3}, axis, lo, hi)
+    b, c = across(axis)
+    face = Polygon(vacuum; points = map(p -> (p[b], p[c]), vertices), axis = AXIS_NAMES[axis])
+    return [p for (p, volume) in prism_parts([shapes; face], axis, lo, hi) if volume > 1e-6 * prod(hi .- lo) && is_inside(face, p)]
 end
 
 """

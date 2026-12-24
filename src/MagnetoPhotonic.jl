@@ -15,16 +15,17 @@ using KernelAbstractions
 using LinearAlgebra: Diagonal, I, SymTridiagonal, Symmetric, UpperTriangular, cholesky, cond, det, dot, eigen, eigvals, ldiv!, lmul!,
                      lu, mul!, norm
 using Printf
-using SparseArrays: sparse
+using SparseArrays: SparseMatrixCSC, dropzeros!, findnz, sparse, spzeros
 using StaticArrays: MArray, MMatrix, MVector
 
 export OpticalUnits, PrecisionPolicy, Float64Precision, MixedPrecision
 export Medium, Drude, Lorentz, CriticalPoint, permittivity, vacuum
-export Scene, Scene1D, Slab, Box, Sphere, Cylinder, add!
+export Scene, Scene1D, Slab, Box, Sphere, Cylinder, Polygon, Strip, cosine_bend, circular_bend, add!
 export MaxwellModel, LinearMaxwell, DispersivePoles, VoigtGyrotropy, PlaneWavePulse, PointDipole
 export HuygensSurfaceSource, PlaneWave, GaussianBeam, incident_spectrum, dipole_spectrum
 export CPML, SphericalPML, Periodic, BlochPeriodic, MurBoundary
-export FluxSpectrum, NearToFarMonitor, FieldTrace, EnergyLedger
+export Ferrimagnet, FourTemperatureLLB, MagneticState, magnetic_state, evolve!
+export FluxSpectrum, NearToFarMonitor, FieldTrace, EnergyLedger, MagnetTrace
 export ModePort, ModeSource, SParameterMonitor, guided_modes
 export YeeFDTD, VolumeAverage, AnisotropicSubpixel
 export NodalDGTD, TriangleMesh, TetrahedronMesh, GmshMesher, generate_mesh, read_msh
@@ -33,7 +34,7 @@ export discretize, step!, solve!, results, fields, set_initial_field!
 
 # The protocol for writing new terms and monitors.
 public AbstractTerm, validate_term, instantiate_term, apply_term!, term_energetics
-public acts_on, runs_at, clock, provides, needs, provided, Lagged, EveryStep, Every
+public acts_on, runs_at, runs_in_stages, clock, provides, needs, provided, just_updated, Lagged, EveryStep, Every
 public refresh_term!, reports_energy, changes_inside, box_weight
 public HStep, EStep, EndStep, StepInfo, RKStage, StageInfo
 public AbstractMonitor, validate_monitor, instantiate_monitor, sample!, result
@@ -44,18 +45,27 @@ include("core/units.jl")
 include("core/precision_policy.jl")
 include("core/schedule.jl")
 include("core/device.jl")
+include("core/random.jl")
 include("materials/laws.jl")
 include("materials/medium.jl")
+include("materials/ferrimagnet.jl")
 include("geometry/primitives.jl")
+include("geometry/polygon.jl")
+include("geometry/parts.jl")
 include("geometry/scenes.jl")
+include("geometry/magnetic_cells.jl")
 include("terms/protocol.jl")
 include("monitors/protocol.jl")
 include("model.jl")
+include("ports/guided_modes.jl")
 include("fdtd/grid.jl")
 include("fdtd/balance_box.jl")
 include("fdtd/raster.jl")
+include("fdtd/whole_cells.jl")
 include("fdtd/subpixel.jl")
+include("fdtd/octants.jl")
 include("fdtd/workspace.jl")
+include("fdtd/ports.jl")
 include("dgtd/reference_triangle.jl")
 include("dgtd/reference_tetrahedron.jl")
 include("dgtd/meshing.jl")
@@ -66,12 +76,16 @@ include("dgtd/mesh.jl")
 include("dgtd/mesh3d.jl")
 include("dgtd/workspace.jl")
 include("dgtd/regions.jl")
+include("dgtd/volume_points.jl")
 include("dgtd/mode_solver.jl")
 include("dgtd/ports.jl")
 include("terms/linear_maxwell.jl")
 include("terms/voigt_gyrotropy.jl")
 include("terms/dispersive_poles.jl")
 include("terms/sheet_film.jl")
+include("terms/volume_energy_map.jl")
+include("terms/four_temperature_llb.jl")
+include("terms/magnetic_state.jl")
 include("terms/plane_wave_pulse.jl")
 include("terms/total_field_box.jl")
 include("terms/incident_waves.jl")
@@ -88,6 +102,7 @@ include("monitors/flux_spectrum.jl")
 include("monitors/near_to_far.jl")
 include("monitors/s_parameters.jl")
 include("monitors/field_trace.jl")
+include("monitors/magnet_trace.jl")
 include("monitors/energy_ledger.jl")
 include("monitors/energy_ledger_dg.jl")
 include("dgtd/bloch.jl")

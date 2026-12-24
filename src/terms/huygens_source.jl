@@ -158,14 +158,14 @@ struct HuygensYeeState{S<:SurfaceSites,K1,K2}
 end
 
 function instantiate_term(p::HuygensSurfaceSource, grid::YeeGrid{N}, ctx) where {N}
-    (; units, model, backend, precision) = ctx
+    (; units, model, backend) = ctx
     box, medium = total_field_box(p, grid), grid_medium(p, model, grid)
     # Along the axis of a plane the surface is one node.
     range = ntuple(a -> box.walls[a][2] ? (box.lo[a], box.lo[a]) : box.walls[a][1] ? (box.hi[a], box.hi[a]) : (box.lo[a], box.hi[a]), 3)
     ends(i) = ntuple(a -> box.spans[a] ? grid.axes[a].nodes[i == 1 ? 1 : end] : grid.axes[a].nodes[range[a][i]], 3)
     size = ntuple(a -> grid.axes[a].nodes[end], N)
     w = on_grid(WaveInMedium(p.wave, medium, BoxRegion(ends(1), ends(2), box.spans), bloch_vector(model, units), size, units), grid)
-    sites(field) = SurfaceSites(w, grid, box, range, field, medium.eps_inf, field_number(model, precision), accum_type(precision), backend)
+    sites(field) = SurfaceSites(w, grid, box, range, field, medium.eps_inf, ctx)
     H, E = sites(:H), sites(:E)
     first, last = extrema(Iterators.flatten((Array(H.delay), Array(E.delay))))
     present = (w.t₀ + (first - WAVE_SPAN) * w.σ - grid.dt, w.t₀ + (last + WAVE_SPAN) * w.σ)
@@ -258,8 +258,18 @@ function axis_delays(ax::YeeAxis, K, dK, x₀, (lo, hi))
     return nodes, halves
 end
 
-function SurfaceSites(w::WaveInMedium, grid::YeeGrid, box, range, field, ε, F, Tacc, backend)
-    T = real(F)
+"The sites with the given coefficients b (terms × sites), without those that the wave leaves alone."
+function SurfaceSites(sites, delay, b, weight, ctx)
+    (; backend, precision) = ctx
+    T, F, Tacc = field_type(precision), field_number(ctx), accum_type(precision)
+    keep = [k for k in eachindex(sites) if any(!iszero, view(b, :, k))]
+    n = length(keep)
+    return SurfaceSites(to_device(backend, Int32.(sites[keep])), to_device(backend, T.(delay[keep])),
+                        to_device(backend, Complex{T}.(reshape(b[:, keep], 1, :, n))), device_zeros(backend, F, n), device_zeros(backend, F, n),
+                        device_zeros(backend, Tacc, n), sites[keep], weight[keep])
+end
+
+function SurfaceSites(w::WaveInMedium, grid::YeeGrid, box, range, field, ε, ctx)
     sites, patches = surface_patches(grid, box, field, ε)
     place = CartesianIndices((array_size(grid)..., 3))
     Ω(ω) = 2 * sin(ω * grid.dt / 2) / grid.dt
@@ -297,13 +307,9 @@ function SurfaceSites(w::WaveInMedium, grid::YeeGrid, box, range, field, ε, F, 
         end
         return C .*= cis.(-(ω - w.ω₀) .* delay)
     end
-    b = pulse_terms(values, w, pulse_tolerance(T); warn = field === :E)
-    keep = [k for k in eachindex(sites) if any(!iszero, view(b, :, k))]
+    b = pulse_terms(values, w, pulse_tolerance(field_type(ctx.precision)); warn = field === :E)
     volume(s) = (I = place[s]; site_volume(grid, field, I[4], Tuple(I)[1:3]) * (field === :E ? ε : 1.0))
-    n = length(keep)
-    return SurfaceSites(to_device(backend, Int32.(sites[keep])), to_device(backend, T.(delay[keep] ./ w.σ)),
-                        to_device(backend, Complex{T}.(reshape(b[:, keep], 1, :, n))), device_zeros(backend, F, n), device_zeros(backend, F, n),
-                        device_zeros(backend, Tacc, n), sites[keep], volume.(sites[keep]))
+    return SurfaceSites(sites, delay ./ w.σ, b, volume.(sites), ctx)
 end
 
 "The value of a complex amplitude in a field: its real part, or the amplitude itself in a complex field."

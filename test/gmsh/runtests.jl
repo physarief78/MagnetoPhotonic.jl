@@ -23,6 +23,8 @@ end
         @test_throws ArgumentError GmshMesher(h_min = 2e-6, h_max = 1e-6)
         @test_throws ArgumentError GmshMesher(curvature_grading = -1)
         @test_throws ArgumentError GmshMesher(growth = 0)
+        @test_throws ArgumentError GmshMesher(h_media = glass => 0.0)
+        @test_throws ArgumentError GmshMesher(h_min = 2e-7, h_media = (glass => 1e-7,))
         @test_throws ArgumentError generate_mesh(model(Scene(size = 1e-6)))
         gmsh.initialize(String[], false)
         try
@@ -121,6 +123,41 @@ end
         end
     end
 
+    @testset "Sizes of single media" begin
+        h_max, h, growth = 0.3e-6, 0.06e-6, 0.3
+        for d in (2, 3)
+            s = Scene(size = (0.5e-6, ntuple(_ -> 1.2e-6, d - 1)...))
+            from, to = (0.0, ntuple(_ -> 0.5e-6, d - 1)...), (0.5e-6, ntuple(_ -> 0.7e-6, d - 1)...)
+            add!(s, Box(glass; from, to))
+            sized(h_media) = generate_mesh(model(s), GmshMesher(; h_max, h_media, growth))
+            mesh, coarse = sized((glass => h,)), sized(())
+            cells(m) = d == 2 ? m.triangles : m.tetrahedra
+            edges(m, cell) = (sqrt(sum(abs2, m.points[a] .- m.points[b])) for (i, a) in enumerate(cell) for b in cell[i+1:end])
+            away(m, cell) = begin                               # the distance of the centroid from the core
+                p = reduce(.+, (m.points[v] for v in cell)) ./ (d + 1)
+                sqrt(sum(abs2, max.(from .- p, p .- to, 0.0)))
+            end
+            excess = maximum(maximum(edges(mesh, c)) / min(h_max, h + growth * away(mesh, c)) for c in cells(mesh))
+            @test excess < 3
+            inside = [sum(edges(mesh, c)) / binomial(d + 1, 2) for c in cells(mesh) if away(mesh, c) == 0]
+            @test 0.7h < sum(inside) / length(inside) < 1.3h
+            far = [sum(edges(mesh, c)) / binomial(d + 1, 2) for c in cells(mesh) if away(mesh, c) > 0.3e-6]
+            @test sum(far) / length(far) > 2h                   # the rest stays coarse
+            fine = generate_mesh(model(s), GmshMesher(; h_max = h))
+            @test length(cells(coarse)) < length(cells(mesh)) < length(cells(fine)) / (d == 2 ? 2 : 4)
+            @test all(>(0), assemble(s, mesh).J)
+            @test sized(glass => h).points == mesh.points       # a single pair also works
+            @test_throws ArgumentError sized((Medium("nowhere"; eps_inf = 3.0) => h,))
+        end
+        # Beside a curved wall and an absorbing layer the smallest of the targets counts.
+        s = Scene(size = (1.6e-6, 1.6e-6))
+        add!(s, Sphere(glass; center = (0.8e-6, 0.8e-6), radius = 0.2e-6))
+        m = model(s; boundaries = (CPML(thickness = 0.3e-6),))
+        count(; kwargs...) = length(generate_mesh(m, GmshMesher(; h_max = 0.2e-6, kwargs...)).triangles)
+        @test count(h_media = (glass => 0.5e-6,)) == count()
+        @test count(h_media = (glass => 0.01e-6,)) > 1.5count()
+    end
+
     @testset "Default curvature grading by dimension" begin
         for (d, n) in ((2, 64), (3, 48))
             s = Scene(size = ntuple(_ -> 1e-6, d))
@@ -179,6 +216,7 @@ end
 include("monitors.jl")
 include("films.jl")
 include("ports.jl")
+include("polygons.jl")
 include("guide.jl")
 include("oblique.jl")
 include("convergence.jl")

@@ -28,11 +28,17 @@ function array_bytes(state)
     for f in fieldnames(typeof(state))
         x = getfield(state, f)
         x isa Union{AbstractArray,Tuple,NamedTuple,FaceSet,FluxSurface,FluxSpectrumState,FluxSpectrumDGState,PortJumps,PortModes,ElementMass,PowerIntegral,
-                    FaceSites,IncidentLine,SurfaceSites,WaveLocal} &&
+                    FaceSites,IncidentLine,SurfaceSites,WaveLocal,SparseRows,ElementGyration,TurnedCurrents,VolumeEnergyMap} &&
             (total += array_bytes(x))
     end
     return total
 end
+array_bytes(::Nothing) = 0
+array_bytes(s::SheetFilmState) = array_bytes(s.fields) + array_bytes(s.film) + array_bytes(s.sources) +
+    (s.gyration isa TurnedCurrents ? array_bytes(s.gyration.gyration) + array_bytes(s.gyration.at_points) : 0)       # its value is in the film
+# The m of the elements belongs to their poles, and the energies to the poles or to the meter.
+array_bytes(p::ElementMagnetization) = sizeof(p.c) + sizeof(p.quadratic) + array_bytes(p.shares)
+array_bytes(p::EnergyShares) = array_bytes(p.rows) + array_bytes(p.meter)
 
 "Bytes in the arrays of a workspace: fields, ε∞ classes, terms and monitors."
 function workspace_bytes(ws)
@@ -64,6 +70,8 @@ end
 
 describe(s) = ""
 describe(s::DispersivePolesState) = " ($(length(s.site_index)) sites, $(length(s.entry_medium)) entries)"
+describe(s::VoigtGyrotropyYeeState) = " ($(length(s.entry)) entries, $(length(s.partner)) couplings, $(s.nterms) terms of the series)"
+describe(s::FourTemperatureLLBState) = " ($(length(s.cells)) cells of $(join(format_length.(s.grid.width), " × ")), every $(s.term.every) steps$(s.term.noise ? ", with noise" : ""))"
 function describe(s::LinearMaxwellState)
     layers = ["$(AXIS_NAMES[a]) $(size(st.coeff, 2))" for (a, st) in enumerate(s.stretch_E) if size(st.coeff, 2) > 0]
     parts = String[]
@@ -107,6 +115,8 @@ function preflight(io::IO, ws::YeeWorkspace{N}, settings::YeeFDTD, free = nothin
             "); stable while courant ≤ ", @sprintf("%.4f", limit), " (", reason, ")")
     media = join(("$(m.name): ε∞ $(m.eps_inf), $(length(m.poles)) pole$(length(m.poles) == 1 ? "" : "s")" for m in r.media), "; ")
     println(io, "  media     ", media, "; ", length(r.mixed_site), " mixed E sites")
+    whole = count(s -> s isa WholeCells, ws.model.scene.shapes)
+    whole > 0 && println(io, "  metals    $whole curved shape$(whole == 1 ? "" : "s") built from whole cells")
     t = ws.material.tensor
     settings.subpixel isa AnisotropicSubpixel && println(io, "  subpixel  anisotropic: ",
         t === nothing ? "no site with off-diagonal ε̃∞⁻¹" :
@@ -147,11 +157,19 @@ function describe(s::LinearMaxwellDG3DState)
     return " ($(length(s.straight)) straight and $(length(s.curved)) curved tetrahedra)"
 end
 
-describe(s::ModeSourceDGState) = @sprintf(" (mode %d at the %s, effective index %.6g%+.2gi)", s.mode, s.section.port,
+describe(s::Union{ModeSourceDGState,ModeSourceYeeState}) = @sprintf(" (mode %d at the %s, effective index %.6g%+.2gi)", s.mode, s.section.port,
                                           s.section.port.direction * real(s.index), s.section.port.direction * imag(s.index))
 
 describe(s::HuygensYeeState) = " ($(length(s.H.site) + length(s.E.site)) sites, $(size(s.E.b, 2)) terms of the pulse)"
 describe(s::HuygensDGState) = " ($(size(s.view.delay, 2)) faces, $(size(s.view.b, 2)) terms of the pulse)"
+
+"Where the magnetization of a model comes from."
+function describe_magnetization(model)
+    m = gyrotropy(all_terms(model)).magnetization
+    m isa Tuple && return "magnetization (mˣ, mʸ, mᶻ) = $m"
+    m === nothing || return "magnetization from a $(m isa Function ? "function of the position" : nameof(typeof(m))), constant in time"
+    return "magnetization from $(term_name(only(t for t in all_terms(model) if :magnetization in provides(t))))"
+end
 
 "The film elements of a mesh: how many of each medium and thickness."
 function describe_films(f::FilmMesh, u)
@@ -190,13 +208,13 @@ function preflight(io::IO, ws::DGWorkspace, settings::NodalDGTD, free = nothing)
                   for (md, n) in zip(m.media, counts)), "; ")
     println(io, "  media     ", media)
     m.film === nothing || println(io, "  films     ", describe_films(m.film, u))
-    M = magnetization(all_terms(ws.model))
-    M === nothing || println(io, "  gyrotropy magnetization (mˣ, mʸ, mᶻ) = ", M)
+    gyrotropy(all_terms(ws.model)) === nothing || println(io, "  gyrotropy ", describe_magnetization(ws.model))
     name(state) = ws.term_names[findfirst(s -> s === state, ws.states)]
     names = [name(state) * describe(state) for state in ws.schedule]
-    fused = [name(s) for s in ws.states if !any(x -> x === s, ws.schedule) && runs_at(s, RKStage())]
+    fused = [name(s) for s in ws.states if !any(x -> x === s, ws.schedule) && dg_local(s) !== nothing]
     println(io, "  stage     ", join(names, ", "), isempty(fused) ? "" :
             "; " * join(fused, ", ") * " inside its element kernels")
+    isempty(ws.ends) || println(io, "  end step  ", join((name(state) * describe(state) for (state, _) in ws.ends), ", "))
     monitors = ws.model.monitors
     labels = monitors isa NamedTuple ? keys(monitors) : 1:length(monitors)
     println(io, "  monitors  ", isempty(monitors) ? "—" :
