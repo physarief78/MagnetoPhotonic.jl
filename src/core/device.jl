@@ -46,6 +46,7 @@ WorkVector{N,T}(::UndefInitializer) where {N,T} = WorkArray(MVector{N,T}(undef))
 WorkMatrix{M,N,T}(::UndefInitializer) where {M,N,T} = WorkArray(MMatrix{M,N,T}(undef))
 Base.zero(::Type{WorkVector{N,T}}) where {N,T} = WorkArray(zero(MVector{N,T}))
 Base.zero(::Type{WorkMatrix{M,N,T}}) where {M,N,T} = WorkArray(zero(MMatrix{M,N,T}))
+Base.eltype(::Type{<:WorkArray{S,T}}) where {S,T} = T
 
 "The position of an element in the memory of a work array."
 @inline function work_index(::WorkVector{N}, i) where {N}

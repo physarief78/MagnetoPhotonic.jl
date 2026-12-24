@@ -615,7 +615,7 @@ function column_shares(p::VolumePoints{D,K}, source) where {D,K}
     exact, rows = inv(quadratic_gram(K)), Vector{Tuple{Int,Float64}}[]
     for k in axes(p.volume, 2)
         parts = element_columns(p, k, source)
-        moments = reduce(hcat, (collect(x) for (_, x) in parts))                    # polynomials × columns
+        moments = stack(x for (_, x) in parts)                                      # polynomials × columns
         weights = (source isa CellColumns && !p.curved[k] ? exact : inv(point_gram(p, k))) * moments
         append!(rows, [[(column, weights[l, n]) for (n, (column, _)) in enumerate(parts)] for l in axes(weights, 1)])
     end

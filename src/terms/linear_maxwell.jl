@@ -417,7 +417,7 @@ end
     (; face_nodes, exterior, Dr, Ds, lift, metric, face, inv_eps, Z) = ops
     @inbounds begin
         rx, sx, ry, sy = metric[1, k], metric[2, k], metric[3, k], metric[4, k]
-        fH, hr, hs = zero(MVector{NP,T}), zero(MVector{NP,T}), zero(MVector{NP,T})
+        fH, hr, hs = zero(WorkVector{NP,T}), zero(WorkVector{NP,T}), zero(WorkVector{NP,T})
         for j in 1:NN                                   # the padded columns of Dr and Ds are zero
             Ex, Ey, Hz = q[j, 1, k], q[j, 2, k], q[j, 3, k]
             ur, us = ry * Ex - rx * Ey, sy * Ex - sx * Ey
@@ -428,14 +428,14 @@ end
                 hs[i] = muladd(ds, Hz, hs[i])
             end
         end
-        fx, fy = zero(MVector{NP,T}), zero(MVector{NP,T})
+        fx, fy = zero(WorkVector{NP,T}), zero(WorkVector{NP,T})
         @simd ivdep for i in 1:NP
             fx[i] = ry * hr[i] + sy * hs[i]
             fy[i] = -(rx * hr[i] + sx * hs[i])
         end
         Zk = Z[k]
         for f in 1:3
-            w = zero(MVector{NP,T})
+            w = zero(WorkVector{NP,T})
             ax, ay, bh = face[3, f, k], face[4, f, k], face[5, f, k]
             for l in 1:NF
                 p = (f - 1) * NF + l
@@ -493,8 +493,8 @@ end
     T = typeof(a)
     (; face_nodes, exterior, VqDr, VqDs, Gq, Pq, liftq, Vf, nq, sJq, Wk, inv_eps, Z, upwind) = ops
     @inbounds begin
-        xr, xs, yr, ys = zero(MVector{NQ,T}), zero(MVector{NQ,T}), zero(MVector{NQ,T}), zero(MVector{NQ,T})
-        hr, hs = zero(MVector{NQ,T}), zero(MVector{NQ,T})
+        xr, xs, yr, ys = zero(WorkVector{NQ,T}), zero(WorkVector{NQ,T}), zero(WorkVector{NQ,T}), zero(WorkVector{NQ,T})
+        hr, hs = zero(WorkVector{NQ,T}), zero(WorkVector{NQ,T})
         for j in 1:NN                                   # the padded columns are zero
             Ex, Ey, Hz = q[j, 1, k], q[j, 2, k], q[j, 3, k]
             @simd ivdep for p in 1:NQ
@@ -507,7 +507,7 @@ end
                 hs[p] = muladd(ds, Hz, hs[p])
             end
         end
-        fx, fy, fH = zero(MVector{NP,T}), zero(MVector{NP,T}), zero(MVector{NP,T})
+        fx, fy, fH = zero(WorkVector{NP,T}), zero(WorkVector{NP,T}), zero(WorkVector{NP,T})
         for p in 1:NQ
             Jrx, Jsx, Jry, Jsy = Gq[p, 1, c], Gq[p, 2, c], Gq[p, 3, c], Gq[p, 4, c]
             vx = Jry * hr[p] + Jsy * hs[p]                                     # J ∂_y Hᶻ
@@ -521,7 +521,7 @@ end
             end
         end
         Zk = Z[k]
-        jx, jy, jh = zero(MVector{NF,T}), zero(MVector{NF,T}), zero(MVector{NF,T})
+        jx, jy, jh = zero(WorkVector{NF,T}), zero(WorkVector{NF,T}), zero(WorkVector{NF,T})
         for f in 1:3
             for l in 1:NF
                 fp = (f - 1) * NF + l
@@ -544,7 +544,7 @@ end
                 end
             end
         end
-        gx, gy, gH = zero(MVector{NP,T}), zero(MVector{NP,T}), zero(MVector{NP,T})
+        gx, gy, gH = zero(WorkVector{NP,T}), zero(WorkVector{NP,T}), zero(WorkVector{NP,T})
         for j in 1:NN
             ux, uy, uH = fx[j], fy[j], fH[j]
             @simd ivdep for i in 1:NP
@@ -950,8 +950,8 @@ end
 # ---------------------------------------------------------------------------------------
 # 3D CPU: one work-item per tetrahedron, SIMD over padded nodes.
 
-@inline function zero_mvec(::Type{T}, ::Val{N}) where {T,N}
-    v = MVector{N,T}(undef)
+@inline function zero_work(::Type{T}, ::Val{N}) where {T,N}
+    v = WorkVector{N,T}(undef)
     @inbounds @simd ivdep for i in 1:N
         v[i] = zero(T)
     end
@@ -976,8 +976,8 @@ end
         asx, asy, asz = vol[4, k], vol[5, k], vol[6, k]
         atx, aty, atz = vol[7, k], vol[8, k], vol[9, k]
         invJ = vol[10, k]
-        cE1, cE2, cE3 = zero_mvec(T, Val(NP)), zero_mvec(T, Val(NP)), zero_mvec(T, Val(NP))
-        cH1, cH2, cH3 = zero_mvec(T, Val(NP)), zero_mvec(T, Val(NP)), zero_mvec(T, Val(NP))
+        cE1, cE2, cE3 = zero_work(T, Val(NP)), zero_work(T, Val(NP)), zero_work(T, Val(NP))
+        cH1, cH2, cH3 = zero_work(T, Val(NP)), zero_work(T, Val(NP)), zero_work(T, Val(NP))
         for j in 1:NN
             Ex, Ey, Ez = q[j, 1, k], q[j, 2, k], q[j, 3, k]
             Hx, Hy, Hz = q[j, 4, k], q[j, 5, k], q[j, 6, k]
@@ -999,8 +999,8 @@ end
                 cE3[i] = muladd(ds, wE1, muladd(-dr, wE2, cE3[i]))
             end
         end
-        f1, f2, f3 = zero_mvec(T, Val(NP)), zero_mvec(T, Val(NP)), zero_mvec(T, Val(NP))
-        f4, f5, f6 = zero_mvec(T, Val(NP)), zero_mvec(T, Val(NP)), zero_mvec(T, Val(NP))
+        f1, f2, f3 = zero_work(T, Val(NP)), zero_work(T, Val(NP)), zero_work(T, Val(NP))
+        f4, f5, f6 = zero_work(T, Val(NP)), zero_work(T, Val(NP)), zero_work(T, Val(NP))
         @simd ivdep for i in 1:NP
             h1, h2, h3 = cH1[i], cH2[i], cH3[i]
             e1, e2, e3 = cE1[i], cE2[i], cE3[i]
@@ -1066,10 +1066,10 @@ end
     (; face_nodes, exterior, Vq, Pq, Vf, liftq, D_c, invJq, nq, sJq, upwind, inv_eps) = ops
     @inbounds begin
         # 1. Lift upwind face fluxes at S₃-symmetric face quadrature points.
-        r1, r2, r3 = zero_mvec(T, Val(NP)), zero_mvec(T, Val(NP)), zero_mvec(T, Val(NP))
-        r4, r5, r6 = zero_mvec(T, Val(NP)), zero_mvec(T, Val(NP)), zero_mvec(T, Val(NP))
-        j1, j2, j3 = zero_mvec(T, Val(NF)), zero_mvec(T, Val(NF)), zero_mvec(T, Val(NF))
-        j4, j5, j6 = zero_mvec(T, Val(NF)), zero_mvec(T, Val(NF)), zero_mvec(T, Val(NF))
+        r1, r2, r3 = zero_work(T, Val(NP)), zero_work(T, Val(NP)), zero_work(T, Val(NP))
+        r4, r5, r6 = zero_work(T, Val(NP)), zero_work(T, Val(NP)), zero_work(T, Val(NP))
+        j1, j2, j3 = zero_work(T, Val(NF)), zero_work(T, Val(NF)), zero_work(T, Val(NF))
+        j4, j5, j6 = zero_work(T, Val(NF)), zero_work(T, Val(NF)), zero_work(T, Val(NF))
         for f in 1:4
             α, Zm, Zp = upwind[1, f, k], upwind[2, f, k], upwind[3, f, k]
             for l in 1:NF
@@ -1096,8 +1096,8 @@ end
             end
         end
         # 2. Apply on-the-fly WADG mass inverse Wₖ = Pq diag(1/J) Vq to lifted upwind fluxes.
-        g1, g2, g3 = zero_mvec(T, Val(NP)), zero_mvec(T, Val(NP)), zero_mvec(T, Val(NP))
-        g4, g5, g6 = zero_mvec(T, Val(NP)), zero_mvec(T, Val(NP)), zero_mvec(T, Val(NP))
+        g1, g2, g3 = zero_work(T, Val(NP)), zero_work(T, Val(NP)), zero_work(T, Val(NP))
+        g4, g5, g6 = zero_work(T, Val(NP)), zero_work(T, Val(NP)), zero_work(T, Val(NP))
         for p in 1:NQ
             v1 = v2 = v3 = v4 = v5 = v6 = zero(T)
             for j in 1:NN

@@ -70,7 +70,7 @@ function DGPortSection(port::ModePort, m::AbstractDGMesh{D}, ctx) where {D}
     λ = face_coordinates(m.ref, 1)
     all(f -> face_coordinates(m.ref, f) ≈ λ, 1:D+1) || error("the faces of the reference element have different nodes")
     x = coordinates(m)
-    positions = [reduce(hcat, (x[t][m.ref.face_nodes[:, f], k] for t in across)) for (k, f) in faces]
+    positions = [stack(x[t][m.ref.face_nodes[:, f], k] for t in across) for (k, f) in faces]        # nodes × axes
     mass = [port_face_mass(m, k, f) for (k, f) in faces]
     media, media_index = m.film === nothing ? (m.media, md -> md) : port_media(m)
     medium = [m.medium[k] for (k, _) in faces]
