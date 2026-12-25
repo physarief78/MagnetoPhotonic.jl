@@ -61,6 +61,7 @@ function discretize(model::MaxwellModel{<:Scene{N}}, settings::YeeFDTD; backend 
     field() = device_zeros(backend, field_number(model, precision), array_size(grid)..., 3)
     ws = YeeWorkspace(model, grid, raster, material, units, precision, backend, field(), field(),
                       Tuple(states), [term_name(t) for t in ordered], schedule, monitors, coupling, 0, 0.0)
+    foreach(s -> check_time_step(s, ws), ws.states)
     verbose && preflight(stdout, ws, settings, free)
     warn_memory(ws, free)
     return ws

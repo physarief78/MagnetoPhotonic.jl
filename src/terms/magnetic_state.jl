@@ -44,14 +44,18 @@ end
 Base.show(io::IO, s::MagneticState) = print(io, "MagneticState of $(length(s.cells)) cells at $(format_time(s.t))")
 
 """
-    magnetic_state(ws) -> MagneticState
+    magnetic_state(ws) -> MagneticState or SpinState
 
-The state of the magnet of a run with a [`FourTemperatureLLB`](@ref), with all the light absorbed so far. The run
-itself stays as it is.
+The state of the magnet of a run: a [`MagneticState`](@ref) from a [`FourTemperatureLLB`](@ref), with all the light absorbed so
+far, or a [`SpinState`](@ref) from a [`DynamicLLG`](@ref). The run itself stays as it is.
 """
 function magnetic_state(ws)
     s = magnet_of(ws.states)
-    s === nothing && throw(ArgumentError("the model has no FourTemperatureLLB"))
+    s === nothing && throw(ArgumentError("the model has no magnet: add a FourTemperatureLLB or a DynamicLLG"))
+    return snapshot(s, ws)
+end
+
+function snapshot(s::FourTemperatureLLBState, ws)
     cells, substeps, t = copy(s.cells), s.substeps, s.term
     if ws.n > s.done                                    # the light since the last window
         absorbed = absorbed_energy!(similar(s.absorbed), s.heat)
@@ -62,9 +66,9 @@ function magnetic_state(ws)
                          si(ws.units, ws.t, Time()), substeps)
 end
 
-"The state of the FourTemperatureLLB among the states of a workspace, or nothing."
+"The state of the magnet among the states of a workspace, or nothing."
 function magnet_of(states)
-    i = findfirst(s -> s isa FourTemperatureLLBState, states)
+    i = findfirst(s -> s isa Union{FourTemperatureLLBState,DynamicLLGState}, states)
     return i === nothing ? nothing : states[i]
 end
 
@@ -81,16 +85,16 @@ function cells_from(state::MagneticState, t::FourTemperatureLLB, grid, number)
     return [MagnetCell(c.Te, c.Tl, c.Ts, c.m, c.Te > hot ? c.sense : 0.0, 0.0, 0.0) for c in cells]
 end
 
-function check_same_magnet(state::MagneticState, medium, grid)
+function check_same_magnet(state, medium, grid)
     a, b = state.grid, grid
     same = a.count == b.count && all(abs.(a.lo .- b.lo) .≤ 1e-6 .* b.width) && all(abs.(a.width .- b.width) .≤ 1e-6 .* b.width)
     same && state.medium == medium || throw(ArgumentError(
-        "the MagneticState belongs to another magnet: the medium, the box around its shapes and the size of the cells must be the same"))
+        "the $(nameof(typeof(state))) belongs to another magnet: the medium, the box around its shapes and the size of the cells must be the same"))
     return nothing
 end
 
 "The positions in the state of the cells `number`, or of the nearest cell for one at the rim that the state lacks."
-function nearest_cells(state::MagneticState, number)
+function nearest_cells(state, number)
     at = Dict(c => i for (i, c) in enumerate(state.number))
     centres = [cell_centre(state.grid, c) for c in state.number]
     return [get(at, c) do
@@ -100,18 +104,19 @@ function nearest_cells(state::MagneticState, number)
 end
 
 # A state that turns the light: VoigtGyrotropy(magnetization = state).
-checked_magnetization(s::MagneticState) = s
+checked_magnetization(s::Union{MagneticState,SpinState}) = s
 largest_magnetization(t::VoigtGyrotropy{MagneticState}, model, m, units) = sum(abs.(optical_weights(t.magnetization.magnet)) .* LARGEST_ORDER)
-function magnetization_columns(t::VoigtGyrotropy{MagneticState}, ctx)
+function magnetization_columns(t::VoigtGyrotropy{<:Union{MagneticState,SpinState}}, ctx)
     s = t.magnetization
-    s.medium === nothing && throw(ArgumentError("the MagneticState has cells of its own, not those of a scene"))
+    (; medium) = s
+    medium === nothing && throw(ArgumentError("the $(nameof(typeof(s))) has cells of its own, not those of a scene"))
     scene = ctx.model.scene
     N = length(scene.size)
     periodic = periodic_axes(ctx.model, Val(N))
-    grid = MagneticCells(scene, s.medium, s.grid.width, ntuple(a -> a ≤ N && periodic[a], 3))
-    check_same_magnet(s, s.medium, grid)
+    grid = MagneticCells(scene, medium, s.grid.width, ntuple(a -> a ≤ N && periodic[a], 3))
+    check_same_magnet(s, medium, grid)
     number = collect(1:length(grid))
-    return CellColumns(grid, Dict(c => c for c in number), s.medium, optical_columns(s)[:, nearest_cells(s, number)]), nothing
+    return CellColumns(grid, Dict(c => c for c in number), medium, optical_columns(s)[:, nearest_cells(s, number)]), nothing
 end
 
 "The magnetization that turns the light, 3 × cells along the axes of the scene."
@@ -123,8 +128,9 @@ function optical_columns(s::MagneticState)
     return m
 end
 
-"A vector given along (easy axis, next, next but one) in the axes of the scene."
+"A vector given along (easy axis, next, next but one) in the axes of the scene, and the other way round."
 along_scene(v, axis) = ntuple(a -> v[mod1(a - axis + 1, 3)], 3)
+@inline along_easy_axis(v, axis) = @inbounds (v[axis], v[mod1(axis + 1, 3)], v[mod1(axis + 2, 3)])
 
 """
     fields(state::MagneticState)
@@ -143,14 +149,21 @@ function fields(s::MagneticState)
             m_TM = vectors(1), m_RE = vectors(2), m = optical_columns(s), absorbed = column(c -> c.absorbed), lost = column(c -> c.lost))
 end
 
-"The values of a cell that a trace records, times the share of the cell in the volume."
+"The values of a cell of the LLB equation that a trace records, times the share of the cell in the volume."
 @inline trace_values(c::MagnetCell, share) = share .* (c.Te, c.Tl, c.Ts[1], c.Ts[2], c.m[1][1], c.m[2][1], c.absorbed, c.lost)
 const TRACE_NAMES = (:Te, :Tl, :Ts_TM, :Ts_RE, :m_TM, :m_RE, :absorbed, :lost)
+trace_names(::FourTemperatureLLBState) = TRACE_NAMES
 
 "The mean over the volume of the magnet of the values of `trace_values`."
 trace_mean(cells, share) = mapreduce(trace_values, (a, b) -> a .+ b, cells, share; init = ntuple(_ -> 0.0, length(TRACE_NAMES)))
 
-trace_table(t, rows) = merge((; t), NamedTuple{TRACE_NAMES}(ntuple(i -> [r[i] for r in rows], length(TRACE_NAMES))))
+trace_mean(s::FourTemperatureLLBState, share) = trace_mean(s.cells, share)
+
+trace_table(t, rows, names) = merge((; t), NamedTuple{names}(ntuple(i -> [r[i] for r in rows], length(names))))
+
+"The numbers of the cells of a magnet and its volume in them (m³), and the time (internal units) that its state belongs to."
+magnet_volumes(s::FourTemperatureLLBState) = s.heat.number, s.heat.volume
+magnet_time(s::FourTemperatureLLBState, ws) = s.done * time_step(ws)
 
 """
     evolve!(state, duration; power = nothing, step = 1e-16, noise = false, every = duration / 200, backend = CPU())
@@ -158,13 +171,14 @@ trace_table(t, rows) = merge((; t), NamedTuple{TRACE_NAMES}(ntuple(i -> [r[i] fo
 Let the cells of a [`MagneticState`](@ref) evolve by `duration` (s) in steps of at most `step` (s), without light or
 with the absorbed power `power(t)` (W/m³) in every cell, t (s) from now on. Returns the means over the volume of the
 magnet at every multiple of `every` (s): the time `t`, the temperatures `Te`, `Tl`, `Ts_TM`, `Ts_RE` (K), the easy-axis
-components `m_TM` and `m_RE`, and the heat `absorbed` and `lost` to the substrate (J/m³).
+components `m_TM` and `m_RE`, and the heat `absorbed` and `lost` to the substrate (J/m³). A pulse needs the steps of 0.1 fs. While a
+magnet cools, 1 to 4 fs are enough.
 """
 function evolve!(state::MagneticState, duration; power = nothing, step = 1e-16, noise::Bool = false, every = nothing, backend = CPU())
     T = to_si(duration, Time())
     isfinite(T) && T ≥ 0 || throw(ArgumentError("the duration must not be negative; got $duration"))
     n = ceil(Int, T / checked_step(step) - 1e-9)
-    n == 0 && return trace_table([state.t], [trace_mean(state.cells, state.volume ./ sum(state.volume))])
+    n == 0 && return trace_table([state.t], [trace_mean(state.cells, state.volume ./ sum(state.volume))], TRACE_NAMES)
     dt = T / n
     stride = every === nothing ? max(1, n ÷ 200) : max(1, round(Int, to_si(every, Time()) / dt))
     g, device = state.magnet, x -> to_device(backend, x)
@@ -189,13 +203,13 @@ function evolve!(state::MagneticState, duration; power = nothing, step = 1e-16, 
     end
     copyto!(state.cells, Array(cells))
     state.t += T
-    return trace_table(t, rows)
+    return trace_table(t, rows, TRACE_NAMES)
 end
 
 @kernel function evolve_batch!(cells, @Const(volume), @Const(number), @Const(table), @Const(power), g, dt, steps, done, seed, ::Val{noise}) where {noise}
     c = @index(Global)
     @inbounds begin
         random = noise ? (s -> (normals(seed, number[c], done + s), volume[c])) : nothing
-        cells[c] = advance(g, table, cells[c], s -> (@inbounds power[s]), steps, dt, random)
+        cells[c] = advance(g, table, cells[c], s -> (@inbounds power[s]), (0.0, 0.0, 0.0), steps, dt, random)
     end
 end

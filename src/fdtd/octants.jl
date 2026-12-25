@@ -62,7 +62,7 @@ end
 function OctantMedia(scene::Scene{N}, grid::YeeGrid{N}, r::Raster) where {N}
     painted = painted_shapes(scene, grid)
     id = Dict(m.name => UInt8(i) for (i, m) in enumerate(r.media))
-    return OctantMedia(grid, r, painted, [bounds(s, Val(N)) for s in painted], id, id[scene.background.name],
+    return OctantMedia(grid, r, painted, NTuple{2,NTuple{N,Float64}}[bounds(s, Val(N)) for s in painted], id, id[scene.background.name],
                        Dict{NTuple{6,Int},Vector{Tuple{UInt8,Float64}}}())
 end
 

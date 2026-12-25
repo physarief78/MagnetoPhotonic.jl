@@ -137,6 +137,20 @@ step, or [`Lagged`](@ref)`(name)` for the value from the previous step.
 needs(::AbstractTerm) = ()
 
 """
+    uses(term) -> Tuple{Vararg{Symbol}}
+
+Coupling quantities that the term reads if another term of the model provides them, which then runs first.
+"""
+uses(::AbstractTerm) = ()
+
+"""
+    check_time_step(state, ws)
+
+Called once the time step of a workspace is known: throw an error if the term cannot follow it. Does nothing by default.
+"""
+check_time_step(state, ws) = nothing
+
+"""
     Lagged(name)
 
 A need for the value of `name` from the previous step. A cycle of couplings, such as

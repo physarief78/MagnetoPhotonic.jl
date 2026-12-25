@@ -11,6 +11,7 @@ is at tag `v0.3.0`.
 module MagnetoPhotonic
 
 using Adapt: Adapt
+using ForwardDiff: Dual, partials
 using KernelAbstractions
 using LinearAlgebra: Diagonal, I, SymTridiagonal, Symmetric, UpperTriangular, cholesky, cond, det, dot, eigen, eigvals, ldiv!, lmul!,
                      lu, mul!, norm
@@ -25,6 +26,7 @@ export MaxwellModel, LinearMaxwell, DispersivePoles, VoigtGyrotropy, PlaneWavePu
 export HuygensSurfaceSource, PlaneWave, GaussianBeam, incident_spectrum, dipole_spectrum
 export CPML, SphericalPML, Periodic, BlochPeriodic, MurBoundary
 export Ferrimagnet, FourTemperatureLLB, MagneticState, magnetic_state, evolve!
+export DynamicLLG, SpinState, Zeeman, UniaxialAnisotropy, Exchange, InverseFaradayTorque
 export FluxSpectrum, NearToFarMonitor, FieldTrace, EnergyLedger, MagnetTrace
 export ModePort, ModeSource, SParameterMonitor, guided_modes
 export YeeFDTD, VolumeAverage, AnisotropicSubpixel
@@ -34,8 +36,9 @@ export discretize, step!, solve!, results, fields, set_initial_field!
 
 # The protocol for writing new terms and monitors.
 public AbstractTerm, validate_term, instantiate_term, apply_term!, term_energetics
-public acts_on, runs_at, runs_in_stages, clock, provides, needs, provided, just_updated, Lagged, EveryStep, Every
-public refresh_term!, reports_energy, changes_inside, box_weight
+public acts_on, runs_at, runs_in_stages, clock, provides, needs, uses, provided, just_updated, Lagged, EveryStep, Every
+public refresh_term!, reports_energy, changes_inside, check_time_step, box_weight
+public MagneticEnergy, energy_density, couples_cells
 public HStep, EStep, EndStep, StepInfo, RKStage, StageInfo
 public AbstractMonitor, validate_monitor, instantiate_monitor, sample!, result
 public internal, si, to_si, unit_scale
@@ -85,6 +88,10 @@ include("terms/dispersive_poles.jl")
 include("terms/sheet_film.jl")
 include("terms/volume_energy_map.jl")
 include("terms/four_temperature_llb.jl")
+include("terms/magnetic_energies.jl")
+include("terms/dynamic_llg.jl")
+include("terms/inverse_faraday.jl")
+include("terms/spin_state.jl")
 include("terms/magnetic_state.jl")
 include("terms/plane_wave_pulse.jl")
 include("terms/total_field_box.jl")

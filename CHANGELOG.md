@@ -217,6 +217,40 @@ Stop 4.1 (magnets heated by light, ports on Yee grids and polygons, in both solv
 - `GmshMesher(h_media = (medium => h,))` gives the elements of a medium a size of their own.
 - New examples `switch_and_read.jl` (a pulse reverses a GdFeCo film, and a probe reads it) and `y_branch.jl`.
 
+Stop 4.2 (ferromagnets and the inverse Faraday effect, on the CPU and on CUDA):
+
+- New term `DynamicLLG(medium; saturation, damping, cell, energies)`: the magnetization of a ferromagnet follows the
+  Landau–Lifshitz–Gilbert equation in the field of the simulation and acts back on it, so spin waves, ferromagnetic
+  resonance and their radiation come out of Maxwell's equations. Yee grids in 1D, 2D and 3D and 3D meshes of `NodalDGTD`.
+- Each step is an implicit midpoint rule with an exact solution: |m| = 1 to rounding, and the damping never adds energy.
+  On Yee grids the energy of the field, the magnet and the losses adds up to rounding errors, also with surfaces that cut the
+  cells of the grid.
+- The energies `Zeeman`, `UniaxialAnisotropy` and `Exchange`, and those a user adds with one formula: the effective field
+  comes from automatic differentiation. This needs the package ForwardDiff, a new dependency.
+- `temperature` adds the heat bath of the stochastic LLG equation.
+- New term `InverseFaradayTorque(medium; strength, wavelength)`: circular light acts on the magnetization like a magnetic
+  field along its spin. For a `DynamicLLG` or a `FourTemperatureLLB`, in both solvers and in films of both kinds.
+- `SpinState` holds the magnetization of a ferromagnet as `MagneticState` does for a ferrimagnet: `magnetic_state(ws)` takes it from a
+  run, `evolve!` moves it without light, and it starts another run or turns a probe. Built from numbers alone, it is a small
+  simulator for blocks of spins.
+- Changed (results with `noise = true`): the heat bath of the `FourTemperatureLLB` leads to thermal equilibrium exactly. The random field of
+  v0.3.0 made the fluctuations of the ferrimagnet across its easy axis about 1.2 times too strong at 300 K. Near the threshold the heat
+  bath now decides more often which cells switch: of cells of 4 × 20 × 20 nm³, 10 to 90 % switch between 217 and 228 MJ/m³ absorbed, and
+  between 216 and 218 MJ/m³ with the rules of v0.3.0.
+- Fixed (changes results): close to full order the `FourTemperatureLLB` stops the growth of |m|. As in v0.3.0, it stopped the turning of m
+  with it, so a cold magnet stood still: 10 T for 100 fs turned it by 1e-4 rad in place of 0.176. Now m turns freely, and moments that
+  recover from m = 0 in random directions reach the easy axis within some nanoseconds. Without noise and without a field across m, the state after a
+  pulse changes by less than 2e-6, and by 5e-4 at the threshold of switching.
+- The sublattices of the `FourTemperatureLLB` turn by the midpoint rule in the field that they share. Their exchange, up to 3000 T, turns m by half a
+  radian in 1 fs, for which the explicit steps of v0.3.0 are unstable; the rule above had hidden this. Now the slow motion of the magnet is right
+  to 1e-4 in steps of 1 fs and to 4e-3 in steps of 4 fs.
+- A ferromagnet may reach through the absorbing layers of a Yee grid. Slow waves of a strong magnet can grow there in a long run unless
+  the layer has a shift (`alpha_max`), and `discretize` warns about it.
+- Fixed: a magnet that is the background of a scene without shapes stopped with an error on Yee grids.
+- New in the protocol: `uses(term)` names quantities that a term reads if another one provides them, and `check_time_step(state, ws)` runs
+  once the time step is known.
+- New examples `ferromagnetic_resonance.jl` and `light_driven_precession.jl`.
+
 ## v0.3.0 - 2026-12-07
 
 - Fixed (changes results): the magneto-optic probe update. In v0.2.0 the diagonal pole state

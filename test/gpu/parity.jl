@@ -180,6 +180,8 @@ oblique(build, D, solver) = backend -> (first(build(D, solver, backend; every = 
 lit = [Symbol(build, "_$(D)d_", solver) => oblique(build, D, solver) for build in (lit_cell, lit_particle) for D in (2, 3) for solver in (:yee, :dg)]
 guides = [Symbol("guide_$(D)d_", solver) => backend -> lit_guide(D, solver, backend; every = 50) for D in (2, 3) for solver in (:yee, :dg)]
 magnets = [Symbol("magnet_$(D)d_", solver) => backend -> noisy_magnet(D, solver, backend; every = 50) for D in (2, 3) for solver in (:yee, :sheet, :volume)]
+ferromagnets = [Symbol("spins_$(D)d_", solver) => backend -> (first(lit_ferromagnet(D, solver, backend; every = 50)), 25e-15)       # the pulse is in the film
+                for (D, solver) in ((1, :yee), (2, :yee), (3, :yee), (3, :dg))]
 
 "The fields of either kind of workspace, as one array."
 state(ws::MP.YeeWorkspace) = (Array(ws.E), Array(ws.H))
@@ -215,7 +217,8 @@ end
 @testset "CPU and CUDA agree in Float64" begin
     builds = (heated_line, dipole_plane, sphere_cell, smoothed_cell, yee_rod, dg_square, dg_rod, dg3d_box, dg3d_sphere,
               cell, cavity, cell_3d, ball, film, film_3d)
-    for (name, build) in [(nameof.(builds) .=> builds)...; lit; guides; magnets]
+    for (name, build) in [(nameof.(builds) .=> builds)...; lit; guides; magnets; ferromagnets]
+        isempty(ARGS) || string(name) in ARGS || continue
         cpu, tstop = build(MP.KernelAbstractions.CPU())
         gpu, _ = build(CUDABackend())
         r_cpu, r_gpu = solve!(cpu; tstop), solve!(gpu; tstop)

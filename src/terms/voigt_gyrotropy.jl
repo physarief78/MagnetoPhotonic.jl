@@ -19,8 +19,8 @@ tensor.
 
 - `(mˣ, mʸ, mᶻ)`, the same everywhere;
 - a function of the position (m, one argument for each axis of the scene) that returns such a tuple;
-- a [`MagneticState`](@ref) that another run has left, held fixed;
-- `nothing`: the changing magnetization of the term that provides it, [`FourTemperatureLLB`](@ref).
+- a [`MagneticState`](@ref) or [`SpinState`](@ref) that another run has left, held fixed;
+- `nothing`: the changing magnetization of the term that provides it, [`FourTemperatureLLB`](@ref) or [`DynamicLLG`](@ref).
 
 The components of J do not share their places on a Yee grid. There each octant of a cell turns the
 currents of the three sites whose boxes hold it, so the energy ``\sum f J^2/2S`` of the whole grid

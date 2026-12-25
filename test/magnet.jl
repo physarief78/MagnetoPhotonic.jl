@@ -1,7 +1,8 @@
 # Stop 4.1: the heat and the magnetization of a ferrimagnet under light (`FourTemperatureLLB`), on
 # the Yee grid and on DG meshes.
 
-const NO_FIELD = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+"No external field and no heat bath."
+const ALONE = ((0.0, 0.0, 0.0), (nothing, nothing))
 
 "A pulse of the energy density U (J/m³) with a FWHM of 67 fs, as the absorbed power at the time t (s)."
 heating(U; fwhm = 67e-15, t₀ = 334e-15) = (σ = fwhm / sqrt(8log(2)); t -> U / (σ * sqrt(2π)) * exp(-((t - t₀) / σ)^2 / 2))
@@ -75,13 +76,15 @@ end
             h = Ferrimagnet(; anisotropy = (0.0, 0.0), switching)
             c, p = cell_at_rest(h, table, sign_), heating(U)
             for window in 1:2005, _ in 1:8
-                c = MP.next_cell(h, table, c, p((window - 0.5) * 0.4e-15), NO_FIELD, 0.05e-15)
+                c = MP.next_cell(h, table, c, p((window - 0.5) * 0.4e-15), ALONE..., 0.05e-15)
             end
             for _ in 1:20000
-                c = MP.next_cell(h, table, c, 0.0, NO_FIELD, 1e-16)
+                c = MP.next_cell(h, table, c, 0.0, ALONE..., 1e-16)
             end
+            # That version turned m in explicit steps, and close to full order it slowed the turning together with the growth. The difference is
+            # 3e-7 at most, a fortieth of the error of these steps, and falls with them.
             new = (c.Te, c.Tl, c.m[1][1], c.m[2][1], c.sense)
-            @test all(abs.(new .- old) .≤ 1e-9 .* max.(1.0, abs.(old)))
+            @test all(abs.(new .- old) .≤ (5e-8, 5e-8, 5e-7, 5e-7, 0.0) .* max.(1.0, abs.(old)))
         end
     end
 
@@ -90,7 +93,7 @@ end
             c = c₀ = MP.first_cell(h, table, :up, 1, UInt64(1))
             p = heating(1.2e9; t₀ = 150e-15)
             for s in 1:5000
-                c = MP.next_cell(h, table, c, p((s - 0.5) * 1e-16), NO_FIELD, 1e-16)
+                c = MP.next_cell(h, table, c, p((s - 0.5) * 1e-16), ALONE..., 1e-16)
             end
             @test abs(MP.heat_balance(h, c) - MP.heat_balance(h, c₀)) < 1e-11 * c.absorbed
             @test c.absorbed ≈ 1.2e9 rtol = 1e-6
@@ -137,12 +140,35 @@ end
         @test moment(2) ≈ 1 atol = 0.01
         @test moment(4) ≈ 3 atol = 0.05
         @test maximum(abs, [sum(x[i, :, :] .* x[j, :, :]) / 50_000 for i in 1:6 for j in 1:i-1]) < 0.02
-        # σ² = 2 α k_B T / (γ M_s V Δt) for each component.
-        V, dt, Ts = 1.6e-24, 1e-16, (300.0, 450.0)
-        h = [MP.thermal_field(g, Ts, V, dt, MP.normals(UInt64(1), c, 1))[i][a] for i in 1:2, a in 1:3, c in 1:20_000]
-        for i in 1:2
-            @test sum(abs2, h[i, :, :]) / 60_000 ≈ 2 * g.damping[i] * MP.k_B * Ts[i] / (MP.γ_e * g.saturation[i] * V * dt) rtol = 0.02
+        # The kick of the heat bath has the variance 2 α_∥ D dt along m and 2 α_⊥ D dt across it, with D = γ k_B T/(M_s V), and
+        # the mean 2 (α_∥ − α_⊥) D dt/|m| along m.
+        V, Ts, dt, m = 1.6e-24, (300.0, 450.0), 1e-16, (0.48, 0.0, 0.64)
+        bath = MP.heat_bath(g, Ts, V, Tuple(1.0:6.0))
+        @test all(i -> bath[i][1] ≈ MP.γ_e * MP.k_B * Ts[i] / (g.saturation[i] * V), 1:2)
+        @test bath[1][2] == (1.0, 2.0, 3.0) && bath[2][2] == (4.0, 5.0, 6.0)
+        D = bath[1][1]
+        kicks = [MP.thermal_kick(m, 0.01, 0.03, (D, Tuple(x[a:a+2, c, s])), dt) .- m for a in (1, 4), c in 1:100, s in 1:500]
+        along, across = [dot(k, m) / 0.8 for k in kicks], [k[2] for k in kicks]
+        spread(v) = sum(abs2, v .- sum(v) / length(v)) / length(v)
+        @test spread(along) ≈ 2 * 0.01 * D * dt rtol = 0.02
+        @test spread(across) ≈ 2 * 0.03 * D * dt rtol = 0.02
+        @test sum(MP.thermal_kick(m, 0.01, 0.03, (D, (0.0, 0.0, 0.0)), dt) .- m) ≈ -2 * 0.02 * D * dt / 0.64 * sum(m) rtol = 1e-6
+        # So the parts across the easy axis reach equipartition: their covariance is k_B T/V times the inverse of the second derivatives of the
+        # energy. The exchange fields of both sublattices belong to one energy if the moments have the ratio of the saturations.
+        h = Ferrimagnet(; switching = false, moment = (1.92, 0.96), saturation = (1.1e6, 0.55e6), anisotropy = (2e6, 2e6), damping = (0.3, 0.3),
+                        exchange = (3.46e-21, 1.389e-21, -1e-22))
+        s = MagneticState(h; cells = 1000, volume = 1e-23)
+        evolve!(s, 20e-12; step = 1e-15, noise = true)
+        parts = map(1:4) do _
+            evolve!(s, 6e-12; step = 1e-15, noise = true)
+            f = fields(s)
+            hcat([f.m_TM[2, :]; f.m_TM[3, :]], [f.m_RE[2, :]; f.m_RE[3, :]])
         end
+        y, f = reduce(vcat, parts), fields(s)
+        a, b = sum(abs, f.m_TM[1, :]) / 1000, sum(abs, f.m_RE[1, :]) / 1000
+        G = -12 * MP.softened_exchange(h, 300.0, 0.35) * (1 - MP.smooth_step(300.0, 0.92 * h.curie_temperature, 40.0)) * h.saturation[1] / (h.moment[1] * MP.μ_B)
+        exact = MP.k_B * 300 / 1e-23 * inv([2h.anisotropy[1]+G*b/a G; G 2h.anisotropy[2]+G*a/b])
+        @test all(abs.(y' * y / size(y, 1) ./ exact .- 1) .< 0.05)
         # The numbers belong to the seed, the cell and the step: a run in two parts is the run in one.
         states = [MagneticState(; cells = 20, initial = :demagnetized, seed) for seed in (5, 5, 6)]
         evolve!(states[1], 4e-13; power = heating(3e8; t₀ = 1e-13), noise = true)
@@ -153,6 +179,48 @@ end
         @test maximum(abs, a.m_TM .- b.m_TM) < 1e-12 && maximum(abs, a.Te .- b.Te) < 1e-9
         @test maximum(abs, a.m_TM .- c.m_TM) > 1e-4
         @test maximum(a.m_TM[1, :]) - minimum(a.m_TM[1, :]) > 1e-4
+    end
+
+    @testset "4.2-N the two sublattices turn one another" begin
+        # One sublattice in a fixed field: second order in the step, with |m| as it was, and at rest where m or H has no direction.
+        m, H = (0.3, -0.5, 0.4), (40.0, 10.0, -25.0)
+        rate(m) = (t = MP.cross3(m, H); .-MP.γ_e .* (t .+ 0.04 / MP.dot3(m, m) .* MP.cross3(m, t)))
+        small = foldl((x, _) -> x .+ 1e-18 .* rate(x .+ 0.5e-18 .* rate(x)), 1:100_000; init = m)
+        errors = [norm(small .- foldl((x, _) -> MP.turn_about(x, H, 0.04, 1e-13 / n), 1:n; init = m)) for n in (4, 8)]
+        @test errors[2] < 1e-3
+        @test 3.9 < errors[1] / errors[2] < 4.1
+        @test norm(MP.turn_about(m, H, 0.04, 1e-10)) ≈ norm(m) rtol = 1e-14
+        for (m, H) in (((0.0, 0.0, 0.0), (3000.0, 0.0, 0.0)), ((0.1, 0.2, 0.0), (0.0, 0.0, 0.0)), ((0.7, 0.0, 0.0), (3000.0, 0.0, 0.0)),
+                       ((0.7, 0.0, 0.0), (-3000.0, 0.0, 0.0)), ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0)))
+            @test all(MP.turn_about(m, H, 0.05, 1e-15) .≈ m)
+        end
+        # Their exchange turns the sublattices of GdFeCo by 1.7 rad in 4 fs. From m = 0 they still become antiparallel, and the slow turning of the pair to the
+        # easy axis is the same in all steps.
+        cosine(f) = [dot(a, b) / (norm(a) * norm(b)) for (a, b) in zip(eachcol(f.m_TM), eachcol(f.m_RE))]
+        s = MagneticState(; cells = 40, initial = :demagnetized, seed = 5)
+        evolve!(s, 2e-12; power = heating(3e8))
+        ends = map((2.5e-16, 1e-15, 4e-15)) do step
+            r = deepcopy(s)
+            evolve!(r, 40e-12; step)
+            fields(r)
+        end
+        before = fields(s).m_TM[1, :] ./ norm.(eachcol(fields(s).m_TM))
+        @test sum(abs2, ends[1].m_TM[1, :] ./ 0.99) > 1.02 * sum(abs2, before)
+        @test all(f -> maximum(cosine(f)) < -1 + 1e-8, ends)
+        @test all(f -> minimum(norm, eachcol(f.m_TM)) > 0.989, ends)
+        @test maximum(abs, ends[2].m_TM .- ends[1].m_TM) < 1e-4
+        @test maximum(abs, ends[3].m_TM .- ends[1].m_TM) < 5e-4
+        # The heat bath gives the angle between them its share of the exchange energy, here with moments in the ratio of the saturations.
+        h = Ferrimagnet(; switching = false, moment = (1.92, 0.96), saturation = (1.1e6, 0.55e6))
+        s = MagneticState(h; cells = 2000, volume = 1e-24)
+        evolve!(s, 1e-12; step = 2e-16, noise = true)
+        exchange = -12 * MP.softened_exchange(h, 300.0, 0.35) * (1 - MP.smooth_step(300.0, 0.92 * h.curie_temperature, 40.0)) * h.saturation[1] / (h.moment[1] * MP.μ_B)
+        share = sum(1:4) do _
+            evolve!(s, 0.2e-12; step = 2e-16, noise = true)
+            f = fields(s)
+            exchange * sum(norm.(eachcol(f.m_TM)) .* norm.(eachcol(f.m_RE)) .* (1 .+ cosine(f))) / 2000 * 1e-24 / (MP.k_B * 300) / 4
+        end
+        @test share ≈ 1 atol = 0.05
     end
 
     # The gate of stop 4.1 for the heat: |Σ V U − E| < 1e-6 E, with E what the poles have taken.
@@ -372,7 +440,7 @@ end
         @test_throws "starts :up" FourTemperatureLLB(gdfeco(); easy_axis = :z, initial = :left)
         @test_throws "must be positive" FourTemperatureLLB(gdfeco(); easy_axis = :z, magnet = Ferrimagnet(damping = (0.0, 0.05)))
         @test_throws "no shape of the magnet" lit_magnet(2, YeeFDTD(dx = 4e-9), Box(gdfeco(); from = (0.2e-6, 0.0), to = (0.208e-6, 60e-9)); size = (L, 60e-9), medium = strong_gyrotropy())
-        @test_throws "no FourTemperatureLLB" magnetic_state(magnetized_cube())
+        @test_throws "no magnet" magnetic_state(magnetized_cube())
         @test_throws "needs a FourTemperatureLLB" discretize(MaxwellModel(Scene1D(length = L); terms = (LinearMaxwell(),), monitors = (; m = MagnetTrace())),
                                                               YeeFDTD(dx = 4e-9); backend = BACKEND, verbose = false)
         # The summary and the trace of one cell.

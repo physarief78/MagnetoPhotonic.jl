@@ -46,6 +46,8 @@ include("magnet_models.jl")
     include("far_field.jl")     # checks 3.3-J to 3.3-M: far fields and diffraction orders
     include("magnetic_media.jl")    # checks 4.1-A to 4.1-C: magnetized media on the Yee grid
     include("magnet.jl")        # checks 4.1-D to 4.1-I: heat and magnetization of a ferrimagnet
+    include("ferromagnet.jl")       # checks 4.2-A to 4.2-I: the magnetization of a ferromagnet
+    include("inverse_faraday.jl")   # checks 4.2-J to 4.2-M: the inverse Faraday effect
     include("yee_ports.jl")     # checks 4.1-J to 4.1-P: guided modes, mode sources and ports on Yee grids
     include("whole_cells.jl")   # check 4.1-Q: curved metals from whole cells of a Yee grid
     include("polygons.jl")      # check 4.1-R: polygons and guides along a path

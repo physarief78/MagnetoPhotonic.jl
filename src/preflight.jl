@@ -72,6 +72,8 @@ describe(s) = ""
 describe(s::DispersivePolesState) = " ($(length(s.site_index)) sites, $(length(s.entry_medium)) entries)"
 describe(s::VoigtGyrotropyYeeState) = " ($(length(s.entry)) entries, $(length(s.partner)) couplings, $(s.nterms) terms of the series)"
 describe(s::FourTemperatureLLBState) = " ($(length(s.cells)) cells of $(join(format_length.(s.grid.width), " × ")), every $(s.term.every) steps$(s.term.noise ? ", with noise" : ""))"
+describe(s::DynamicLLGState) = " ($(length(s.spins.m)) cells of $(join(format_length.(s.grid.width), " × "))$(s.term.law.temperature > 0 ? @sprintf(", with noise at %.4g K", s.term.law.temperature) : ""))"
+describe(s::InverseFaradayState) = " ($(length(s.number)) cells)"
 function describe(s::LinearMaxwellState)
     layers = ["$(AXIS_NAMES[a]) $(size(st.coeff, 2))" for (a, st) in enumerate(s.stretch_E) if size(st.coeff, 2) > 0]
     parts = String[]

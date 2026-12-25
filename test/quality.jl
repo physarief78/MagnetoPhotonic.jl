@@ -139,6 +139,9 @@ step_allocation(ws) = minimum(_ -> @allocated(step!(ws)), 1:5)
 "Magnets that light heats, on Yee grids and on DG meshes with films of both kinds."
 hot_magnets() = (first(noisy_magnet(D, solver)) for (D, solver) in ((1, :yee), (3, :yee), (2, :sheet), (3, :sheet), (2, :volume), (3, :volume)))
 
+"Ferromagnets that precess in the light, on Yee grids and on a DG mesh."
+turning_magnets() = (first(lit_ferromagnet(D, solver)) for (D, solver) in ((1, :yee), (3, :yee), (3, :dg)))
+
 "Bloch-periodic cells, particles in a beam and guides with ports, for both solvers in 2D and 3D."
 lit_models() = (first(build(D, solver)) for build in (lit_cell, lit_particle, lit_guide), D in (2, 3), solver in (:yee, :dg))
 
@@ -150,7 +153,7 @@ lit_models() = (first(build(D, solver)) for build in (lit_cell, lit_particle, li
                dg_square(), dg_rod(), dg_box_3d(), dg_sphere_3d(),
                dg_square(; alpha), dg_box_3d(; alpha), dg_sphere_3d(; alpha),
                first(dg_cell()), first(dg_cavity()), first(dg_cell_3d()), first(dg_ball()), first(dg_film(2)), first(dg_film(3)),
-               lit_models()..., hot_magnets()...)
+               lit_models()..., hot_magnets()..., turning_magnets()...)
         for _ in 1:20
             step!(ws)
         end
@@ -161,7 +164,7 @@ lit_models() = (first(build(D, solver)) for build in (lit_cell, lit_particle, li
     for ws in (slab_line(4e-6), coupled_line(), spheres_3d(1), smoothed_3d(), yee_rod(), dg_square(), dg_rod(), dg_box_3d(), dg_sphere_3d(),
                dg_square(; alpha), dg_box_3d(; alpha), dg_sphere_3d(; alpha),
                first(dg_cell()), first(dg_cavity()), first(dg_cell_3d()), first(dg_ball()), first(dg_film(2)), first(dg_film(3)),
-               lit_models()..., hot_magnets()...)
+               lit_models()..., hot_magnets()..., turning_magnets()...)
         @test_opt target_modules = (MagnetoPhotonic,) step!(ws)
         @test_call target_modules = (MagnetoPhotonic,) step!(ws)
     end

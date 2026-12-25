@@ -1,6 +1,6 @@
 # MagnetoPhotonic.jl
 
-> **Branch `v1-dev` through Stop 4.1.** Use one `MaxwellModel` with `YeeFDTD` on
+> **Branch `v1-dev` through Stop 4.2.** Use one `MaxwellModel` with `YeeFDTD` on
 > Cartesian grids in 1D–3D or `NodalDGTD` on supplied or generated triangles and tetrahedra.
 > Load Gmsh for [automatic DG meshing](test/gmsh/README.md). The
 > [disk example](examples/automatic_mesh.jl) builds both solvers from the same scene.
@@ -74,6 +74,22 @@
 > energy gets lost between the optical mesh and the cells. See
 > [a film that a pulse switches](examples/switch_and_read.jl). The rule that switches GdFeCo is calibrated
 > to experiments; `Ferrimagnet(switching = false)` leaves it out.
+>
+> A `DynamicLLG` makes a medium a ferromagnet, whose magnetization precesses in the field of the simulation and sends out
+> waves. Its energies are terms of their own, and a new one takes one formula: the field that it exerts comes from automatic
+> differentiation. An `InverseFaradayTorque` lets circular light turn the magnetization of either kind of magnet:
+>
+> ```julia
+> film = Medium("ferromagnet"; eps_inf = 10.0)
+> energies = (Zeeman((0, 0, 0.5)), UniaxialAnisotropy(1e4; axis = :z), Exchange(1.3e-11))
+> magnet = DynamicLLG(film; saturation = 8e5, damping = 0.01, cell = 5e-9, energies)
+> torque = InverseFaradayTorque(film; strength = 3e-16, wavelength = 800e-9)
+> model = MaxwellModel(scene; terms = (LinearMaxwell(), magnet, torque), …)
+> ```
+>
+> It runs on Yee grids and on 3D meshes. The field of a simulation starts at zero, so give the `demagnetization` factors of the
+> magnet if its initial magnetization has a stray field. See [the resonance of a film](examples/ferromagnetic_resonance.jl)
+> and [the precession that a pulse starts](examples/light_driven_precession.jl).
 >
 > Waveguides have ports in both solvers, in 2D and 3D. A `ModePort` marks a cross-section,
 > `guided_modes` returns its modes for the full permittivity tensor of a magnetized medium,

@@ -74,8 +74,8 @@ and `test/dg_safety.jl` for the package regressions.
 
 # Stop 4.1 follow-up — magnets, polygons and guides
 
-- [ ] The noise of the `FourTemperatureLLB`, taken from v0.3.0, follows the fluctuation–dissipation relation only
-  roughly: at 300 K the transverse variance is about 1.2 times that of equilibrium. Stop 4.2 needs the exact form.
+- [x] The noise of the `FourTemperatureLLB`, taken from v0.3.0, followed the fluctuation–dissipation relation only
+  roughly: at 300 K the transverse variance was about 1.2 times that of equilibrium. Stop 4.2 has the exact form.
 - [ ] Memory on a GPU. A magnetization that varies keeps the turned currents of all dispersive elements, also of metals
   without a magnetization. A scene with much gold and a small magnet could store them for the magnet alone.
 - [ ] Heat flow between the magnetic cells, and exchange between their magnetizations. Each cell stands alone today.
@@ -84,3 +84,31 @@ and `test/dg_safety.jl` for the package regressions.
   The automatic mesh also refines the layers in all directions. In that guide it makes 100,000 tetrahedra,
   and 11,000 with `refine_pml = false`. Flat elements that are thin across the layer alone would do.
 - [ ] Ready-made media of v0.3.0 (Si₃N₄, SiO₂ and GdFeCo at 532 and 800 nm), and a monitor for Kerr and Faraday angles.
+
+# Stop 4.2 follow-up — ferromagnets
+
+- [ ] The stray field of an initial magnetization that varies, such as a domain wall. The `demagnetization` factors give
+  that of a uniform one. A static solver, or a slow switch-on of M before the run, would give the exact field.
+- [ ] `DynamicLLG` on 2D meshes, which hold Eˣ, Eʸ and Hᶻ only, in films as sheets (`SheetFilmGSTC`), with `BlochPeriodic`,
+  and inside absorbing layers of a mesh. All of them say so in an error today.
+- [ ] Slow waves of a strong magnet can grow inside an absorbing layer without a shift: with μ₀M_s = 5 T across the plane of a 2D scene
+  from 2 to 100 V/m between 30,000 and 120,000 steps. `CPML(alpha_max = 1e13)` stops it, and `discretize` warns. A damping of the LLG
+  equation that rises in the layer would absorb these waves.
+- [ ] External fields that vary in space or time in `Zeeman`, and energies that a function of the position sets.
+- [ ] The interfacial Dzyaloshinskii–Moriya interaction as an example of an energy between cells. The formula has all it needs (m, m′, r).
+- [ ] The exchange fields of the two sublattices of a `Ferrimagnet` belong to one energy only if the moments have the ratio of the
+  saturations. With the values of v0.3.0 they differ by a factor of 8, so the noise leads to the right strength in each sublattice
+  and not to an exact joint equilibrium.
+
+# Speed — after the release of 1.0
+
+Ideas that wait until the features are complete. Try each at most three times.
+
+- [ ] The kernel of thin films on a graphics card, one work item per node (stop 3.1 above).
+- [ ] The sums between the field and the magnetic cells of a `DynamicLLG`, and those of an `InverseFaradayTorque`, which goes through
+  eight octants of every Yee cell. In a film of 100 nm that takes 6 % of 8.2 million Yee cells they add 2.6 and 3.1 ms to a step of 6.1 ms
+  on an RTX 3050, and 2.2 and 0.3 ms to one of 7.6 ms on a mesh of 49,152 tetrahedra. In the 8 nm film of the paper both take 0.6 ms
+  of 55.6 ms. Uniform grids could work without stored weights.
+- [ ] Loading the package takes 0.07 s more with ForwardDiff (1.10 s). A dual number of our own, some 40 lines, would do for the energies.
+- [ ] The CI job for Julia 1.12 takes two hours. Split the suite over several jobs, or run the long files on one version only.
+- [ ] Local time stepping (stop 5.1) for resolved films and small elements.

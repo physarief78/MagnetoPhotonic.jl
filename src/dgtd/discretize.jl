@@ -126,6 +126,7 @@ function _build_dg_workspace(model, mesh, settings, backend, precision, units, v
                      Tuple(states), [term_name(t) for t in ordered], schedule, ends, locals, monitors,
                      coupling, update!, ghost_fill(mesh, T, backend), 0, 0.0)
     if report
+        foreach(s -> check_time_step(s, ws), ws.states)
         verbose && preflight(stdout, ws, settings, free)
         warn_memory(ws, free)
     end
@@ -242,6 +243,7 @@ function discretize(model::MaxwellModel{<:Scene{3}}, settings::NodalDGTD{Tetrahe
     limit = stable_time_step(ws)
     limits = dg_step_limits(model, mesh, units, limit, settings.courant, rk_method(ws))
     ws = with_mesh(ws, with_time_step(mesh, limit, limits.dt))
+    foreach(s -> check_time_step(s, ws), ws.states)
     verbose && preflight(stdout, ws, settings, free)
     warn_memory(ws, free)
     return ws

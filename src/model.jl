@@ -65,6 +65,9 @@ function execution_order(terms, changes_curl = fill(false, length(terms)))
         haskey(provider, q) || throw(ArgumentError("$(term_name(t)) needs :$q, but no term provides it"))
         is_lagged(need) || push!(before[i], provider[q])
     end
+    for (i, t) in enumerate(terms), q in uses(t)
+        haskey(provider, q) && push!(before[i], provider[q])
+    end
     group(i) = terms[i] isa LinearMaxwell ? 0 : changes_curl[i] ? 1 : 2
     for i in eachindex(terms), j in before[i]
         group(j) ≤ group(i) || throw(ArgumentError(

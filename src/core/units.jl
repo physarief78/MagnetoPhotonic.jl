@@ -11,6 +11,7 @@ struct Rate <: Dimension end            # angular frequencies and damping rates,
 struct Wavenumber <: Dimension end      # rad/m
 struct ElectricField <: Dimension end
 struct MagneticField <: Dimension end
+struct FluxDensity <: Dimension end     # B, T
 struct EnergyDensity <: Dimension end
 struct PowerDensity <: Dimension end
 struct EnergyPerArea <: Dimension end   # energy of a 1D simulation, per unit cross-section
@@ -31,6 +32,7 @@ c₀ = ε₀ = μ₀ = 1. Every other unit follows:
 | angular frequency, rate  | c₀ / L₀         | 2.99792 × 10¹⁴ rad/s            |
 | wavenumber               | 1 / L₀          | 10⁶ rad/m                       |
 | magnetic field           | E₀ / Z₀         | 2.65442 × 10⁻³ A/m              |
+| magnetic flux density    | E₀ / c₀         | 3.33564 × 10⁻⁹ T                |
 | energy density           | ε₀ E₀²          | 8.85419 × 10⁻¹² J/m³            |
 | power density            | ε₀ E₀² c₀ / L₀  | 2654.42 W/m³                    |
 | energy per area (1D)     | ε₀ E₀² L₀       | 8.85419 × 10⁻¹⁸ J/m²            |
@@ -58,6 +60,7 @@ unit_scale(u::OpticalUnits, ::Rate) = c₀ / u.L₀
 unit_scale(u::OpticalUnits, ::Wavenumber) = 1 / u.L₀
 unit_scale(u::OpticalUnits, ::ElectricField) = u.E₀
 unit_scale(u::OpticalUnits, ::MagneticField) = u.E₀ / Z₀
+unit_scale(u::OpticalUnits, ::FluxDensity) = u.E₀ / c₀
 unit_scale(u::OpticalUnits, ::EnergyDensity) = ε₀ * u.E₀^2
 unit_scale(u::OpticalUnits, ::PowerDensity) = ε₀ * u.E₀^2 * c₀ / u.L₀
 unit_scale(u::OpticalUnits, ::EnergyPerArea) = ε₀ * u.E₀^2 * u.L₀
