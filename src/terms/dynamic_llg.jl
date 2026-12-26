@@ -661,12 +661,17 @@ magnet_columns(s::DynamicLLGState) = CellColumns(s.grid, Dict(c => i for (i, c) 
 runs_at(s::DynamicLLGState, ::HStep) = s.last !== nothing
 runs_at(s::DynamicLLGState, ::EndStep) = s.last === nothing
 
-apply_term!(s::DynamicLLGState, ws, ::HStep, info) = turn_with_field!(s, ws, ws.H, info.dt)
-apply_term!(s::DynamicLLGState, ws, ::EndStep, info) = turn_with_field!(s, ws, ws.q, info.dt)
+apply_term!(s::DynamicLLGState, ws, ::HStep, info) = turn_with_field!(s, ws, ws.H, ws.H, info.dt)
+function apply_term!(s::DynamicLLGState, ws, ::EndStep, info)
+    turn_with_field!(s, ws, sampled_fields(ws), ws.q, info.dt)
+    forget_sample!(ws)
+    return nothing
+end
 
-function turn_with_field!(s::DynamicLLGState, ws, H, dt)
+"A step of m in the field `seen`, and the new m into the `H` of the simulation."
+function turn_with_field!(s::DynamicLLGState, ws, seen, H, dt)
     c = s.coupling
-    light = LightField(H, s.carried, c.normal, s.last, c.site, c.gather, unit_scale(ws.units, FluxDensity()))
+    light = LightField(seen, s.carried, c.normal, s.last, c.site, c.gather, unit_scale(ws.units, FluxDensity()))
     s.steps += 1
     advance!(s.spins, light, s.stray, s.optical, si(ws.units, dt, Time()), s.steps)
     s.follow!(H, s.carried, s.last, s.spins.m, c.site, c.axis, c.spread, s.M_s; ndrange = length(c.site))

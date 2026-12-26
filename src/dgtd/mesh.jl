@@ -52,7 +52,47 @@ end
 Base.show(io::IO, m::TriangleMesh) = print(io, "TriangleMesh(", length(m.points), " points, ", length(m.triangles), " triangles)")
 
 """
-    NodalDGTD(; mesh = GmshMesher(), degree = 4, courant = 0.9, boundary = :auto, film = nothing)
+    RungeKutta()
+
+The default time stepping of [`NodalDGTD`](@ref): one step for all elements, set by the smallest of them, with a low-storage
+Runge–Kutta method of fourth order.
+"""
+struct RungeKutta end
+
+"""
+    ADER_LTS(; levels = 8, overhead = 200)
+
+Local time steps for [`NodalDGTD`](@ref): every element takes steps near its own stability limit, so a few small elements,
+as in the gap between two particles or in a thin film, no longer hold up the others. The steps are Δt, Δt/2, Δt/4, … with at most
+`levels` different ones; those of neighbours differ by at most a factor of two. All elements meet after each Δt, where the monitors
+sample and the magnets take their step. Δt and the number of levels are those that cost the least time, with `overhead` the time to
+start the kernels of one level, in updates of elements. `levels = 1` gives all elements the same step. Monitors never change the steps.
+
+A step begins with the rate at which the neighbours of an element change its fields. With that rate the element extrapolates its
+fields, and the variables of its poles or of its absorbing layer, by a Taylor series of order degree + 1. Neighbours then exchange the
+fluxes of the time integrals (ADER-DG; Dumbser, Käser and Toro 2007, Geophys. J. Int. 171, 695): what leaves one element enters the
+other, whatever their steps. The Courant factor of `NodalDGTD` scales the limit of each element, 1 to 1.8 times 2/(c μ) with the speed
+c = 1/√ε∞ and the largest eigenvalue μ of its lifted face mass matrix, and the limits from its poles and its layer.
+
+The errors are close to those of [`RungeKutta`](@ref), and so is the energy that a wave loses on a coarse mesh: 0.2 % per wavelength at
+degree 3 with 2.7 elements in a wavelength. The total of an [`EnergyLedger`](@ref) drifts more, by 10⁻⁵ to 10⁻² of the largest energy
+in it, less on finer meshes.
+
+All media, sources, layers, monitors and magnets take local steps, with two exceptions. [`SheetFilmGSTC`](@ref) needs `RungeKutta`;
+a [`VolumetricFilm`](@ref) does not. A [`PointDipole`](@ref) must lie outside dispersive media.
+"""
+struct ADER_LTS
+    levels::Int
+    overhead::Float64
+    function ADER_LTS(; levels::Integer = 8, overhead::Real = 200)
+        1 ≤ levels ≤ 16 || throw(ArgumentError("ADER_LTS takes 1 to 16 levels, not $levels"))
+        0 ≤ overhead < Inf || throw(ArgumentError("the overhead of a level must be zero or more; got $overhead"))
+        return new(levels, overhead)
+    end
+end
+
+"""
+    NodalDGTD(; mesh = GmshMesher(), degree = 4, courant = 0.9, boundary = :auto, film = nothing, stepper = RungeKutta())
 
 Omit `mesh` with `using Gmsh` to generate a conformal mesh from the model.
 Pass a [`GmshMesher`](@ref) to control the grading.
@@ -82,6 +122,9 @@ part of the wave that crosses it; a conductor would reflect that part back.
 `film` says how to treat the thin films of the scene: [`SheetFilmGSTC`](@ref)`()` as sheets,
 which need no element across their thickness, or [`VolumetricFilm`](@ref)`(layers = 2)` with
 layers of flat elements. By default a film is meshed like any other shape.
+
+`stepper` = [`ADER_LTS`](@ref)`()` gives each element a time step of its own size. It saves time where a few elements
+are much smaller than the rest.
 """
 struct NodalDGTD{M<:DGGeometryMesh}
     mesh::M
@@ -89,16 +132,20 @@ struct NodalDGTD{M<:DGGeometryMesh}
     courant::Float64
     boundary::Symbol
     film::Union{Nothing,SheetFilmGSTC,VolumetricFilm}
-    function NodalDGTD(mesh::M, degree::Integer, courant::Real, boundary::Symbol = :auto, film = nothing) where {M<:DGGeometryMesh}
+    stepper::Union{RungeKutta,ADER_LTS}
+    function NodalDGTD(mesh::M, degree::Integer, courant::Real, boundary::Symbol = :auto, film = nothing,
+                       stepper = RungeKutta()) where {M<:DGGeometryMesh}
         boundary in (:auto, :absorbing, :conductor) ||
             throw(ArgumentError("boundary must be :auto, :absorbing or :conductor; got :$boundary"))
         film isa Union{Nothing,SheetFilmGSTC,VolumetricFilm} ||
             throw(ArgumentError("film must be SheetFilmGSTC(), VolumetricFilm() or nothing; got $film"))
-        new{M}(mesh, Int(degree), checked_courant(courant), boundary, film)
+        stepper isa Union{RungeKutta,ADER_LTS} ||
+            throw(ArgumentError("stepper must be RungeKutta() or ADER_LTS(); got $stepper"))
+        new{M}(mesh, Int(degree), checked_courant(courant), boundary, film, stepper)
     end
 end
-NodalDGTD(; mesh::DGGeometryMesh = GmshMesher(), degree::Integer = 4, courant = 0.9, boundary::Symbol = :auto, film = nothing) =
-    NodalDGTD(mesh, Int(degree), Float64(courant), boundary, film)
+NodalDGTD(; mesh::DGGeometryMesh = GmshMesher(), degree::Integer = 4, courant = 0.9, boundary::Symbol = :auto, film = nothing,
+          stepper = RungeKutta()) = NodalDGTD(mesh, Int(degree), Float64(courant), boundary, film, stepper)
 
 """
     medium_at(scene, p) -> Medium

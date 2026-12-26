@@ -251,6 +251,23 @@ Stop 4.2 (ferromagnets and the inverse Faraday effect, on the CPU and on CUDA):
   once the time step is known.
 - New examples `ferromagnetic_resonance.jl` and `light_driven_precession.jl`.
 
+Stop 5.1 (local time steps on DG meshes, in 2D and 3D, on the CPU and on CUDA):
+
+- `NodalDGTD(stepper = ADER_LTS())` gives each element a time step near its own stability limit: Δt, Δt/2, Δt/4, …, with a factor of at most two
+  between neighbours. An element extrapolates its fields and the variables of its poles or layer by a Taylor series, which begins with the
+  rate of its neighbours, and then exchanges fluxes of the time integrals with them. The default stays `stepper = RungeKutta()`,
+  whose results have not changed.
+- Two gold spheres 5 nm apart (63,925 tetrahedra of degree 3, Float32, RTX 3050) take 165 s in place of 495 s, and two gold rods 5 nm
+  apart (5,910 triangles of degree 4, Float64) 44 s in place of 173 s. The errors against the exact solutions are at most 1 % larger than with `RungeKutta`.
+  On six threads of a Ryzen 5 8500G, in Float64, the spheres run 1.6 times faster and the rods 2.7 times.
+- All media, sources, absorbing layers and monitors take local steps, and so do magnets whose magnetization changes. `SheetFilmGSTC` does not: use
+  `VolumetricFilm()` or `RungeKutta()`. A `PointDipole` must lie outside dispersive media.
+- Monitors sample between the longest steps and never change them. An `EnergyLedger` drifts by 1e-5 to 1e-2 with local steps.
+- The preflight lists how many elements take which step, and how many updates that saves.
+- New in the protocol: `series_memory(state)` gives the variables that a term keeps inside its elements to the Taylor series, and
+  `sampled_fields(ws)` the fields that monitors see.
+- New example `nanogap.jl`.
+
 ## v0.3.0 - 2026-12-07
 
 - Fixed (changes results): the magneto-optic probe update. In v0.2.0 the diagonal pole state

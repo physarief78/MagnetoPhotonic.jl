@@ -183,6 +183,17 @@ magnets = [Symbol("magnet_$(D)d_", solver) => backend -> noisy_magnet(D, solver,
 ferromagnets = [Symbol("spins_$(D)d_", solver) => backend -> (first(lit_ferromagnet(D, solver, backend; every = 50)), 25e-15)       # the pulse is in the film
                 for (D, solver) in ((1, :yee), (2, :yee), (3, :yee), (3, :dg))]
 
+# The models of DG meshes with local time steps on several levels, some with sources and monitors of all kinds.
+stepped = [Symbol("steps_", name) => build for (name, build) in (
+    :cell => backend -> (first(dg_cell(backend; every = 50, LOCAL_STEPS...)), 27e-15), :cavity => backend -> dg_cavity(backend; every = 50, LOCAL_STEPS...),
+    :cavity_5 => backend -> dg_cavity(backend; every = 50, degree = 5, LOCAL_STEPS...), :ball => backend -> dg_ball(backend; every = 50, LOCAL_STEPS...),
+    :cell_3d => backend -> (first(dg_cell_3d(backend; every = 50, LOCAL_STEPS...)), 27e-15),
+    (Symbol(build, "_$(D)d") => backend -> (first(build(D, :dg, backend; every = 50, LOCAL_STEPS...)), build === lit_cell ? 42e-15 : 28e-15)
+     for build in (lit_cell, lit_particle) for D in (2, 3))...,
+    (Symbol("guide_$(D)d") => backend -> lit_guide(D, :dg, backend; every = 50, LOCAL_STEPS...) for D in (2, 3))...,
+    (Symbol("magnet_$(D)d") => backend -> noisy_magnet(D, :volume, backend; every = 50, LOCAL_STEPS.stepper) for D in (2, 3))...,
+    :spins => backend -> (first(lit_ferromagnet(3, :dg, backend; every = 50, LOCAL_STEPS.stepper)), 25e-15))]
+
 "The fields of either kind of workspace, as one array."
 state(ws::MP.YeeWorkspace) = (Array(ws.E), Array(ws.H))
 state(ws::MP.DGWorkspace{MP.DGMesh}) = (f = MP.fields(ws); (cat(f.E.x, f.E.y; dims = 3), f.H.z))
@@ -217,7 +228,7 @@ end
 @testset "CPU and CUDA agree in Float64" begin
     builds = (heated_line, dipole_plane, sphere_cell, smoothed_cell, yee_rod, dg_square, dg_rod, dg3d_box, dg3d_sphere,
               cell, cavity, cell_3d, ball, film, film_3d)
-    for (name, build) in [(nameof.(builds) .=> builds)...; lit; guides; magnets; ferromagnets]
+    for (name, build) in [(nameof.(builds) .=> builds)...; lit; guides; magnets; ferromagnets; stepped]
         isempty(ARGS) || string(name) in ARGS || continue
         cpu, tstop = build(MP.KernelAbstractions.CPU())
         gpu, _ = build(CUDABackend())

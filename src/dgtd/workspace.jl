@@ -104,8 +104,11 @@ those that run after the last one, with their clocks.
 On 3D GPUs a second field buffer `q_next` lets bulk elements fuse `q_next = q + b res` into
 the Maxwell stage kernel, swapping `(q, q_next)` after each stage so `ws.q` always holds the
 live field after any step (odd or even).
+
+With [`ADER_LTS`](@ref) `steps` holds its [`LocalSteps`](@ref), and `res` the time integrals of the fields with some more
+columns for neighbours of another step (`dgtd/local_steps.jl`). With [`RungeKutta`](@ref) `steps` is `nothing`.
 """
-mutable struct DGWorkspace{M<:AbstractDGMesh,L,P<:PrecisionPolicy,B,A,QN,LE,St<:Tuple,Sc<:Tuple,En<:Tuple,Lo<:Tuple,Mo,C<:NamedTuple,Mod,U,G}
+mutable struct DGWorkspace{M<:AbstractDGMesh,L,P<:PrecisionPolicy,B,A,QN,LE,St<:Tuple,Sc<:Tuple,En<:Tuple,Lo<:Tuple,Mo,C<:NamedTuple,Mod,U,G,LS}
     const model::Mod
     const mesh::M
     const units::OpticalUnits
@@ -125,6 +128,7 @@ mutable struct DGWorkspace{M<:AbstractDGMesh,L,P<:PrecisionPolicy,B,A,QN,LE,St<:
     const coupling::C
     const update!::U
     const ghosts::G
+    const steps::LS
     n::Int
     t::Float64
 end
@@ -135,7 +139,7 @@ dimension(ws::DGWorkspace) = dimension(ws.mesh)
 with_mesh(ws::DGWorkspace, mesh) =
     DGWorkspace(ws.model, mesh, ws.units, ws.precision, ws.backend, ws.layout, ws.q, ws.q_next, ws.res,
                 ws.local_elements, ws.states, ws.term_names, ws.schedule, ws.ends, ws.locals, ws.monitors,
-                ws.coupling, ws.update!, ws.ghosts, ws.n, ws.t)
+                ws.coupling, ws.update!, ws.ghosts, ws.steps, ws.n, ws.t)
 
 @kernel function rk_update!(q, @Const(res), b)
     i = @index(Global)
@@ -174,10 +178,26 @@ rk_method(ws::DGWorkspace) = rk_method(ws.mesh, ws.precision)
 Advance by one time step: the stages of the low-storage Runge–Kutta method (14 in 3D with
 Float64 fields, 5 otherwise; `rk_method`), each running the terms in execution order and
 updating the fields; then the terms that wait for the end of the step; then the monitors sample.
+With [`ADER_LTS`](@ref) it is the longest of the local steps, after which all elements meet again.
 Allocates nothing on the CPU.
 """
 function step!(ws::DGWorkspace)
     ws.n == 0 && sample_all!(Tuple(ws.monitors), ws)
+    dt = ws.mesh.dt
+    advance!(ws, ws.steps)
+    run_phase!(ws.ends, ws, EndStep(), StepInfo(ws.n, ws.t, dt))
+    ws.n += 1
+    ws.t = ws.n * dt
+    sample_all!(Tuple(ws.monitors), ws)
+    return ws
+end
+
+"""
+    advance!(ws, steps)
+
+The fields and the variables of the terms one time step on, by the Runge–Kutta method or the [`LocalSteps`](@ref).
+"""
+function advance!(ws, ::Nothing)
     dt = ws.mesh.dt
     (; A, B, C) = rk_method(ws)
     for stage in eachindex(A)
@@ -185,11 +205,7 @@ function step!(ws::DGWorkspace)
         run_stage!(ws.schedule, ws, info)
         finish_rk_stage!(ws, eltype(ws.q)(info.b))
     end
-    run_phase!(ws.ends, ws, EndStep(), StepInfo(ws.n, ws.t, dt))
-    ws.n += 1
-    ws.t = ws.n * dt
-    sample_all!(Tuple(ws.monitors), ws)
-    return ws
+    return nothing
 end
 
 @inline run_stage!(::Tuple{}, ws, info) = nothing
@@ -222,7 +238,7 @@ function check_finite(ws::DGWorkspace{DGMesh})
     all(isfinite, ws.q) && return nothing
     q = Array(ws.q)
     I = CartesianIndices(q)[findfirst(!isfinite, q)]
-    n, c, k = Tuple(I)
+    n, c, k = min.(Tuple(I), (nnodes(ws.mesh), size(q, 2), nelements(ws.mesh)))
     u = ws.units
     x, y = si(u, ws.mesh.x[n, k], Length()), si(u, ws.mesh.y[n, k], Length())
     error("$(DG_COMPONENTS_2D[c]) is $(q[I]) at x = $(format_length(x)), y = $(format_length(y)) (triangle $k) " *
@@ -233,7 +249,7 @@ function check_finite(ws::DGWorkspace{DGMesh3D})
     all(isfinite, ws.q) && return nothing
     q = Array(ws.q)
     I = CartesianIndices(q)[findfirst(!isfinite, q)]
-    n, c, k = Tuple(I)
+    n, c, k = min.(Tuple(I), (nnodes(ws.mesh), size(q, 2), nelements(ws.mesh)))
     u = ws.units
     x = si(u, ws.mesh.x[n, k], Length())
     y = si(u, ws.mesh.y[n, k], Length())
@@ -323,6 +339,7 @@ function set_initial_field!(ws::DGWorkspace{DGMesh}, Efun; H = nothing, pml_init
     initialize_dg_pml!(ws, q, pml_initialization)
     copyto!(ws.q, q)
     fill_halo!(ws)
+    forget_sample!(ws)
     initialize_film!(ws, Efun, H, pml_initialization)
     for s in ws.states
         refresh_term!(s, ws)
@@ -349,6 +366,7 @@ function set_initial_field!(ws::DGWorkspace{DGMesh3D}, Efun; H = nothing, pml_in
     initialize_dg_pml!(ws, q, pml_initialization)
     copyto!(ws.q, q)
     fill_halo!(ws)
+    forget_sample!(ws)
     initialize_film!(ws, Efun, H, pml_initialization)
     for s in ws.states
         refresh_term!(s, ws)

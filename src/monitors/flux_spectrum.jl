@@ -448,7 +448,7 @@ end
 
 function sample_surface!(surface::FluxSurface, s, ws)
     (; q, faces, u, dft, dim) = surface
-    s.face_fields!(u, q === nothing ? ws.q : q, faces, dim; ndrange = (size(u, 1), size(u, 2)))
+    s.face_fields!(u, q === nothing ? sampled_fields(ws) : q, faces, dim; ndrange = (size(u, 1), size(u, 2)))
     s.accumulate!(dft, s.phase, u; ndrange = size(dft))
     return nothing
 end

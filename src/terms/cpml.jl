@@ -661,3 +661,45 @@ function apply_term!(s::CPMLDG3DState{NodeKernels}, ws, ::RKStage, info)
               ndrange = 256 * cld(Ntot, 256))
     return nothing
 end
+
+# ---------------------------------------------------------------------------------------
+# With ADER_LTS (dgtd/element_series.jl).
+
+struct PMLMemory{D,I,V,A}
+    dimension::Val{D}
+    slot::I
+    σ::V
+    aux::A
+end
+Adapt.@adapt_structure PMLMemory
+
+series_memory(s::CPMLDGState) = isnothing(s.shift) ? PMLMemory(Val(2), s.slot, s.σ, s.aux) : shifted_memory(s, Val(2), s.shift)
+series_memory(s::CPMLDG3DState) = isnothing(s.shift) ? PMLMemory(Val(3), s.slot, s.σ, s.aux) : shifted_memory(s, Val(3), s.shift)
+
+@inline memory_slot(v::PMLMemory, k) = Int(@inbounds v.slot[k])
+@inline nvariables(::PMLMemory{2}) = Val(3)
+@inline nvariables(::PMLMemory{3}) = Val(6)
+@inline node_constants(v::PMLMemory{2}, i, d) = @inbounds (v.σ[i, 1, d], v.σ[i, 2, d])
+@inline node_constants(v::PMLMemory{3}, i, d) = @inbounds (v.σ[i, d, 1], v.σ[i, d, 2], v.σ[i, d, 3])
+@inline node_memory(v::PMLMemory{2}, i, d) = @inbounds (v.aux[i, 1, d], v.aux[i, 2, d], v.aux[i, 3, d])
+@inline node_memory(v::PMLMemory{3}, i, d) = ntuple(j -> @inbounds(v.aux[i, d, j]), Val(6))
+@inline function save_memory!(v::PMLMemory{2}, i, d, m)
+    ntuple(j -> (@inbounds v.aux[i, j, d] = m[j]; nothing), Val(3))
+    return nothing
+end
+@inline function save_memory!(v::PMLMemory{3}, i, d, m)
+    ntuple(j -> (@inbounds v.aux[i, d, j] = m[j]; nothing), Val(6))
+    return nothing
+end
+
+@inline function node_rates(::PMLMemory{2}, (σx, σy), (Ex, Ey, Hz), (Px, Py, Qz))
+    ∂Ex, ∂Ey, ∂Hz, ∂Px, ∂Py, ∂Qz = pml_rates(σx, σy, Ex, Ey, Hz, Px, Py, Qz)
+    return (∂Ex, ∂Ey, ∂Hz), (∂Px, ∂Py, ∂Qz)
+end
+@inline function node_rates(::PMLMemory{3}, σ, u, m)
+    rates = ntuple(Val(6)) do c
+        a = mod1(c, 3)
+        @inbounds uniaxial_pml_component(σ[mod1(a + 1, 3)], σ[mod1(a + 2, 3)], σ[a], u[c], m[c])
+    end
+    return ntuple(c -> @inbounds(rates[c][1]), Val(6)), ntuple(c -> @inbounds(rates[c][2]), Val(6))
+end

@@ -304,7 +304,7 @@ end
 function multiply_fields!(m::PointLight, product, ws)
     vc, vn = m.sizes
     if m.axis == 0
-        m.product!(product, ws.q, m.last, m.elements, m.place, m.node, m.basis, vc, vn; ndrange = size(product, 2))
+        m.product!(product, sampled_fields(ws), m.last, m.elements, m.place, m.node, m.basis, vc, vn; ndrange = size(product, 2))
     else
         m.product!(product, film_part(ws.states).fields.u, m.last, m.elements, m.place, m.node, m.basis, m.ζ, m.axis, vn; ndrange = size(product, 2))
     end
@@ -312,6 +312,6 @@ function multiply_fields!(m::PointLight, product, ws)
     return nothing
 end
 function keep_fields!(m::PointLight, ws)
-    m.keep!(m.last, m.axis == 0 ? ws.q : film_part(ws.states).fields.u, m.elements; ndrange = size(m.last))
+    m.keep!(m.last, m.axis == 0 ? sampled_fields(ws) : film_part(ws.states).fields.u, m.elements; ndrange = size(m.last))
     return nothing
 end

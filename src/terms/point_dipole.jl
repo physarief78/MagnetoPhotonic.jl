@@ -17,7 +17,8 @@ can follow it.
 On a DG mesh the upwind flux also takes energy from the near field, which no mesh resolves
 at the dipole itself, and the more the finer the mesh. The dipole has to supply it. Take the
 power that a dipole radiates from a [`FluxSpectrum`](@ref) around it, two or more elements
-away, or from the outflow of a ledger, and not from the energy it puts in.
+away, or from the outflow of a ledger, and not from the energy it puts in. With [`ADER_LTS`](@ref) the dipole must
+lie outside dispersive media, and the elements up to two faces away take a quarter of their usual step.
 """
 struct PointDipole <: AbstractTerm
     position::Vector{Float64}

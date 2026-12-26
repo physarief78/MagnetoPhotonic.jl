@@ -1,6 +1,6 @@
 # MagnetoPhotonic.jl
 
-> **Branch `v1-dev` through Stop 4.2.** Use one `MaxwellModel` with `YeeFDTD` on
+> **Branch `v1-dev` through Stop 5.1.** Use one `MaxwellModel` with `YeeFDTD` on
 > Cartesian grids in 1D–3D or `NodalDGTD` on supplied or generated triangles and tetrahedra.
 > Load Gmsh for [automatic DG meshing](test/gmsh/README.md). The
 > [disk example](examples/automatic_mesh.jl) builds both solvers from the same scene.
@@ -111,6 +111,18 @@
 > elements small in the core alone. A Yee grid loses nothing, but its waves run a little slow. Use
 > `AnisotropicSubpixel()`: the index of a 0.4 × 0.4 µm² Si₃N₄ guide on glass at 800 nm is then 0.3 % too
 > high on cells of 20 nm and 0.07 % on cells of 10 nm.
+>
+> A mesh with a few tiny elements, as in a gap of 5 nm between two particles or in a film of 8 nm, runs faster with local
+> time steps: each element then takes a step near its own stability limit.
+>
+> ```julia
+> settings = NodalDGTD(; mesh, degree = 3, stepper = ADER_LTS())
+> ```
+>
+> For two gold spheres 5 nm apart (63,925 tetrahedra, RTX 3050) a run takes 165 s in place of 495 s, and both are equally
+> close to the exact solution. On a processor with six cores the same steps are 1.6 times faster, and those of two gold rods in 2D
+> 2.7 times. Media, sources, layers, monitors and magnets work as before, films with `VolumetricFilm()`;
+> `SheetFilmGSTC` keeps the default stepper. See [the gap between two gold rods](examples/nanogap.jl).
 >
 > `DispersivePoles(damping_scale = …)` requires Yee.
 > DG absorbing layers require nondispersive material and unit κ. Both `CPML` and

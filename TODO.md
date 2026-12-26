@@ -39,8 +39,9 @@ and `test/dg_safety.jl` for the package regressions.
   magnetized 8 nm film across a Si₃N₄ guide on an RTX 3050, a sheet takes 39 s, one layer
   of flat elements 76 s and a Yee grid with 2 nm cells in the film 177 s, all within
   0.001 in T. Compare the cheapest converged run of each solver, at equal error in
-  reflection, absorption and rotation too. Local time stepping (stop 5.1) changes the
-  cost of resolved films. On CUDA, start with the kernel of the sheet: in a scene with 9,800
+  reflection, absorption and rotation too. With `ADER_LTS` (stop 5.1) one layer of flat elements takes 20 s: half the time
+  of the sheet, and 9 times faster than the grid.
+  On CUDA, start with the kernel of the sheet: in a scene with 9,800
   film elements and 58,800 tetrahedra it takes 43.5 of the 50.4 ms per step in Float32, and
   53 ms in Float64 on a card that computes 64 times slower there. Its time goes into memory access.
   In a guide with 460 film elements and 17,700 tetrahedra (stop 4.1) it takes 2.4 of 9.8 ms. One work item
@@ -100,6 +101,14 @@ and `test/dg_safety.jl` for the package regressions.
   saturations. With the values of v0.3.0 they differ by a factor of 8, so the noise leads to the right strength in each sublattice
   and not to an exact joint equilibrium.
 
+# Stop 5.1 follow-up — local time steps
+
+- [ ] `SheetFilmGSTC` with `ADER_LTS`. The film needs a series of its own fields between those of its two neighbours, a corrector with time
+  integrals in place of `film_stage!`, one step for all elements that touch it, and the same for its absorbing layers, mode sources, heat and
+  ledger. Elements inside the film (`VolumetricFilm`) work today.
+- [ ] A ledger that adds up to rounding with local steps. Each element would add its flux and its losses in its own steps.
+- [ ] A `PointDipole` inside a dispersive medium with `ADER_LTS`.
+
 # Speed — after the release of 1.0
 
 Ideas that wait until the features are complete. Try each at most three times.
@@ -111,4 +120,11 @@ Ideas that wait until the features are complete. Try each at most three times.
   of 55.6 ms. Uniform grids could work without stored weights.
 - [ ] Loading the package takes 0.07 s more with ForwardDiff (1.10 s). A dual number of our own, some 40 lines, would do for the energies.
 - [ ] The CI job for Julia 1.12 takes two hours. Split the suite over several jobs, or run the long files on one version only.
-- [ ] Local time stepping (stop 5.1) for resolved films and small elements.
+- [ ] The exchange of fluxes in curved elements with `ADER_LTS`, which multiplies by dense matrices of each element: a quarter of the time for two gold
+  spheres 5 nm apart. The curl of the series, already known, could take their place.
+- [ ] Memory with `ADER_LTS`: the Runge–Kutta registers of poles and layers are there and never used.
+- [ ] An `EnergyLedger` looks at the fields after every Δt, and with `ADER_LTS` each look evaluates the fluxes once more (`sampled_fields`). A
+  `FluxSpectrum` samples a few times per period only.
+- [ ] Levels with few elements. Each takes a kernel launch for every kind of element in every step of its own.
+- [ ] The series of curved elements on a processor. The same functions compiled by Julia, on its own threads, take two thirds of the time that they take through
+  KernelAbstractions (PoCL).

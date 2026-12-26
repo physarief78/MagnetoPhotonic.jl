@@ -364,34 +364,42 @@ function instantiate_term(::LinearMaxwell, m::DGMesh, ctx)
         device_zeros(backend, T, node ? Np : 0, 3, node ? Kc : 0), kernels)
 end
 
+"What the element kernels read, with the nodes across the faces as `exterior` gives them."
+element_operators(s::LinearMaxwellDGState, exterior = s.exterior) =
+    (; s.face_nodes, exterior, s.Dr, s.Ds, s.lift, s.metric, s.face, s.inv_eps, s.Z, s.curved_id, s.VqDr, s.VqDs,
+     s.Gq, s.Pq, s.liftq, s.Vf, s.nq, s.sJq, s.Wk, s.upwind)
+
 # The rates of every element: curl, fluxes and the node-local terms, into the register.
 function apply_term!(s::LinearMaxwellDGState{ElementKernels}, ws, ::RKStage, info)
     T = eltype(ws.q)
-    ops = (; s.face_nodes, s.exterior, s.Dr, s.Ds, s.lift, s.metric, s.face, s.inv_eps, s.Z, s.curved_id, s.VqDr, s.VqDs,
-           s.Gq, s.Pq, s.liftq, s.Vf, s.nq, s.sJq, s.Wk, s.upwind)
-    s.kernels.elements!(ws.res, ws.q, ops, ws.locals, T(info.a), T(info.b), T(info.dt), info.t, s.sizes...;
+    s.kernels.elements!(ws.res, ws.q, element_operators(s), ws.locals, T(info.a), T(info.b), T(info.dt), info.t, s.sizes...;
                         ndrange = size(ws.res, 3))
     return nothing
 end
 
 function apply_term!(s::LinearMaxwellDGState{NodeKernels}, ws, ::RKStage, info)
     T = eltype(ws.q)
-    a, dt = T(info.a), T(info.dt)
-    Np, Nfp = size(ws.q, 1), size(s.lift, 2) ÷ 3
+    maxwell_nodes!(s, ws.res, ws.q, s.exterior, s, T(info.a), T(info.dt))
+    return nothing
+end
+
+"The kernels of a GPU: res ← a res + Δt L(q) in the elements that `e` lists, with the arrays of its curved ones."
+function maxwell_nodes!(s::LinearMaxwellDGState{NodeKernels}, res, q, exterior, e, a, dt)
+    Np, Nfp = size(q, 1), size(s.lift, 2) ÷ 3
     kn = s.kernels
-    if !isempty(s.straight)
-        kn.face_flux!(s.flux, ws.q, s.straight, s.face_nodes, s.exterior, s.nx, s.ny, s.fscale, s.Z, s.upwind, Nfp;
-                      ndrange = (3Nfp, length(s.straight)))
-        kn.straight_rhs!(ws.res, ws.q, s.flux, s.straight, s.Dr, s.Ds, s.lift, s.metric, s.nx, s.ny, s.inv_eps, s.Z,
-                         a, dt, Nfp; ndrange = (Np, length(s.straight)))
+    if !isempty(e.straight)
+        kn.face_flux!(s.flux, q, e.straight, s.face_nodes, exterior, s.nx, s.ny, s.fscale, s.Z, s.upwind, Nfp;
+                      ndrange = (3Nfp, length(e.straight)))
+        kn.straight_rhs!(res, q, s.flux, e.straight, s.Dr, s.Ds, s.lift, s.metric, s.nx, s.ny, s.inv_eps, s.Z,
+                         a, dt, Nfp; ndrange = (Np, length(e.straight)))
     end
-    if !isempty(s.curved)
-        Kc = length(s.curved)
-        kn.curved_volume!(s.vol, ws.q, s.curved, s.VqDr, s.VqDs, s.Gq; ndrange = (size(s.vol, 1), Kc))
-        kn.curved_flux!(s.fluxq, ws.q, s.curved, s.face_nodes, s.exterior, s.Vf, s.nq, s.sJq, s.Z, s.upwind, Nfp;
+    if !isempty(e.curved)
+        Kc = length(e.curved)
+        kn.curved_volume!(s.vol, q, e.curved, s.VqDr, s.VqDs, e.Gq; ndrange = (size(s.vol, 1), Kc))
+        kn.curved_flux!(s.fluxq, q, e.curved, s.face_nodes, exterior, s.Vf, e.nq, e.sJq, s.Z, s.upwind, Nfp;
                         ndrange = (size(s.fluxq, 1), Kc))
-        kn.curved_project!(s.rhsJ, s.vol, s.fluxq, s.curved, s.Pq, s.liftq, s.nq, s.Z; ndrange = (Np, Kc))
-        kn.curved_rhs!(ws.res, s.rhsJ, s.curved, s.Wk, s.inv_eps, a, dt; ndrange = (Np, Kc))
+        kn.curved_project!(s.rhsJ, s.vol, s.fluxq, e.curved, s.Pq, s.liftq, e.nq, s.Z; ndrange = (Np, Kc))
+        kn.curved_rhs!(res, s.rhsJ, e.curved, e.Wk, s.inv_eps, a, dt; ndrange = (Np, Kc))
     end
     return nothing
 end
@@ -908,11 +916,13 @@ function apply_term!(s::LinearMaxwellDG3DState{ElementKernels}, ws, ::RKStage, i
     return nothing
 end
 
+element_operators(s::LinearMaxwellDG3DState, exterior = s.exterior) =
+    (; s.face_nodes, exterior, s.Dr, s.Ds, s.Dt, s.lift, s.vol, s.face, s.inv_eps, s.upwind,
+     s.curved_id, s.Vq, s.Pq, s.Vf, s.liftq, s.D_c, s.invJq, s.nq, s.sJq)
+
 "CPU stage of the 3D Maxwell term, with the node-local terms `locals` applied in the element kernels."
 function maxwell_3d_elements!(s::LinearMaxwellDG3DState{ElementKernels}, ws, locals, a, b, dt, t)
-    ops = (; s.face_nodes, s.exterior, s.Dr, s.Ds, s.Dt, s.lift, s.vol, s.face, s.inv_eps, s.upwind,
-           s.curved_id, s.Vq, s.Pq, s.Vf, s.liftq, s.D_c, s.invJq, s.nq, s.sJq)
-    s.kernels.elements!(ws.res, ws.q, ops, locals, a, b, dt, t, s.sizes...; ndrange = size(ws.res, 3))
+    s.kernels.elements!(ws.res, ws.q, element_operators(s), locals, a, b, dt, t, s.sizes...; ndrange = size(ws.res, 3))
     return nothing
 end
 
@@ -924,21 +934,25 @@ function apply_term!(s::LinearMaxwellDG3DState{NodeKernels}, ws, ::RKStage, info
 end
 
 "GPU stage of the 3D Maxwell term: the straight and the curved block kernels."
-function maxwell_3d_blocks!(s::LinearMaxwellDG3DState{NodeKernels}, ws, a, b, dt, fused::Val)
+maxwell_3d_blocks!(s::LinearMaxwellDG3DState{NodeKernels}, ws, a, b, dt, fused::Val) =
+    maxwell_nodes!(s, ws.res, ws.q_next, ws.q, s.exterior, s, a, b, dt, fused)
+
+"The same for the elements that `e` lists, with the arrays of its curved ones."
+function maxwell_nodes!(s::LinearMaxwellDG3DState{NodeKernels}, res, q_next, q, exterior, e, a, b, dt, fused::Val)
     vnp, vnq, vnf, vnfq, vnb, vnbc, vnm = s.gpu_sizes
-    Np = size(ws.q, 1)
+    Np = size(q, 1)
     NB, NBc = _val_int(vnb), _val_int(vnbc)
     kn = s.kernels
-    Ns = length(s.straight)
-    Kc = length(s.curved)
+    Ns = length(e.straight)
+    Kc = length(e.curved)
     if Ns > 0
-        kn.straight_block!(ws.res, ws.q_next, ws.q, s.straight, s.has_local, s.face_nodes, s.exterior,
+        kn.straight_block!(res, q_next, q, e.straight, s.has_local, s.face_nodes, exterior,
                            s.D, s.lift, s.vol, s.face, s.inv_eps, a, b, dt, Ns, fused, vnp, vnf, vnb;
                            ndrange = Np * NB * cld(Ns, NB))
     end
     if Kc > 0
-        kn.curved_block!(ws.res, ws.q_next, ws.q, s.curved, s.has_local, s.face_nodes, s.exterior,
-                         s.D_c, s.Vlift, s.Pq, s.invJq, s.Vf, s.nq, s.sJq,
+        kn.curved_block!(res, q_next, q, e.curved, s.has_local, s.face_nodes, exterior,
+                         e.D_c, s.Vlift, s.Pq, e.invJq, s.Vf, e.nq, e.sJq,
                          s.upwind, s.inv_eps, a, b, dt, Kc, fused, vnp, vnq, vnf, vnfq, vnbc, vnm;
                          ndrange = Np * NBc * cld(Kc, NBc))
     end
@@ -1364,3 +1378,91 @@ end
         end
     end
 end
+
+# =======================================================================================
+# With ADER_LTS (dgtd/local_steps.jl): the curl inside the elements, and q ← q + L(U) for the elements of one level.
+
+"The curl inside the straight and inside the curved elements (dgtd/element_series.jl), with the [`node_metrics`](@ref)."
+function curl_operators(s::LinearMaxwellDGState, metric, backend, ::Type{T}) where {T}
+    dev(x) = to_device(backend, T.(x))
+    D = cat(Array(s.Dr), Array(s.Ds); dims = 3)                # with the rows and columns of the padded nodes
+    return StraightCurl2D(s.Dr, s.Ds, s.metric, s.inv_eps), CurvedCurl(Val(2), dev(D), dev(metric), s.curved_id, s.inv_eps)
+end
+curl_operators(s::LinearMaxwellDG3DState, metric, backend, ::Type{T}) where {T} =
+    (StraightCurl3D(s.D, s.vol, s.inv_eps), CurvedCurl(Val(3), s.D, to_device(backend, T.(metric)), s.curved_id, s.inv_eps))
+
+"The faces of the straight and of the curved elements for the rate at the start of a step, with their [`face_normals`](@ref)."
+face_operators(s::LinearMaxwellDGState, normals) =
+    (StraightFaces2D(s.nx, s.ny, s.fscale, s.upwind, s.Z, s.inv_eps), CurvedFaces(Val(2), normals, s.curved_id, s.upwind, s.Z, s.inv_eps))
+face_operators(s::LinearMaxwellDG3DState, normals) =
+    (StraightFaces3D(s.face, s.inv_eps), CurvedFaces(Val(3), normals, s.curved_id, s.upwind, s.inv_eps, s.inv_eps))
+
+"The ∂ξ_b/∂x_a at the nodes of the curved elements, in the row b + D(a - 1): npad × D² × curved elements."
+function node_metrics(m::AbstractDGMesh{D}) where {D}
+    slopes = [∂ * x[1:nnodes(m), m.curved] for ∂ in derivatives(m.ref), x in coordinates(m)]              # ∂x_a/∂ξ_b at [b, a]
+    metric = zeros(m.npad, D * D, length(m.curved))
+    for c in eachindex(m.curved), i in 1:nnodes(m)
+        metric[i, :, c] = vec(inv([slopes[b, a][i, c] for a in 1:D, b in 1:D]))
+    end
+    return metric
+end
+
+"The matrices ∂ₐ of element k for its series, on the host."
+function element_derivatives(m::AbstractDGMesh{D}, k) where {D}
+    slopes, nodes = derivatives(m.ref), 1:nnodes(m)
+    metric = [inv([dot(view(∂, i, :), view(x, nodes, k)) for x in coordinates(m), ∂ in slopes]) for i in nodes]           # ∂ξ_b/∂x_a at [b, a]
+    return ntuple(a -> sum([g[b, a] for g in metric] .* slopes[b] for b in 1:D), Val(D))
+end
+
+"The elements of one level for `exchange_elements!`; the arrays of its curved elements are a part of those of the mesh."
+level_elements(::Union{LinearMaxwellDGState{ElementKernels},LinearMaxwellDG3DState{ElementKernels}}, m, elements, index) = index(elements)
+function level_elements(s::Union{LinearMaxwellDGState{NodeKernels},LinearMaxwellDG3DState{NodeKernels}}, m, elements, index)
+    curved = filter(>(0), m.curved_id[elements])
+    range = isempty(curved) ? (1:0) : minimum(curved):maximum(curved)
+    length(range) == length(curved) || error("the curved elements of a level must stand together")
+    part(A) = view(A, ntuple(_ -> :, ndims(A) - 1)..., range)
+    straight = index(filter(k -> m.curved_id[k] == 0, elements))
+    s isa LinearMaxwellDGState && return (; straight, curved = part(s.curved), Gq = part(s.Gq), Wk = part(s.Wk), nq = part(s.nq), sJq = part(s.sJq))
+    return (; straight, curved = part(s.curved), D_c = part(s.D_c), invJq = part(s.invJq), nq = part(s.nq), sJq = part(s.sJq))
+end
+
+@kernel function dg_listed_elements!(q, @Const(U), ops, @Const(list), w, vp, vq, vf, vfq, vn)
+    k = Int(@inbounds list[@index(Global)])
+    c, o, z = Int(@inbounds ops.curved_id[k]), one(w), zero(w)
+    if c == 0
+        straight_element!(q, U, ops, (), k, o, z, w, 0.0, vp, vf, vn)
+    else
+        curved_element!(q, U, ops, (), k, c, o, z, w, 0.0, vp, vq, vf, vfq, vn)
+    end
+end
+@kernel function dg3d_listed_elements!(q, @Const(U), ops, @Const(list), w, vp, vq, vf, vfq, vn)
+    k = Int(@inbounds list[@index(Global)])
+    c, o, z = Int(@inbounds ops.curved_id[k]), one(w), zero(w)
+    if c == 0
+        straight_element_3d!(q, U, ops, (), k, o, z, w, 0.0, vp, vf, vn)
+    else
+        curved_element_3d!(q, U, ops, (), k, c, o, z, w, 0.0, vp, vq, vf, vfq, vn)
+    end
+end
+listed_kernel(::LinearMaxwellDGState, backend) = dg_listed_elements!(backend)
+listed_kernel(::LinearMaxwellDG3DState, backend) = dg3d_listed_elements!(backend)
+
+"q ← q + w L(U) in the `elements` of a level: the time integrals U of the fields in place of the fields."
+function exchange_elements!(s::Union{LinearMaxwellDGState{ElementKernels},LinearMaxwellDG3DState{ElementKernels}}, q, U, steps, l, w)
+    elements = steps.elements[l]
+    isempty(elements) || steps.kernels.listed!(q, U, element_operators(s, steps.exterior), elements, w, s.sizes...;
+                                               ndrange = length(elements), workgroupsize = group_of(l, ElementKernels()))
+    return nothing
+end
+function exchange_elements!(s::LinearMaxwellDGState{NodeKernels}, q, U, steps, l, w)
+    maxwell_nodes!(s, q, U, steps.exterior, steps.elements[l], one(w), w)
+    return nothing
+end
+function exchange_elements!(s::LinearMaxwellDG3DState{NodeKernels}, q, U, steps, l, w)
+    maxwell_nodes!(s, q, q, U, steps.exterior, steps.elements[l], one(w), zero(w), w, Val(false))
+    return nothing
+end
+
+"With `has_local` = 1 the block kernels change `res` alone."
+prepare_corrector!(s) = nothing
+prepare_corrector!(s::LinearMaxwellDG3DState{NodeKernels}) = (fill!(s.has_local, 0x01); s.fused_local[] = false; nothing)

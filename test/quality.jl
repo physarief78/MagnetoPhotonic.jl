@@ -71,7 +71,7 @@ function yee_rod()
 end
 
 "A gold square under a pulse from a total-field box, with CPML layers and a trace: every NodalDGTD term."
-function dg_square(; alpha = 0.0)
+function dg_square(; alpha = 0.0, stepper = RungeKutta())
     scene = Scene(size = (2.0e-6, 1.6e-6)) do s
         add!(s, Box(gold_cp(); from = (0.9e-6, 0.7e-6), to = (1.1e-6, 0.9e-6)))
     end
@@ -79,7 +79,7 @@ function dg_square(; alpha = 0.0)
                             delay = 4.2e-6 / MP.c₀, box = ((0.6e-6, 0.5e-6), (1.4e-6, 1.1e-6)))
     return dg_workspace(scene, rectangle_mesh(size = (2.0e-6, 1.6e-6), n = (20, 16)); terms = (LinearMaxwell(), DispersivePoles()),
                         sources = (source,), boundaries = (CPML(; thickness = 0.3e-6, alpha),),
-                        monitors = (p = FieldTrace(position = (1.0e-6, 0.8e-6), component = :Ey),))
+                        monitors = (p = FieldTrace(position = (1.0e-6, 0.8e-6), component = :Ey),), stepper)
 end
 
 "A dielectric rod in a circular cavity: curved elements on a conductor and between two media."
@@ -93,7 +93,7 @@ function dg_rod()
 end
 
 "A 3D gold cube under a total-field box pulse with 3D CPML layers and a trace."
-function dg_box_3d(; alpha = 0.0)
+function dg_box_3d(; alpha = 0.0, stepper = RungeKutta())
     L = 1.6e-6
     scene = Scene(size = (L, L, L)) do s
         add!(s, Box(gold_cp(); from = (0.6e-6, 0.6e-6, 0.6e-6), to = (1.0e-6, 1.0e-6, 1.0e-6)))
@@ -105,12 +105,12 @@ function dg_box_3d(; alpha = 0.0)
     build() = dg_workspace(scene, box_mesh_3d(size = (L, L, L), n = (8, 8, 8)); degree = 3,
                         terms = (LinearMaxwell(), DispersivePoles()),
                         sources = (source,), boundaries = (CPML(; thickness = 0.2e-6, alpha),),
-                        monitors = (p = FieldTrace(position = (0.8e-6, 0.8e-6, 0.8e-6), component = :Ex),))
+                        monitors = (p = FieldTrace(position = (0.8e-6, 0.8e-6, 0.8e-6), component = :Ex),), stepper)
     return @test_logs (:warn, r"layer along :x") (:warn, r"layer along :y") (:warn, r"layer along :z") build()
 end
 
 "A curved 3D gold sphere in a SphericalPML ball with a total-field sphere pulse."
-function dg_sphere_3d(; alpha = 0.0)
+function dg_sphere_3d(; alpha = 0.0, stepper = RungeKutta())
     c = (1.1e-6, 1.1e-6, 1.1e-6)
     scene = Scene(size = (2.2e-6, 2.2e-6, 2.2e-6)) do s
         add!(s, Sphere(gold_cp(); center = c, radius = 0.25e-6))
@@ -123,7 +123,7 @@ function dg_sphere_3d(; alpha = 0.0)
                         terms = (LinearMaxwell(), DispersivePoles()),
                         sources = (src,),
                         boundaries = (SphericalPML(; center = c, inner_radius = 0.80e-6, outer_radius = 1.00e-6, alpha),),
-                        monitors = (p = FieldTrace(position = (c[1] + 0.65e-6, c[2], c[3]), component = :Ex),))
+                        monitors = (p = FieldTrace(position = (c[1] + 0.65e-6, c[2], c[3]), component = :Ex),), stepper)
 end
 
 """
@@ -145,6 +145,15 @@ turning_magnets() = (first(lit_ferromagnet(D, solver)) for (D, solver) in ((1, :
 "Bloch-periodic cells, particles in a beam and guides with ports, for both solvers in 2D and 3D."
 lit_models() = (first(build(D, solver)) for build in (lit_cell, lit_particle, lit_guide), D in (2, 3), solver in (:yee, :dg))
 
+"The models that DG meshes take with local time steps, on several levels."
+function local_models(alpha)
+    (; stepper) = LOCAL_STEPS
+    return (dg_square(; alpha, stepper), dg_box_3d(; alpha, stepper), dg_sphere_3d(; alpha, stepper),
+            first(dg_cell(; LOCAL_STEPS...)), first(dg_cavity(; LOCAL_STEPS...)), first(dg_cell_3d(; LOCAL_STEPS...)), first(dg_ball(; LOCAL_STEPS...)),
+            (first(build(D, :dg; LOCAL_STEPS...)) for build in (lit_cell, lit_particle, lit_guide), D in (2, 3))...,
+            (first(noisy_magnet(D, :volume; stepper)) for D in (2, 3))..., first(lit_ferromagnet(3, :dg; stepper)))
+end
+
 @testset "7. no allocations, type stability, package quality" begin
     alpha = 0.1 * MP.c₀ / 1e-6
     # step! allocates nothing, on small and large grids, in 1D and 3D, with smoothing too,
@@ -153,7 +162,7 @@ lit_models() = (first(build(D, solver)) for build in (lit_cell, lit_particle, li
                dg_square(), dg_rod(), dg_box_3d(), dg_sphere_3d(),
                dg_square(; alpha), dg_box_3d(; alpha), dg_sphere_3d(; alpha),
                first(dg_cell()), first(dg_cavity()), first(dg_cell_3d()), first(dg_ball()), first(dg_film(2)), first(dg_film(3)),
-               lit_models()..., hot_magnets()..., turning_magnets()...)
+               lit_models()..., hot_magnets()..., turning_magnets()..., local_models(alpha)...)
         for _ in 1:20
             step!(ws)
         end
@@ -164,7 +173,7 @@ lit_models() = (first(build(D, solver)) for build in (lit_cell, lit_particle, li
     for ws in (slab_line(4e-6), coupled_line(), spheres_3d(1), smoothed_3d(), yee_rod(), dg_square(), dg_rod(), dg_box_3d(), dg_sphere_3d(),
                dg_square(; alpha), dg_box_3d(; alpha), dg_sphere_3d(; alpha),
                first(dg_cell()), first(dg_cavity()), first(dg_cell_3d()), first(dg_ball()), first(dg_film(2)), first(dg_film(3)),
-               lit_models()..., hot_magnets()..., turning_magnets()...)
+               lit_models()..., hot_magnets()..., turning_magnets()..., local_models(alpha)...)
         @test_opt target_modules = (MagnetoPhotonic,) step!(ws)
         @test_call target_modules = (MagnetoPhotonic,) step!(ws)
     end

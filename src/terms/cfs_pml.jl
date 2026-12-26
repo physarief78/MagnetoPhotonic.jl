@@ -229,3 +229,69 @@ function apply_cfs!(s::Union{CPMLDG3DState,SphericalPMLDGState}, ws, info)
               ndrange = 256 * cld(Ntot, 256))
     return nothing
 end
+
+# ---------------------------------------------------------------------------------------
+# With ADER_LTS (dgtd/element_series.jl): the variables of a node in the order of `aux`.
+
+struct CFSMemory{D,Overlap,I,V,A,T}
+    slot::I
+    σ::V
+    aux::A
+    α::T
+end
+CFSMemory{D,Overlap}(slot::I, σ::V, aux::A, α::T) where {D,Overlap,I,V,A,T} = CFSMemory{D,Overlap,I,V,A,T}(slot, σ, aux, α)
+Adapt.adapt_structure(to, v::CFSMemory{D,Overlap}) where {D,Overlap} =
+    CFSMemory{D,Overlap}(Adapt.adapt(to, v.slot), Adapt.adapt(to, v.σ), Adapt.adapt(to, v.aux), v.α)
+
+shifted_memory(s, ::Val{D}, shift::CartesianShift{T,Overlap}) where {D,T,Overlap} = CFSMemory{D,Overlap}(s.slot, s.σ, s.aux, shift.α)
+
+@inline memory_slot(v::CFSMemory, k) = Int(@inbounds v.slot[k])
+@inline nvariables(::CFSMemory{2,Overlap}) where {Overlap} = Val(Overlap ? 4 : 3)
+@inline nvariables(::CFSMemory{3,Overlap}) where {Overlap} = Val(Overlap ? 12 : 6)
+@inline node_constants(v::CFSMemory{2}, i, d) = @inbounds ((v.σ[i, 1, d], v.σ[i, 2, d]), v.α)
+@inline node_constants(v::CFSMemory{3}, i, d) = @inbounds ((v.σ[i, d, 1], v.σ[i, d, 2], v.σ[i, d, 3]), v.α)
+@inline node_memory(v::CFSMemory{2}, i, d) = ntuple(j -> @inbounds(v.aux[i, j, d]), nvariables(v))
+@inline node_memory(v::CFSMemory{3}, i, d) = ntuple(j -> @inbounds(v.aux[i, d, j]), nvariables(v))
+@inline function save_memory!(v::CFSMemory{D}, i, d, m) where {D}
+    ntuple(j -> (@inbounds v.aux[i, D == 2 ? j : d, D == 2 ? d : j] = m[j]; nothing), nvariables(v))
+    return nothing
+end
+
+@inline function node_rates(::CFSMemory{2,Overlap}, ((x, y), α), (Ex, Ey, Hz), m) where {Overlap}
+    z = zero(α)
+    dx, px, _ = @inbounds cfs_rates(y, z, x, α, Ex, m[1], z)
+    dy, py, _ = @inbounds cfs_rates(x, z, y, α, Ey, m[2], z)
+    dh, ph, qh = @inbounds cfs_rates(x, y, z, α, Hz, m[3], Overlap ? m[4] : z)
+    return (dx, dy, dh), Overlap ? (px, py, ph, qh) : (px, py, ph)
+end
+@inline function node_rates(::CFSMemory{3,Overlap}, (σ, α), u, m) where {Overlap}
+    rates = ntuple(Val(6)) do c
+        a = mod1(c, 3)
+        @inbounds cfs_rates(σ[mod1(a + 1, 3)], σ[mod1(a + 2, 3)], σ[a], α, u[c], m[c], Overlap ? m[c + 6] : zero(α))
+    end
+    part(j) = ntuple(c -> @inbounds(rates[c][j]), Val(6))
+    return part(1), Overlap ? (part(2)..., part(3)...) : part(2)
+end
+
+struct RadialCFSMemory{I,V,A,T}
+    slot::I
+    prof::V
+    aux::A
+    α::T
+end
+Adapt.@adapt_structure RadialCFSMemory
+shifted_memory(s, ::Val{3}, shift::RadialShift) = RadialCFSMemory(s.slot, s.prof, s.aux, shift.α)
+
+@inline memory_slot(v::RadialCFSMemory, k) = Int(@inbounds v.slot[k])
+@inline nvariables(::RadialCFSMemory) = Val(8)
+@inline node_constants(v::RadialCFSMemory, i, d) = (ntuple(j -> @inbounds(v.prof[i, d, j]), Val(5)), v.α)
+@inline node_memory(v::RadialCFSMemory, i, d) = ntuple(j -> @inbounds(v.aux[i, d, j]), Val(8))
+@inline function save_memory!(v::RadialCFSMemory, i, d, m)
+    ntuple(j -> (@inbounds v.aux[i, d, j] = m[j]; nothing), Val(8))
+    return nothing
+end
+@inline function node_rates(::RadialCFSMemory, (f, α), u, m)
+    dx, dy, dz, dp = @inbounds radial_cfs_rates(f..., α, u[1], u[2], u[3], m[1], m[2], m[3], m[4])
+    ex, ey, ez, ep = @inbounds radial_cfs_rates(f..., α, u[4], u[5], u[6], m[5], m[6], m[7], m[8])
+    return (dx, dy, dz, ex, ey, ez), (dp, dx, dy, dz, ep, ex, ey, ez)
+end

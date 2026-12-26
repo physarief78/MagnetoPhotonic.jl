@@ -1,5 +1,9 @@
 # DG models with a point dipole, flux spectra and an energy ledger, in periodic cells and on
-# curved meshes. The allocation, energy and CPU-GPU checks share them.
+# curved meshes. The allocation, energy and CPU-GPU checks share them. `thin` = true gives a mesh some
+# thin elements, so that a `stepper` = ADER_LTS() takes steps of several lengths.
+
+"Local steps on several levels, however few elements a mesh has."
+const LOCAL_STEPS = (; stepper = ADER_LTS(overhead = 0), thin = true)
 
 "Drift of the total of an energy ledger, relative to the largest energy in it."
 drift(e) = maximum(abs, e.total .- e.total[1]) / max(maximum(abs, e.stored), maximum(abs, e.dissipated), maximum(abs, e.outflow))
@@ -12,7 +16,7 @@ dg_dipole(r, polarization) = PointDipole(position = r; polarization, wavelength 
                                          moment = length(r) == 2 ? 1e-24 : 1e-31)
 
 "A periodic row of gold rods, cut by the end of the cell, under a plane wave along x and a dipole next to a rod."
-function dg_cell(backend = BACKEND; every = 1000, degree = 3, precision = Float64Precision())
+function dg_cell(backend = BACKEND; every = 1000, degree = 3, precision = Float64Precision(), stepper = RungeKutta(), thin = false)
     p = 0.4e-6
     scene = Scene(size = (3.0e-6, p)) do s
         add!(s, Box(gold_cp(); from = (1.4e-6, -0.1e-6), to = (1.6e-6, 0.1e-6)))
@@ -23,12 +27,13 @@ function dg_cell(backend = BACKEND; every = 1000, degree = 3, precision = Float6
         monitors = (r = FluxSpectrum(position = 0.7e-6, wavelengths = [650e-9, 800e-9], field_domain = :scattered),
                     t = FluxSpectrum(position = 2.3e-6, wavelengths = [650e-9, 800e-9]),
                     ledger = EnergyLedger(; every, box = ((0.6e-6, 0.0), (2.4e-6, p)))))
-    ws = discretize(model, NodalDGTD(; mesh = rectangle_mesh(size = scene.size, n = (30, 4)), degree); backend, precision, verbose = false)
+    mesh = moved(plane_to(1, 1.5e-6, thin ? 1.585e-6 : 1.5e-6), rectangle_mesh(size = scene.size, n = (30, 4)))
+    ws = discretize(model, NodalDGTD(; mesh, degree, stepper); backend, precision, verbose = false)
     return ws, 45e-15
 end
 
 "The same in 3D: gold cubes on a square lattice, a plane wave along z."
-function dg_cell_3d(backend = BACKEND; every = 1000, degree = 2, precision = Float64Precision())
+function dg_cell_3d(backend = BACKEND; every = 1000, degree = 2, precision = Float64Precision(), stepper = RungeKutta(), thin = false)
     p = 0.4e-6
     scene = Scene(size = (p, p, 2.4e-6)) do s
         add!(s, Box(gold_cp(); from = (-0.1e-6, 0.0, 1.2e-6), to = (0.1e-6, 0.2e-6, 1.4e-6)))
@@ -40,7 +45,8 @@ function dg_cell_3d(backend = BACKEND; every = 1000, degree = 2, precision = Flo
         monitors = (r = FluxSpectrum(position = 0.6e-6, wavelengths = [650e-9, 800e-9], axis = :z, field_domain = :scattered),
                     t = FluxSpectrum(position = 1.8e-6, wavelengths = [650e-9, 800e-9], axis = :z),
                     ledger = EnergyLedger(; every, box = ((0.0, 0.0, 0.5e-6), (p, p, 1.9e-6)))))
-    ws = discretize(model, NodalDGTD(; mesh = box_mesh_3d(size = scene.size, n = (4, 4, 24)), degree); backend, precision, verbose = false)
+    mesh = moved(plane_to(3, 1.3e-6, thin ? 1.385e-6 : 1.3e-6), box_mesh_3d(size = scene.size, n = (4, 4, 24)))
+    ws = discretize(model, NodalDGTD(; mesh, degree, stepper); backend, precision, verbose = false)
     return ws, 45e-15
 end
 
@@ -94,7 +100,7 @@ function dg_film(D, backend = BACKEND; film = SheetFilmGSTC(), axis = 1, medium 
 end
 
 "A curved gold rod in a conducting circular cavity with a dipole inside, a flux circle and a ledger of the whole cavity."
-function dg_cavity(backend = BACKEND; every = 1000, degree = 3, precision = Float64Precision())
+function dg_cavity(backend = BACKEND; every = 1000, degree = 3, precision = Float64Precision(), stepper = RungeKutta(), thin = false)
     R, c = 0.6e-6, (0.7e-6, 0.7e-6)
     scene = Scene(size = (1.4e-6, 1.4e-6)) do s
         add!(s, Sphere(vacuum; center = c, radius = R))
@@ -102,24 +108,25 @@ function dg_cavity(backend = BACKEND; every = 1000, degree = 3, precision = Floa
     end
     model = MaxwellModel(scene; terms = (LinearMaxwell(), DispersivePoles()), sources = (dg_dipole((c[1] + 0.31e-6, c[2]), :x),),
         monitors = (f = FluxSpectrum(sphere = (c, 0.75R), wavelengths = [650e-9, 800e-9]), ledger = EnergyLedger(; every)))
-    ws = discretize(model, NodalDGTD(; mesh = disk_mesh(center = c, radius = R, rings = 6), degree); backend, precision, verbose = false)
+    mesh = moved(circle_to(c, R / 2, thin ? 0.4R : R / 2), disk_mesh(center = c, radius = R, rings = 6))
+    ws = discretize(model, NodalDGTD(; mesh, degree, stepper); backend, precision, verbose = false)
     return ws, 30e-15
 end
 
 "A curved gold sphere under a pulse from a total-field sphere in a SphericalPML, with a dipole, a flux sphere and a ledger."
-function dg_ball(backend = BACKEND; every = 1000, degree = 2, precision = Float64Precision())
+function dg_ball(backend = BACKEND; every = 1000, degree = 2, precision = Float64Precision(), stepper = RungeKutta(), thin = false)
     c = (1.1e-6, 1.1e-6, 1.1e-6)
     scene = Scene(size = (2.2e-6, 2.2e-6, 2.2e-6)) do s
         add!(s, Sphere(gold_cp(); center = c, radius = 0.25e-6))
     end
-    mesh = ball_mesh_3d(center = c, radii = (0.25e-6, 0.40e-6, 0.55e-6, 0.80e-6, 1.00e-6), subdiv = 1)
+    mesh = ball_mesh_3d(center = c, radii = ((thin ? (0.21e-6,) : ())..., 0.25e-6, 0.40e-6, 0.55e-6, 0.80e-6, 1.00e-6), subdiv = 1)
     model = MaxwellModel(scene; terms = (LinearMaxwell(), DispersivePoles()),
         sources = (PlaneWavePulse(wavelength = 0.7e-6, duration = 4e-15, position = c[3], axis = :z, polarization = :x, sphere = (c, 0.55e-6)),
                    dg_dipole(c .+ (0.31e-6, 0.05e-6, 0.03e-6), :x)),
         boundaries = (SphericalPML(center = c, inner_radius = 0.80e-6, outer_radius = 1.00e-6),),
         monitors = (f = FluxSpectrum(sphere = (c, 0.40e-6), wavelengths = [650e-9, 800e-9]),
                     ledger = EnergyLedger(; every, sphere = (c, 0.70e-6))))
-    ws = discretize(model, NodalDGTD(; mesh, degree); backend, precision, verbose = false)
+    ws = discretize(model, NodalDGTD(; mesh, degree, stepper); backend, precision, verbose = false)
     return ws, 30e-15
 end
 
@@ -152,7 +159,8 @@ function strip_model(D; layers, L = 5e-6, dz = 0.4e-6, pml = 1e-6, m = (0.0, 0.0
 end
 
 "The guide of a `strip_model` on a DG mesh with the given cells in each layer. A layer without cells is a film: the mesh leaves it empty for `film`."
-function strip_guide(D; layers, L = 5e-6, dx = 0.5e-6, dz = 0.4e-6, film = nothing, degree = 6, backend = BACKEND, precision = Float64Precision(), kwargs...)
+function strip_guide(D; layers, L = 5e-6, dx = 0.5e-6, dz = 0.4e-6, film = nothing, degree = 6, backend = BACKEND, precision = Float64Precision(),
+                     stepper = RungeKutta(), kwargs...)
     heights, cut = Float64[0.0], nothing
     for (_, d, cells) in layers
         cells == 0 ? (cut = (heights[end], d)) : append!(heights, heights[end] .+ d .* (1:cells) ./ cells)
@@ -162,7 +170,7 @@ function strip_guide(D; layers, L = 5e-6, dx = 0.5e-6, dz = 0.4e-6, film = nothi
     at(y) = heights[round(Int, y) + 1]
     mesh = typeof(base)([Base.setindex(p, at(p[2]), 2) for p in base.points], collect(MP.simplices(base)))
     cut === nothing || (mesh = cut_mesh(mesh, 2, cut...))
-    return discretize(strip_model(D; layers, L, dz, kwargs...), NodalDGTD(; mesh, degree, film); backend, precision, verbose = false)
+    return discretize(strip_model(D; layers, L, dz, kwargs...), NodalDGTD(; mesh, degree, film, stepper); backend, precision, verbose = false)
 end
 
 "The same guide on a Yee grid with cells of the width `dx`, two of them along z."
@@ -182,14 +190,14 @@ end
 
 A pulse of a guided mode in a guide with a magnetized film on its core, which crosses the ports, with
 fluxes on both sides of the source. On a DG mesh (`:dg`) the film has 8 nm and a ledger counts the
-energy; on a grid (`:yee`) it has the 50 nm of a cell. In 3D the guide repeats along z.
+energy; on a grid (`:yee`) it has the 50 nm of a cell. In 3D the guide repeats along z. `thin` = true meshes the film.
 """
-function lit_guide(D, solver, backend = BACKEND; every = 1000, precision = Float64Precision())
-    layers = [(silica(), 1e-6, 2), (sin3n4(), 0.5e-6, 1), (transparent_magnet(), solver === :yee ? 50e-9 : 8e-9, 0), (silica(), 1e-6, 2)]
+function lit_guide(D, solver, backend = BACKEND; every = 1000, precision = Float64Precision(), stepper = RungeKutta(), thin = false)
+    layers = [(silica(), 1e-6, 2), (sin3n4(), 0.5e-6, 1), (transparent_magnet(), solver === :yee ? 50e-9 : 8e-9, thin ? 1 : 0), (silica(), 1e-6, 2)]
     flux(position; kwargs...) = FluxSpectrum(; position, wavelengths = [1.5e-6, 1.6e-6], kwargs...)
     more = (ahead = flux(2.5e-6), behind = flux(1e-6; field_domain = :scattered))
     common = (; m = D == 2 ? (0.0, 0.0, 1.0) : (0.6, 0.48, 0.64), backend, precision)
     solver === :yee && return driven_guide(D, layers; build = yee_guide, dx = 50e-9, modes = 2, mode = 2, more, common...), 110e-15
     ledger = EnergyLedger(; every, box = ((1e-6, 0.0, 0.0)[1:D], (4e-6, 2.508e-6, 0.4e-6)[1:D]))
-    return driven_guide(D, layers; film = SheetFilmGSTC(), modes = D - 1, degree = 3, more = (; more..., ledger), common...), 110e-15
+    return driven_guide(D, layers; film = thin ? nothing : SheetFilmGSTC(), modes = D - 1, degree = 3, more = (; more..., ledger), stepper, common...), 110e-15
 end

@@ -322,9 +322,9 @@ end
 
 sample_power!(h::ElementHeat, ws, rule) = sample_heat!(h, h.state, ws, rule)
 function sample_heat!(h::ElementHeat, s, ws, rule)
-    h.density!(h.density, ws.q, s.J, h.place, h.node, s.elements, h.basis, h.loss, h.critical, h.sizes...; ndrange = length(h.place))
+    h.density!(h.density, sampled_fields(ws), s.J, h.place, h.node, s.elements, h.basis, h.loss, h.critical, h.sizes...; ndrange = length(h.place))
     h.add!(h.sample, h.points, h.density, false; ndrange = length(h.sample))
-    h.power!(h.integral, h.sample, ws.q, s.J, h.items, s.elements, s.medium, s.npoles, s.coeff, h.mass, h.first, rule, h.sizes...; ndrange = length(h.items))
+    h.power!(h.integral, h.sample, sampled_fields(ws), s.J, h.items, s.elements, s.medium, s.npoles, s.coeff, h.mass, h.first, rule, h.sizes...; ndrange = length(h.items))
     return nothing
 end
 function sample_heat!(h::ElementHeat, s::SheetFilmState, ws, rule)

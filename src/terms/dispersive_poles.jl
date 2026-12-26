@@ -335,6 +335,13 @@ function pole_table(media, T, units)
     return npoles, coeff
 end
 
+"How the poles in the dispersive `elements` of a mesh turn, for the kernels of the stages or for the series of [`ADER_LTS`](@ref)."
+function element_gyration(layout, m::AbstractDGMesh{D}, elements, ctx) where {D}
+    gyration = gyration_of(m.media, ctx, () -> turning_rule(m, elements))
+    ctx.local_steps || return gyration_for(layout, gyration, D, D)
+    return gyration_in_series(gyration, [is_gyrotropic(m.media[m.medium[k]]) for k in elements])
+end
+
 struct DispersivePolesDGState{L,A,I,Cf,G,V,K}
     layout::L
     elements::I         # the dispersive elements
@@ -363,7 +370,7 @@ function instantiate_term(::DispersivePoles, m::DGMesh, ctx)
     return DispersivePolesDGState(layout, to_device(backend, Int32.(elements)), to_device(backend, slot),
                                   to_device(backend, Int32.(m.medium[elements])),
                                   to_device(backend, npoles), to_device(backend, coeff),
-                                  gyration_for(layout, gyration_of(m.media, ctx, () -> turning_rule(m, elements)), 2, 2),
+                                  element_gyration(layout, m, elements, ctx),
                                   to_device(backend, T[1 / m.media[m.medium[k]].eps_inf for k in elements]),
                                   zero_array(), zero_array(), zero_array(), zero_array(), dg_poles!(backend))
 end
@@ -505,7 +512,7 @@ function instantiate_term(::DispersivePoles, m::DGMesh3D, ctx)
     return DispersivePolesDG3DState(layout, Val(m.npad), to_device(backend, elements), elements, to_device(backend, slot),
                                     to_device(backend, Int32.(m.medium[elements])),
                                     to_device(backend, npoles), to_device(backend, coeff),
-                                    gyration_for(layout, gyration_of(m.media, ctx, () -> turning_rule(m, elements)), 3, 3),
+                                    element_gyration(layout, m, elements, ctx),
                                     to_device(backend, T[1 / m.media[m.medium[k]].eps_inf for k in elements]),
                                     zero_array(), zero_array(), zero_array(), zero_array(), Ref(false),
                                     dg3d_poles!(backend, 256))
@@ -624,4 +631,134 @@ function apply_term!(s::DispersivePolesDG3DState{NodeKernels}, ws, ::RKStage, in
     s.update!(ws.res, s.P, s.J, s.rP, s.rJ, ws.q, s.elements, s.medium, s.npoles, s.coeff, turned_currents!(s.gyration, s.J, s.medium), s.inv_eps,
               a, a_res, T(info.b), T(info.dt), Ntot, s.vnp; ndrange = 256 * cld(Ntot, 256))
     return nothing
+end
+
+# ---------------------------------------------------------------------------------------
+# With ADER_LTS (dgtd/element_series.jl): P and J̃ of every pole at a node, first all P and then all J̃.
+
+struct PolesMemory{D,NPOLES,I,Cf,G,A,V}
+    slot::I
+    medium::I
+    coeff::Cf
+    gyration::G
+    inv_eps::A
+    P::V
+    J::V
+end
+PolesMemory{D,NPOLES}(slot::I, medium::I, coeff::Cf, gyration::G, inv_eps::A, P::V, J::V) where {D,NPOLES,I,Cf,G,A,V} =
+    PolesMemory{D,NPOLES,I,Cf,G,A,V}(slot, medium, coeff, gyration, inv_eps, P, J)
+Adapt.adapt_structure(to, v::PolesMemory{D,NPOLES}) where {D,NPOLES} =
+    PolesMemory{D,NPOLES}(map(x -> Adapt.adapt(to, x), (v.slot, v.medium, v.coeff, v.gyration, v.inv_eps, v.P, v.J))...)
+
+# With a magnetization that varies in space the magnetic elements take a memory of their own.
+function series_memories(s::Union{DispersivePolesDGState,DispersivePolesDG3DState})
+    D, elements, gyration = s isa DispersivePolesDGState ? 2 : 3, Int.(Array(s.elements)), kernel_gyration(s.gyration)
+    memory(g) = PolesMemory{D,size(s.coeff, 1)}(s.slot, s.medium, s.coeff, g, s.inv_eps, s.P, s.J)
+    gyration isa TurningMatrices || return ((memory(gyration), elements),)
+    magnetic = Array(gyration.slot) .> 0
+    return ((memory(nothing), elements[.!magnetic]), (memory(gyration), elements[magnetic]))
+end
+
+@inline memory_slot(v::PolesMemory, k) = Int(@inbounds v.slot[k])
+@inline nvariables(::PolesMemory{D,NPOLES}) where {D,NPOLES} = Val(2 * D * NPOLES)
+@inline pole_place(::PolesMemory{2}, i, d, c, p) = (i, c, p, d)
+@inline pole_place(::PolesMemory{3}, i, d, c, p) = (i, d, c, p)
+
+"Component and pole of entry j of the components of all poles."
+@inline component_and_pole(j, ::Val{D}) where {D} = (mod1(j, D), (j - 1) ÷ D + 1)
+
+@inline function node_memory(v::PolesMemory{D,NPOLES}, i, d) where {D,NPOLES}
+    at(A, j) = @inbounds A[pole_place(v, i, d, component_and_pole(j, Val(D))...)...]
+    return (ntuple(j -> at(v.P, j), Val(D * NPOLES))..., ntuple(j -> at(v.J, j), Val(D * NPOLES))...)
+end
+@inline function save_memory!(v::PolesMemory{D,NPOLES}, i, d, m) where {D,NPOLES}
+    ntuple(Val(D * NPOLES)) do j
+        place = pole_place(v, i, d, component_and_pole(j, Val(D))...)
+        @inbounds v.P[place...] = m[j]
+        @inbounds v.J[place...] = m[j + D * NPOLES]
+        nothing
+    end
+    return nothing
+end
+
+"The coefficients of the poles at a node, ω_c m of each (or `nothing`), and 1/ε∞."
+@inline function node_constants(v::PolesMemory{D,NPOLES}, i, d) where {D,NPOLES}
+    md = Int(@inbounds v.medium[d])
+    return (ntuple(p -> @inbounds(v.coeff[p, md]), Val(NPOLES)), turning_rates(v.gyration, md, Val(NPOLES)), @inbounds(v.inv_eps[d]))
+end
+@inline turning_rates(::Union{Nothing,TurningMatrices}, md, ::Val) = nothing          # the matrices act on all nodes of an element together
+@inline turning_rates(table::AbstractMatrix, md, ::Val{NPOLES}) where {NPOLES} = ntuple(p -> @inbounds(table[p, md]), Val(NPOLES))
+
+@inline function node_rates(::PolesMemory{D,NPOLES}, (poles, turn, ie), u, m) where {D,NPOLES}
+    n = D * NPOLES
+    rates = ntuple(Val(n)) do j
+        c, p = component_and_pole(j, Val(D))
+        @inbounds pole_rates(poles[p], m[j], m[j + n], u[c])
+    end
+    turned = turned_currents(turn, m, Val(D), Val(NPOLES))
+    current(c) = sum(ntuple(p -> @inbounds(rates[c + D * (p - 1)][1]), Val(NPOLES)))
+    ∂E = ntuple(c -> -ie * current(c), Val(D))
+    ∂P = ntuple(j -> @inbounds(rates[j][1]), Val(n))
+    ∂J = ntuple(j -> turned === nothing ? @inbounds(rates[j][2]) : @inbounds(rates[j][2] + turned[j]), Val(n))
+    return with_magnetic_zeros(∂E), (∂P..., ∂J...)
+end
+@inline with_magnetic_zeros((x, y)::NTuple{2,Any}) = (x, y, zero(x))
+@inline with_magnetic_zeros((x, y, z)::NTuple{3,Any}) = (x, y, z, zero(x), zero(x), zero(x))
+
+"ω_c m × J̃ of every pole, in the order of the variables."
+@inline turned_currents(::Nothing, m, vd, vp) = nothing
+@inline function turned_currents(turn::Tuple, m, ::Val{D}, ::Val{NPOLES}) where {D,NPOLES}
+    n = D * NPOLES
+    return ntuple(Val(n)) do j
+        c, p = component_and_pole(j, Val(D))
+        first = n + D * (p - 1)
+        @inbounds cross3(turn[p], (m[first + 1], m[first + 2], D == 3 ? m[first + 3] : zero(m[1])))[c]
+    end
+end
+
+# With a magnetization that varies in space the currents at all nodes of an element turn together (`GyrationMatrices`).
+const TurnedPoles{D,NPOLES} = PolesMemory{D,NPOLES,<:Any,<:Any,<:TurningMatrices}
+@inline nshared(::TurnedPoles{D,NPOLES}) where {D,NPOLES} = Val(D * NPOLES)
+@inline shared_values(::TurnedPoles{D,NPOLES}, m) where {D,NPOLES} = ntuple(j -> @inbounds(m[j + D * NPOLES]), Val(D * NPOLES))
+@inline with_shared(::TurnedPoles{D,NPOLES}, ∂m, turned) where {D,NPOLES} =
+    ntuple(j -> j ≤ D * NPOLES ? @inbounds(∂m[j]) : @inbounds(∂m[j] + turned[j - D * NPOLES]), Val(2 * D * NPOLES))
+
+@inline function shared_rates!(G, v::TurnedPoles{D,NPOLES}, Y, d, ::Val{NP}) where {D,NPOLES,NP}
+    (; rate, K, slot) = v.gyration
+    @inbounds begin
+        md, s, J = Int(v.medium[d]), Int(slot[d]), D * NPOLES * NP                       # J̃ stands behind P
+        for p in 1:NPOLES
+            ω, o = rate[p, md], D * (p - 1) * NP
+            iszero(ω) && continue
+            for l in 1:NP
+                Jx, Jy, Jz = Y[l + o + J], Y[l + o + NP + J], D == 3 ? Y[l + o + 2NP + J] : zero(ω)
+                @simd ivdep for i in 1:NP
+                    x, y, z = cross3((ω * K[i, l, 1, s], ω * K[i, l, 2, s], ω * K[i, l, 3, s]), (Jx, Jy, Jz))
+                    G[i + o] += x
+                    G[i + o + NP] += y
+                    D == 3 && (G[i + o + 2NP] += z)
+                end
+            end
+        end
+    end
+    return nothing
+end
+
+@inline function shared_rates_at(v::TurnedPoles{D,NPOLES}, V, i, e, d, ::Val{NP}) where {D,NPOLES,NP}
+    (; rate, K, slot) = v.gyration
+    md, s = Int(@inbounds v.medium[d]), Int(@inbounds slot[d])
+    rates = ntuple(p -> @inbounds(rate[p, md]), Val(NPOLES))
+    turned = ntuple(_ -> zero(eltype(K)), Val(D * NPOLES))
+    for l in 1:NP
+        turned = add_turned(turned, rates, (@inbounds(K[i, l, 1, s]), @inbounds(K[i, l, 2, s]), @inbounds(K[i, l, 3, s])), V, l, e, Val(D))
+    end
+    return turned
+end
+@inline function add_turned(turned::NTuple{M,Any}, rates, k, V, l, e, ::Val{D}) where {M,D}
+    return ntuple(Val(M)) do j
+        c, p = component_and_pole(j, Val(D))
+        o = D * (p - 1)
+        J = @inbounds (V[o + 1, l, e], V[o + 2, l, e], D == 3 ? V[o + 3, l, e] : zero(turned[1]))
+        @inbounds muladd(rates[p], cross3(k, J)[c], turned[j])
+    end
 end

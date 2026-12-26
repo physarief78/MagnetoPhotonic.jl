@@ -221,6 +221,31 @@ function apply_term!(s::SphericalPMLDGState{NodeKernels}, ws, ::RKStage, info)
     return nothing
 end
 
+# With ADER_LTS (dgtd/element_series.jl).
+
+struct SphericalPMLMemory{I,V}
+    slot::I
+    prof::V
+    aux::V
+end
+Adapt.@adapt_structure SphericalPMLMemory
+
+series_memory(s::SphericalPMLDGState) = isnothing(s.shift) ? SphericalPMLMemory(s.slot, s.prof, s.aux) : shifted_memory(s, Val(3), s.shift)
+
+@inline memory_slot(v::SphericalPMLMemory, k) = Int(@inbounds v.slot[k])
+@inline nvariables(::SphericalPMLMemory) = Val(2)
+@inline node_constants(v::SphericalPMLMemory, i, d) = ntuple(j -> @inbounds(v.prof[i, d, j]), Val(5))
+@inline node_memory(v::SphericalPMLMemory, i, d) = @inbounds (v.aux[i, d, 1], v.aux[i, d, 2])
+@inline function save_memory!(v::SphericalPMLMemory, i, d, m)
+    @inbounds v.aux[i, d, 1], v.aux[i, d, 2] = m
+    return nothing
+end
+@inline function node_rates(::SphericalPMLMemory, (rx, ry, rz, σ, σbar), (E1, E2, E3, H1, H2, H3), (P, Q))
+    d1, d2, d3, ∂P = spherical_pml_rates(rx, ry, rz, σ, σbar, E1, E2, E3, P)
+    d4, d5, d6, ∂Q = spherical_pml_rates(rx, ry, rz, σ, σbar, H1, H2, H3, Q)
+    return (d1, d2, d3, d4, d5, d6), (∂P, ∂Q)
+end
+
 "Whether the 3D point (x, y, z) (m) lies inside a SphericalPML of `model`."
 function inside_spherical_pml(model, x, y, z)
     for t in all_terms(model)

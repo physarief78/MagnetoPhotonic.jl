@@ -25,7 +25,9 @@ face, n̂ the outward normal and dA the area of each site, weighted ½ on the ed
 face.
 
 On a DG mesh the box is the elements whose centres lie in it. The powers are exact there
-too, and their time integrals are as accurate as the time stepping, of fourth order in Δt.
+too, and their time integrals are as accurate as the time stepping, of fourth order in Δt. With
+[`ADER_LTS`](@ref) the elements of a box take different steps while the ledger looks once in each longest
+one: the sum then drifts by 10⁻⁵ to 10⁻² of the largest energy, the more the coarser the mesh.
 `LinearMaxwell` dissipates what the upwind flux removes at the jumps between elements, a
 measure of how well the mesh resolves the fields.
 """

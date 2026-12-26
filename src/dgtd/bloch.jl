@@ -76,11 +76,11 @@ end
     end
 end
 
-"Fill the ghost elements from the fields."
-fill_halo!(ws) = fill_halo!(ws.ghosts, ws)
-fill_halo!(::Nothing, ws) = nothing
-function fill_halo!(g::GhostFill, ws)
-    g.fill!(ws.q, g.source, g.twin, g.factor, size(ws.res, 3); ndrange = (size(g.source, 1), size(ws.q, 2), size(g.source, 2)))
+"Fill the ghost elements from the fields, or those of another array laid out like them."
+fill_halo!(ws, q = ws.q) = fill_halo!(ws.ghosts, ws, q)
+fill_halo!(::Nothing, ws, q) = nothing
+function fill_halo!(g::GhostFill, ws, q)
+    g.fill!(q, g.source, g.twin, g.factor, nelements(ws.mesh); ndrange = (size(g.source, 1), size(q, 2), size(g.source, 2)))
     return nothing
 end
 

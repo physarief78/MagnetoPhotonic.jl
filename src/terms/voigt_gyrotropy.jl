@@ -601,9 +601,63 @@ end
     end
 end
 
+"""
+    GyrationMatrices
+
+An [`ElementGyration`](@ref) for the Taylor series of [`ADER_LTS`](@ref), which turn the currents of an element again and again. The points
+of the rule are summed once after each change of m,
+
+    K[i, j, a, s] = Σ_q M⁻¹ φᵢ(x_q) w_q m_a(x_q) φⱼ(x_q),
+
+and the currents Jⱼ of a pole then turn at the rate ω_c Σⱼ K[i, j, :, s] × Jⱼ. The kernels read `matrices`, a [`TurningMatrices`](@ref).
+"""
+struct GyrationMatrices{G<:ElementGyration,M,I,KF}
+    gyration::G
+    matrices::M
+    elements::I                  # the magnetic ones of the list, in the order of s
+    fill!::KF
+end
+"`rate`: ω_c of each pole, poles × media; `K` as in [`GyrationMatrices`](@ref); `slot`: the s of each element of the list, or 0."
+struct TurningMatrices{R,A,I}
+    rate::R
+    K::A
+    slot::I
+end
+Adapt.@adapt_structure TurningMatrices
+
+"A gyration in the form that the series of the elements of a list take, where `magnetic` tells which of them turn the currents."
+gyration_in_series(gyration, magnetic) = gyration
+function gyration_in_series(g::ElementGyration, magnetic)
+    backend, N, elements, slot = get_backend(g.m), size(g.to_points, 1), findall(magnetic), zeros(Int32, length(magnetic))
+    slot[elements] = eachindex(elements)
+    K = device_zeros(backend, eltype(g.m), N, N, 3, length(elements))
+    return GyrationMatrices(g, TurningMatrices(g.rate, K, to_device(backend, slot)), to_device(backend, Int32.(elements)), gyration_matrices!(backend))
+end
+kernel_gyration(t::GyrationMatrices) = t.matrices
+
+@kernel function gyration_matrices!(K, g, @Const(elements))
+    i, j, a, s = @index(Global, NTuple)
+    @inbounds begin
+        d, total = Int(elements[s]), zero(eltype(K))
+        shape = Int(g.shape[d])
+        for q in axes(g.m, 1)
+            total = muladd(g.to_nodes[i, q, shape] * g.m[q, a, d], g.to_points[j, q], total)
+        end
+        K[i, j, a, s] = total
+    end
+end
+
+"What follows from the magnetization at the points after it has changed."
+refresh_gyration!(gyration) = nothing
+function refresh_gyration!(t::GyrationMatrices)
+    K = t.matrices.K
+    isempty(K) || t.fill!(K, t.gyration, t.elements; ndrange = size(K))
+    return nothing
+end
+
 "The magnetization at the points of the elements that a gyration belongs to."
 point_magnetization(g::ElementGyration) = g.m
-point_magnetization(t::TurnedCurrents) = t.gyration.m
+point_magnetization(t::Union{TurnedCurrents,GyrationMatrices}) = t.gyration.m
 
 """
     column_shares(points, source) -> SparseRows
@@ -631,14 +685,15 @@ element_columns(p::VolumePoints, k, c::CellColumns) = [(c.column[number], moment
 
 The part of a [`VoigtGyrotropy`](@ref) that sets the magnetization of one list of elements. In an element it is a quadratic
 polynomial: its Bernstein coefficients `c` (3 × (polynomials × elements)) are `shares` of the columns, whose components
-are moved by `shift` to the frame of a film, and `quadratic` (polynomials × points) gives the values `m` at the points of the rule.
+are moved by `shift` to the frame of a film, and `quadratic` (polynomials × points) gives the values at the points of the rule
+of the `gyration`.
 """
-struct ElementMagnetization{C,W,A,M}
+struct ElementMagnetization{C,W,A,G}
     c::C
     shares::W
     shift::Int
     quadratic::A
-    m::M
+    gyration::G
 end
 
 @kernel function polynomials_at_points!(m, @Const(c), @Const(quadratic))
@@ -679,7 +734,7 @@ function instantiate_term(t::VoigtGyrotropy, m::AbstractDGMesh{D}, ctx) where {D
             rows[l + L * (i - 1)] = [(shares.col[k], shares.weight[k]) for k in shares.first[r]:shares.first[r + 1]-1]
         end
         push!(parts, ElementMagnetization(device_zeros(backend, T, 3, length(rows)), on_device(SparseRows(rows), backend, T), shift,
-                                          to_device(backend, T.(quadratic)), point_magnetization(gyration)))
+                                          to_device(backend, T.(quadratic)), gyration))
         return nothing
     end
     elements = Int.(Array(poles.elements))
@@ -700,7 +755,9 @@ function set_values!(s::VoigtGyrotropyDGState)
     coefficients!, at_points! = s.kernels
     foreach(s.parts) do p
         coefficients!(p.c, p.shares.first, p.shares.col, p.shares.weight, s.m, p.shift; ndrange = size(p.c))
-        at_points!(p.m, p.c, p.quadratic; ndrange = size(p.m))
+        m = point_magnetization(p.gyration)
+        at_points!(m, p.c, p.quadratic; ndrange = size(m))
+        refresh_gyration!(p.gyration)
     end
     return nothing
 end

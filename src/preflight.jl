@@ -28,7 +28,8 @@ function array_bytes(state)
     for f in fieldnames(typeof(state))
         x = getfield(state, f)
         x isa Union{AbstractArray,Tuple,NamedTuple,FaceSet,FluxSurface,FluxSpectrumState,FluxSpectrumDGState,PortJumps,PortModes,ElementMass,PowerIntegral,
-                    FaceSites,IncidentLine,SurfaceSites,WaveLocal,SparseRows,ElementGyration,TurnedCurrents,VolumeEnergyMap} &&
+                    FaceSites,IncidentLine,SurfaceSites,WaveLocal,SparseRows,ElementGyration,TurnedCurrents,GyrationMatrices,
+                    TurningMatrices,VolumeEnergyMap} &&
             (total += array_bytes(x))
     end
     return total
@@ -181,6 +182,23 @@ function describe_films(f::FilmMesh, u)
                  for (md, d) in kinds), "; ") * ", normal along $(AXIS_NAMES[f.axis])"
 end
 
+function describe_time_step(ws, settings)
+    u, m, method = ws.units, ws.mesh, rk_method(ws)
+    limits = dg_step_limits(ws.model, m, u, m.dt_limit, settings.courant, method)
+    return "Δt = $(format_time(si(u, m.dt, Time()))) (courant $(settings.courant), limited by $(limits.reason), Maxwell estimate " *
+           "$(format_time(si(u, m.dt_limit, Time())))), $(length(method.A))-stage low-storage Runge–Kutta"
+end
+
+"The levels of [`ADER_LTS`](@ref): how many elements take which steps, and what they save."
+function describe_levels(ws, settings, noun)
+    (; level, dt) = p = ws.steps.levels
+    counts = [count(==(l), level) ÷ ncopies(ws.mesh) for l in 0:maximum(level)]
+    parts = join((l == 0 ? "$n $noun of Δt" : "$n of Δt/$(2^l)" for (l, n) in zip(0:length(counts)-1, counts)), ", ")
+    updates, same = element_updates(p)
+    return "Δt = $(format_time(si(ws.units, dt, Time()))) (courant $(settings.courant)), ADER of order $(ws.mesh.ref.N + 1) with local steps: $parts" *
+           (length(counts) == 1 ? "" : @sprintf("; %.2g times fewer updates than with one step for all", same / updates))
+end
+
 function preflight(io::IO, ws::DGWorkspace, settings::NodalDGTD, free = nothing)
     u, m = ws.units, ws.mesh
     backend = nameof(typeof(ws.backend))
@@ -194,10 +212,7 @@ function preflight(io::IO, ws::DGWorkspace, settings::NodalDGTD, free = nothing)
     println(io, "  mesh      ", K, " ", noun, " of degree ", m.ref.N, " (", Np, " nodes each, ", K * Np, " in all), ",
             length(m.curved) ÷ copies, " curved; inscribed radius ", format_length(minimum(sizes)), "–", format_length(maximum(sizes)),
             copies == 1 ? "" : "; twice, for complex fields")
-    limits = dg_step_limits(ws.model, m, u, m.dt_limit, settings.courant, rk_method(ws))
-    println(io, "  time step Δt = ", format_time(si(u, m.dt, Time())), " (courant ", settings.courant,
-            ", limited by ", limits.reason, ", Maxwell estimate ", format_time(si(u, m.dt_limit, Time())),
-            "), ", length(rk_method(ws).A), "-stage low-storage Runge–Kutta")
+    println(io, "  time step ", ws.steps === nothing ? describe_time_step(ws, settings) : describe_levels(ws, settings, noun))
     nabs, npec = count(<(0), m.exterior), count(==(0), m.exterior)
     bloch = bloch_vector(ws.model, u)
     phase(a) = bloch[a] == 0 ? "" : @sprintf(" with the phase %.4g°", rem(rad2deg(bloch[a] * internal(u, ws.model.scene.size[a], Length())), 360, RoundNearest))
@@ -212,9 +227,10 @@ function preflight(io::IO, ws::DGWorkspace, settings::NodalDGTD, free = nothing)
     m.film === nothing || println(io, "  films     ", describe_films(m.film, u))
     gyrotropy(all_terms(ws.model)) === nothing || println(io, "  gyrotropy ", describe_magnetization(ws.model))
     name(state) = ws.term_names[findfirst(s -> s === state, ws.states)]
-    names = [name(state) * describe(state) for state in ws.schedule]
-    fused = [name(s) for s in ws.states if !any(x -> x === s, ws.schedule) && dg_local(s) !== nothing]
-    println(io, "  stage     ", join(names, ", "), isempty(fused) ? "" :
+    in_steps(s) = !any(((state, _),) -> state === s, ws.ends)
+    names = [name(state) * describe(state) for state in (ws.steps === nothing ? ws.schedule : filter(in_steps, ws.states))]
+    fused = [name(s) for s in ws.states if ws.steps === nothing && !any(x -> x === s, ws.schedule) && dg_local(s) !== nothing]
+    println(io, ws.steps === nothing ? "  stage     " : "  each step ", join(names, ", "), isempty(fused) ? "" :
             "; " * join(fused, ", ") * " inside its element kernels")
     isempty(ws.ends) || println(io, "  end step  ", join((name(state) * describe(state) for (state, _) in ws.ends), ", "))
     monitors = ws.model.monitors

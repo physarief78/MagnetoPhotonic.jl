@@ -51,6 +51,7 @@ include("magnet_models.jl")
     include("yee_ports.jl")     # checks 4.1-J to 4.1-P: guided modes, mode sources and ports on Yee grids
     include("whole_cells.jl")   # check 4.1-Q: curved metals from whole cells of a Yee grid
     include("polygons.jl")      # check 4.1-R: polygons and guides along a path
+    include("dg_local_steps.jl")    # checks 5.1-A to 5.1-I: local time steps on DG meshes
     include("dg_cfs.jl")
     include("dg_cfs_bias.jl")
     ON_CUDA || include("quality.jl")   # check 7: allocations, JET, Aqua (CPU only)

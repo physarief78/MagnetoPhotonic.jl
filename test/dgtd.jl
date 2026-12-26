@@ -3,8 +3,8 @@
 using LinearAlgebra: I, Symmetric, eigvals
 
 "A workspace of the model on a mesh of `scene`, on the test backend."
-dg_workspace(scene, mesh; degree = 4, terms = (LinearMaxwell(),), kwargs...) =
-    discretize(MaxwellModel(scene; terms, kwargs...), NodalDGTD(; mesh, degree); backend = BACKEND, verbose = false)
+dg_workspace(scene, mesh; degree = 4, terms = (LinearMaxwell(),), stepper = RungeKutta(), kwargs...) =
+    discretize(MaxwellModel(scene; terms, kwargs...), NodalDGTD(; mesh, degree, stepper); backend = BACKEND, verbose = false)
 
 """
     dg_error(ws, exact) -> e

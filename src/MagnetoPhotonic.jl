@@ -13,8 +13,8 @@ module MagnetoPhotonic
 using Adapt: Adapt
 using ForwardDiff: Dual, partials
 using KernelAbstractions
-using LinearAlgebra: Diagonal, I, SymTridiagonal, Symmetric, UpperTriangular, cholesky, cond, det, dot, eigen, eigvals, ldiv!, lmul!,
-                     lu, mul!, norm
+using LinearAlgebra: Diagonal, I, SymTridiagonal, Symmetric, UpperTriangular, cholesky, cond, det, dot, eigen, eigmax, eigvals, ldiv!,
+                     qr, lmul!, lu, mul!, norm
 using Printf
 using SparseArrays: SparseMatrixCSC, dropzeros!, findnz, sparse, spzeros
 using StaticArrays: MArray, MMatrix, MVector
@@ -31,7 +31,7 @@ export FluxSpectrum, NearToFarMonitor, FieldTrace, EnergyLedger, MagnetTrace
 export ModePort, ModeSource, SParameterMonitor, guided_modes
 export YeeFDTD, VolumeAverage, AnisotropicSubpixel
 export NodalDGTD, TriangleMesh, TetrahedronMesh, GmshMesher, generate_mesh, read_msh
-export SheetFilmGSTC, VolumetricFilm
+export SheetFilmGSTC, VolumetricFilm, RungeKutta, ADER_LTS
 export discretize, step!, solve!, results, fields, set_initial_field!
 
 # The protocol for writing new terms and monitors.
@@ -78,6 +78,8 @@ include("dgtd/film_mesh.jl")
 include("dgtd/mesh.jl")
 include("dgtd/mesh3d.jl")
 include("dgtd/workspace.jl")
+include("dgtd/element_series.jl")
+include("dgtd/exchange_rate.jl")
 include("dgtd/regions.jl")
 include("dgtd/volume_points.jl")
 include("dgtd/mode_solver.jl")
@@ -114,6 +116,7 @@ include("monitors/energy_ledger.jl")
 include("monitors/energy_ledger_dg.jl")
 include("dgtd/bloch.jl")
 include("dgtd/stable_step.jl")
+include("dgtd/local_steps.jl")
 include("fdtd/discretize.jl")
 include("dgtd/discretize.jl")
 include("preflight.jl")

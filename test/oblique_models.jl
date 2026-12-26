@@ -2,12 +2,13 @@
 # NearToFarMonitor, for both solvers. The energy, allocation and CPU-GPU checks share them.
 
 """
-    lit_cell(D, solver, backend; shift, dipole, …) -> (workspace, tstop)
+    lit_cell(D, solver, backend; shift, dipole, stepper, thin, …) -> (workspace, tstop)
 
 A lossy bar in a Bloch-periodic cell under a plane wave at 30° to x, with a `dipole` behind the bar. `solver` is
 :yee or :dg; with :dg the bar is magnetized. The `shift` (m) moves everything in the cell along the periodic axes.
 """
-function lit_cell(D, solver, backend = BACKEND; shift = 0.0, dipole = true, every = 1000, degree = 5 - D, dx = 20e-9, precision = Float64Precision())
+function lit_cell(D, solver, backend = BACKEND; shift = 0.0, dipole = true, every = 1000, degree = 5 - D, dx = 20e-9, precision = Float64Precision(),
+                  stepper = RungeKutta(), thin = false)
     a = D == 2 ? 0.4e-6 : 0.2e-6
     size = (2.0e-6, ntuple(_ -> a, D - 1)...)
     corner(x, y, z) = (x, y + shift, z + shift)[1:D]
@@ -25,7 +26,8 @@ function lit_cell(D, solver, backend = BACKEND; shift = 0.0, dipole = true, ever
         monitors = (r = NearToFarMonitor(; position = 0.5e-6, orders = [ntuple(_ -> 0, D - 1)], field_domain = :scattered, planes...),
                     t = FluxSpectrum(; position = 1.6e-6, planes...), probe = FieldTrace(position = point(1.4e-6, 0.17e-6, 0.06e-6), component = :Ey),
                     ledger = EnergyLedger(; every, box = ((0.42e-6, 0.0, 0.0)[1:D], (1.58e-6, a, a)[1:D]))))
-    settings = solver === :yee ? YeeFDTD(; dx) : NodalDGTD(; mesh = uniform_mesh(size, round.(Int, size ./ 0.1e-6)), degree)
+    mesh() = moved(plane_to(1, 1.1e-6, thin ? 1.185e-6 : 1.1e-6), uniform_mesh(size, round.(Int, size ./ 0.1e-6)))
+    settings = solver === :yee ? YeeFDTD(; dx) : NodalDGTD(; mesh = mesh(), degree, stepper)
     return discretize(model, settings; backend, precision, verbose = false), 60e-15
 end
 
@@ -35,7 +37,8 @@ end
 A metal particle in the focus of a beam at an angle, with the scattered light far away, what the particle absorbs and
 a ledger. In 3D the solver :dg takes a curved sphere inside spherical surfaces and layers.
 """
-function lit_particle(D, solver, backend = BACKEND; every = 1000, degree = D == 2 ? 4 : 2, dx = D == 2 ? 20e-9 : 40e-9, precision = Float64Precision())
+function lit_particle(D, solver, backend = BACKEND; every = 1000, degree = D == 2 ? 4 : 2, dx = D == 2 ? 20e-9 : 40e-9, precision = Float64Precision(),
+                      stepper = RungeKutta(), thin = false)
     ball, L = D == 3 && solver === :dg, D == 2 ? 2.0e-6 : 1.6e-6
     c = ntuple(_ -> ball ? 1.1e-6 : L / 2, D)
     region(b, r) = ball ? (; sphere = (c, r)) : (; box = (c .- b, c .+ b))
@@ -52,8 +55,8 @@ function lit_particle(D, solver, backend = BACKEND; every = 1000, degree = D == 
         monitors = (far = NearToFarMonitor(; region(boxes[2], 0.70e-6)..., directions, field_domain = :scattered, near...),
                     absorbed = FluxSpectrum(; region(boxes[3], 0.40e-6)..., near...),
                     ledger = EnergyLedger(; every, region(boxes[2], 0.70e-6)...)))
-    settings = solver === :yee ? YeeFDTD(; dx) :
-               NodalDGTD(; mesh = ball ? ball_mesh_3d(center = c, radii = (0.25e-6, 0.40e-6, 0.55e-6, 0.80e-6, 1.00e-6), subdiv = 1) :
-                                  uniform_mesh(scene.size, (20, 20)), degree)
+    mesh() = ball ? ball_mesh_3d(center = c, radii = ((thin ? (0.21e-6,) : ())..., 0.25e-6, 0.40e-6, 0.55e-6, 0.80e-6, 1.00e-6), subdiv = 1) :
+                    moved(plane_to(1, 1.0e-6, thin ? 1.085e-6 : 1.0e-6), uniform_mesh(scene.size, (20, 20)))
+    settings = solver === :yee ? YeeFDTD(; dx) : NodalDGTD(; mesh = mesh(), degree, stepper)
     return discretize(model, settings; backend, precision, verbose = false), 40e-15
 end

@@ -61,6 +61,13 @@ function cut_mesh(mesh, a, at, d)
     return typeof(mesh)(points, cells)
 end
 
+"The mesh with its points where `move` puts them (m)."
+moved(move, mesh) = typeof(mesh)(map(move, mesh.points), collect(MP.simplices(mesh)))
+"Puts the points of the plane x_a = `from` at x_a = `to` (m), for thin elements in front of it or behind it."
+plane_to(a, from, to) = p -> isapprox(p[a], from) ? Base.setindex(p, to, a) : p
+"The same for a circle or sphere about `center`, from the radius `from` to `to` (m)."
+circle_to(center, from, to) = p -> isapprox(hypot((p .- center)...), from) ? center .+ (p .- center) .* (to / from) : p
+
 """
     rectangle_mesh(; size, n) -> TriangleMesh
 

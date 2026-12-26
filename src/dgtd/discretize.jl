@@ -48,7 +48,7 @@ function check_dg_model(model, mesh)
     return nothing
 end
 
-function _build_dg_workspace(model, mesh, settings, backend, precision, units, verbose, free; report = true)
+function _build_dg_workspace(model, mesh, settings, backend, precision, units, verbose, free; report = true, levels = nothing)
     terms = all_terms(model)
     order = execution_order(model)
     # The film comes last in every stage. The terms that wait for the end of the step follow it.
@@ -59,7 +59,7 @@ function _build_dg_workspace(model, mesh, settings, backend, precision, units, v
     # Instantiate the terms in execution order. On a 3D GPU the stage schedule and the
     # `has_local` mask of LinearMaxwell are set afterwards, once every term's elements are known.
     states = Any[]
-    ctx = (; mesh, units, precision, backend, model, terms = ordered, states,
+    ctx = (; mesh, units, precision, backend, model, terms = ordered, states, local_steps = levels !== nothing,
            coupling = Dict{Symbol,Any}(), providers = Dict{Symbol,Any}())
     for term in ordered
         state = instantiate_term(term, mesh, ctx)
@@ -78,9 +78,12 @@ function _build_dg_workspace(model, mesh, settings, backend, precision, units, v
     coupling = NamedTuple{Tuple(names)}(Tuple(ctx.coupling[name] for name in names))
     T = field_type(precision)
     K = nelements(mesh)
-    field() = device_zeros(backend, T, mesh.npad, ncomponents(mesh), K + nghosts(mesh))
-    pingpong = mesh isa DGMesh3D && layout isa NodeKernels
-    q, res = field(), device_zeros(backend, T, mesh.npad, ncomponents(mesh), K)
+    field(columns = K + nghosts(mesh)) = device_zeros(backend, T, mesh.npad, ncomponents(mesh), columns)
+    pingpong = mesh isa DGMesh3D && layout isa NodeKernels && levels === nothing
+    places = levels === nothing ? (; fields = K + nghosts(mesh), integrals = K) : neighbour_columns(mesh, levels.level)
+    q, res = field(places.fields), field(places.integrals)
+    steps = levels === nothing ? nothing :
+            LocalSteps(levels, mesh, states, layout, backend, T, places, any(samples_fields, monitors) || !isempty(ends) ? field() : similar(q, 0, 0, 0))
     if pingpong
         q_next = field()
         films = Any[s for s in schedule if s isa SheetFilmState]
@@ -124,7 +127,7 @@ function _build_dg_workspace(model, mesh, settings, backend, precision, units, v
     end
     ws = DGWorkspace(model, mesh, units, precision, backend, layout, q, q_next, res, local_elements,
                      Tuple(states), [term_name(t) for t in ordered], schedule, ends, locals, monitors,
-                     coupling, update!, ghost_fill(mesh, T, backend), 0, 0.0)
+                     coupling, update!, ghost_fill(mesh, T, backend), steps, 0, 0.0)
     if report
         foreach(s -> check_time_step(s, ws), ws.states)
         verbose && preflight(stdout, ws, settings, free)
@@ -139,8 +142,8 @@ end
 
 Put a 2D `model` on a [`TriangleMesh`](@ref) or a 3D `model` on a [`TetrahedronMesh`](@ref):
 curve sphere interfaces, check conformity and media, validate and instantiate every term
-and monitor on `backend`, and print a preflight summary. In 3D the time step is measured on
-the assembled operator ([`stable_time_step`](@ref)), which takes a few seconds to a minute.
+and monitor on `backend`, and print a preflight summary. In 3D the time step of [`RungeKutta`](@ref) is measured
+on the assembled operator ([`stable_time_step`](@ref)), which takes a few seconds to a minute.
 """
 function discretize(model::MaxwellModel{<:Scene{2}}, settings::NodalDGTD{TriangleMesh}; backend = CPU(),
                     precision::PrecisionPolicy = Float64Precision(), units::OpticalUnits = OpticalUnits(),
@@ -152,6 +155,8 @@ function discretize(model::MaxwellModel{<:Scene{2}}, settings::NodalDGTD{Triangl
     set_outer_boundary!(mesh, model, settings, units)
     mesh = bloch_mesh(mesh, model, units)
     check_dg_model(model, mesh)
+    levels = plan_steps(settings.stepper, model, mesh, units, settings.courant)
+    levels === nothing || return _build_dg_workspace(model, with_levels(mesh, levels), settings, backend, precision, units, verbose, free; levels)
     limit = maxwell_step_limit(mesh)
     limits = dg_step_limits(model, mesh, units, limit, settings.courant, rk_method(mesh, precision))
     mesh = with_time_step(mesh, limit, limits.dt)
@@ -162,7 +167,7 @@ end
 function resolve_films(settings::NodalDGTD, scene, periodic)
     settings.film isa VolumetricFilm || return settings
     mesh = fill_film_layers(settings.mesh, scene, settings.film, periodic)
-    return NodalDGTD(mesh, settings.degree, settings.courant, settings.boundary)
+    return NodalDGTD(mesh, settings.degree, settings.courant, settings.boundary, nothing, settings.stepper)
 end
 
 """
@@ -239,6 +244,8 @@ function discretize(model::MaxwellModel{<:Scene{3}}, settings::NodalDGTD{Tetrahe
     set_outer_boundary!(mesh, model, settings, units)
     mesh = bloch_mesh(mesh, model, units)
     check_dg_model(model, mesh)
+    levels = plan_steps(settings.stepper, model, mesh, units, settings.courant)
+    levels === nothing || return _build_dg_workspace(model, with_levels(mesh, levels), settings, backend, precision, units, verbose, free; levels)
     ws = _build_dg_workspace(model, mesh, settings, backend, precision, units, verbose, free; report = false)
     limit = stable_time_step(ws)
     limits = dg_step_limits(model, mesh, units, limit, settings.courant, rk_method(ws))
@@ -272,5 +279,5 @@ supports_dg(::SParameterMonitor) = true
 
 function discretize(model::MaxwellModel{<:Scene{N}}, settings::NodalDGTD{GmshMesher}; kwargs...) where {N}
     mesh = generate_mesh(model, settings.mesh; degree = settings.degree, film = settings.film)
-    return discretize(model, NodalDGTD(mesh, settings.degree, settings.courant, settings.boundary, settings.film); kwargs...)
+    return discretize(model, NodalDGTD(mesh, settings.degree, settings.courant, settings.boundary, settings.film, settings.stepper); kwargs...)
 end

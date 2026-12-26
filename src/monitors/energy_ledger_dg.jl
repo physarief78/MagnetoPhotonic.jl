@@ -243,14 +243,14 @@ end
 
 function sample_power!(m::FieldMeter, ws, rule)
     vd, vf, vq, _ = m.sizes
-    m.balance!(m.loss, m.outflow, ws.q, m.elements, m.leaves, m.geometry, m.impedance, m.faces, ws.t, rule, vd, vf, vq;
+    m.balance!(m.loss, m.outflow, sampled_fields(ws), m.elements, m.leaves, m.geometry, m.impedance, m.faces, ws.t, rule, vd, vf, vq;
                ndrange = length(m.elements))
     return nothing
 end
 
 function energetics(m::FieldMeter, ws)
     vd, _, _, vn = m.sizes
-    m.energy!(m.energy, ws.q, m.elements, m.mass, m.eps_inf, vd, vn; ndrange = length(m.elements))
+    m.energy!(m.energy, sampled_fields(ws), m.elements, m.mass, m.eps_inf, vd, vn; ndrange = length(m.elements))
     return (; stored = device_sum(m.energy), dissipated = total_work(m.loss))
 end
 
@@ -330,7 +330,7 @@ end
 
 function sample_power!(m::PoleMeter, ws, rule)
     s = m.state
-    isempty(m.items) || m.power!(m.loss, ws.q, s.J, m.items, s.elements, s.medium, s.npoles, s.coeff, m.mass, rule, m.sizes...;
+    isempty(m.items) || m.power!(m.loss, sampled_fields(ws), s.J, m.items, s.elements, s.medium, s.npoles, s.coeff, m.mass, rule, m.sizes...;
                                  ndrange = length(m.items))
     return nothing
 end
@@ -552,7 +552,7 @@ end
 end
 
 function sample_power!(m::PulseMeter, ws, rule)
-    isempty(m.faces.element) || m.power!(m.injected, m.q === nothing ? ws.q : m.q, m.faces, m.pulse, m.incidents, m.mass, ws.t, rule,
+    isempty(m.faces.element) || m.power!(m.injected, m.q === nothing ? sampled_fields(ws) : m.q, m.faces, m.pulse, m.incidents, m.mass, ws.t, rule,
                                          m.sizes...; ndrange = length(m.faces))
     return nothing
 end
@@ -588,7 +588,7 @@ end
 
 function sample_power!(m::DipoleMeter, ws, rule)
     s = m.state
-    m.inside && m.power!(m.injected, ws.q, s.basis, (s.element, something(s.twin, s.element)), s.component, dipole_parts(s, ws.t),
+    m.inside && m.power!(m.injected, sampled_fields(ws), s.basis, (s.element, something(s.twin, s.element)), s.component, dipole_parts(s, ws.t),
                          rule; ndrange = length(s.elements_host))
     return nothing
 end

@@ -25,13 +25,13 @@ function periodic_wave(n, degree, size::NTuple{D}) where {D}
 end
 
 """
-    film_errors(medium, d; across, n, degree) -> (; R, T, empty)
+    film_errors(medium, d; across, n, degree, stepper) -> (; R, T, empty)
 
 The largest errors of the reflectance and transmittance of a film of thickness d (m) in a
 cell of the periodic size `across`, under a plane wave along x, and what the empty cell
-reflects. The mesh has n cells along each axis.
+reflects. The mesh has n cells along each axis, with its points moved by `move`.
 """
-function film_errors(medium, d; across, n, degree, wavelengths = [600e-9, 700e-9, 800e-9])
+function film_errors(medium, d; across, n, degree, wavelengths = [600e-9, 700e-9, 800e-9], stepper = RungeKutta(), move = identity)
     size = (3.0e-6, across...)
     film = Scene(; size) do s
         add!(s, Slab(medium; from = 1.4e-6, to = 1.4e-6 + d))
@@ -41,7 +41,7 @@ function film_errors(medium, d; across, n, degree, wavelengths = [600e-9, 700e-9
                 t = FluxSpectrum(position = 2.2e-6; wavelengths))
     simulate(scene) = solve!(discretize(MaxwellModel(scene; terms = (LinearMaxwell(), DispersivePoles()), sources = (source,), monitors,
             boundaries = (CPML(thickness = 0.5e-6), Periodic((:y, :z)[eachindex(across)]...))),
-        NodalDGTD(; mesh = uniform_mesh(size, n), degree); backend = BACKEND, verbose = false); tstop = 80e-15)
+        NodalDGTD(; mesh = moved(move, uniform_mesh(size, n)), degree, stepper); backend = BACKEND, verbose = false); tstop = 80e-15)
     with, without = simulate(film), simulate(Scene(; size))
     exact = [slab_rt(permittivity(medium, 2π * c0 / λ), d, λ) for λ in wavelengths]
     incident = without.t.flux
@@ -56,13 +56,13 @@ The energy spectrum that a point dipole radiates through a box of half width `ha
 around the middle of a cubic scene, against the exact μ₀ω³|p̃|²/8 in 2D and
 μ₀ω⁴|p̃|²/(6πc) in 3D.
 """
-function dipole_flux(size::NTuple{D}, n, degree, position, polarization; half, layer, precision = Float64Precision()) where {D}
+function dipole_flux(size::NTuple{D}, n, degree, position, polarization; half, layer, precision = Float64Precision(), stepper = RungeKutta()) where {D}
     wavelengths = [500e-9, 600e-9, 750e-9]
     source = PointDipole(; position, polarization, wavelength = 600e-9, duration = 3e-15, moment = 1e-24)
     box = (size ./ 2 .- half, size ./ 2 .+ half)
     model = MaxwellModel(Scene(; size); terms = (LinearMaxwell(),), sources = (source,), boundaries = (CPML(thickness = layer),),
                          monitors = (; f = FluxSpectrum(; box, wavelengths)))
-    ws = discretize(model, NodalDGTD(; mesh = uniform_mesh(size, ntuple(_ -> n, D)), degree); backend = BACKEND, precision, verbose = false)
+    ws = discretize(model, NodalDGTD(; mesh = uniform_mesh(size, ntuple(_ -> n, D)), degree, stepper); backend = BACKEND, precision, verbose = false)
     flux = solve!(ws; tstop = 40e-15).f.flux
     σ, ω₀ = source.duration / (2sqrt(log(2))), 2π * c0 / source.wavelength
     exact = map(wavelengths) do λ
