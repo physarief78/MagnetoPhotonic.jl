@@ -6,8 +6,12 @@ coordinates(m::DGMesh) = (m.x, m.y)
 coordinates(m::DGMesh3D) = (m.x, m.y, m.z)
 periodic_axes(m::AbstractDGMesh) = m.periodic
 
-"The mean position of the nodes of element k (internal units)."
-element_centre(m::AbstractDGMesh, k) = map(x -> sum(@view x[:, k]) / nnodes(m), coordinates(m))
+"""
+    element_centre(m, k)
+
+The point that says on which side of a surface element k lies (internal units): the mean position of its nodes.
+"""
+element_centre(m::AbstractDGMesh{D}, k) where {D} = ntuple(a -> m.centre[a, k], Val(D))
 
 """
     neighbour(m, k, f) -> k′
@@ -105,9 +109,25 @@ there: a field with the nodal values u has the value φ · u at r. Newton's meth
 map of the element, in one step if it is straight.
 """
 function locate(m::AbstractDGMesh{D}, r) where {D}
+    all(isfinite, r) || return nothing
     x, ref, K = coordinates(m), m.ref, nelements(m) ÷ ncopies(m)
-    distance = [sum(abs2, element_centre(m, k) .- r) for k in 1:K]
-    for k in partialsortperm(distance, 1:min(200, K))
+    centres = mean_positions(ref, x)
+    distance = [sum(abs2, view(centres, :, k) .- r) for k in 1:K]
+    # Try nearby centres first. A large element next to many small ones can be
+    # farther down the list even when it contains the point.
+    order = collect(1:K)
+    partialsort!(order, 1:min(200, K); by = k -> (distance[k], k))
+    rounding = 64eps(maximum(abs, r))
+    for k in order
+        tol = 1e-10 * m.size[k] + rounding
+        # The nodal bounds enclose a straight simplex. A curved face can extend beyond them.
+        if m.curved_id[k] == 0
+            inside = all(1:D) do a
+                lo, hi = extrema(view(x[a], :, k))
+                lo - tol ≤ r[a] ≤ hi + tol
+            end
+            inside || continue
+        end
         ξ = reference_centre(ref)
         φ = nodal_basis(ref, ξ)
         for _ in 1:20
@@ -118,7 +138,13 @@ function locate(m::AbstractDGMesh{D}, r) where {D}
             φ = nodal_basis(ref, ξ)
             maximum(abs, step) < 1e-13 && break
         end
-        in_reference(ref, ξ, 1e-10) && return k, φ
+        in_reference(ref, ξ, 1e-10) || continue
+        # A failed Newton iteration can end inside the reference simplex.
+        residual = 0.0
+        for a in 1:D
+            residual = max(residual, abs(dot(φ, view(x[a], :, k)) - r[a]))
+        end
+        residual ≤ tol && return k, φ
     end
     return nothing
 end

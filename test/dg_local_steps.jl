@@ -1,4 +1,4 @@
-# Checks 5.1-A to 5.1-I: local time steps on DG meshes (ADER_LTS). The meshes have thin elements, so that steps of
+# Checks 5.1-A to 5.1-J: local time steps on DG meshes (ADER_LTS). The meshes have thin elements, so that steps of
 # several lengths meet in every check.
 
 using LinearAlgebra: eigvals
@@ -92,6 +92,25 @@ function noise_in(shape, D; degree)
                         ball_mesh_3d(center = c, radii = (0.5u, 0.85u, u), subdiv = 1)
     end
     return set_noise!(dg_workspace(scene, mesh; degree, stepper = LOCAL_STEPS.stepper))
+end
+
+"A disk of glass in a round cavity of 1 µm, where one triangle next to the glass is almost folded: an edge leaves the arc at only `angle` degrees."
+function squeezed_cavity(angle; degree, stepper)
+    u, c = 1e-6, (1.1e-6, 1.1e-6)
+    scene = Scene(size = (2.2u, 2.2u)) do s
+        add!(s, Sphere(vacuum; center = c, radius = u))
+        add!(s, Sphere(Medium("glass"; eps_inf = 2.0); center = c, radius = u / 2))
+    end
+    mesh = disk_mesh(center = c, radius = u, rings = 4)
+    r(v) = round(hypot((mesh.points[v] .- c)...) / u; digits = 6)
+    element = mesh.triangles[findfirst(t -> sort(r.([t...])) == [0.5, 0.5, 0.75], mesh.triangles)]
+    a, b = (v for v in element if r(v) == 0.5)
+    pa, chord = mesh.points[a], mesh.points[b] .- mesh.points[a]
+    out = (mesh.points[a] .+ mesh.points[b]) ./ 2 .- c
+    along, height = 0.75, tan(π / 12 + deg2rad(angle))                       # each of the twelve arcs leaves its chord at 15 degrees
+    top = only(v for v in element if r(v) == 0.75)
+    mesh.points[top] = pa .+ along .* chord .+ along * height * hypot(chord...) / hypot(out...) .* out
+    return dg_workspace(scene, mesh; degree, stepper)
 end
 
 "The matrix that takes the fields of a small curved cavity through one longest step."
@@ -279,5 +298,18 @@ end
         gold = Scene(size = (u, u), background = gold_cp())
         @test_throws ArgumentError dg_workspace(gold, rectangle_mesh(size = (u, u), n = (4, 4)); terms = (LinearMaxwell(), DispersivePoles()),
                                                 sources = (dg_dipole((0.4u, 0.4u), :x),), stepper)
+    end
+
+    @testset "5.1-J triangles that a curved edge almost folds" begin
+        # The series divides by the Jacobian at the nodes, which nearly vanishes at such a corner.
+        for degree in 3:6, angle in (1.0, 0.2)
+            ws = set_noise!(squeezed_cavity(angle; degree, stepper))
+            W = [MP.field_energy(ws)]
+            for _ in 1:4
+                foreach(_ -> step!(ws), 1:200)
+                push!(W, MP.field_energy(ws))
+            end
+            @test all(<(0), diff(W))
+        end
     end
 end

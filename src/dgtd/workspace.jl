@@ -107,28 +107,32 @@ live field after any step (odd or even).
 
 With [`ADER_LTS`](@ref) `steps` holds its [`LocalSteps`](@ref), and `res` the time integrals of the fields with some more
 columns for neighbours of another step (`dgtd/local_steps.jl`). With [`RungeKutta`](@ref) `steps` is `nothing`.
+
+With a [`RefinementPolicy`](@ref) `refinement` holds its [`Refinement`](@ref), and a change of the mesh replaces the mesh and all that
+belongs to it (`dgtd/refinement.jl`).
 """
-mutable struct DGWorkspace{M<:AbstractDGMesh,L,P<:PrecisionPolicy,B,A,QN,LE,St<:Tuple,Sc<:Tuple,En<:Tuple,Lo<:Tuple,Mo,C<:NamedTuple,Mod,U,G,LS}
+mutable struct DGWorkspace{M<:AbstractDGMesh,L,P<:PrecisionPolicy,B,A,QN,LE,St<:Tuple,Sc<:Tuple,En<:Tuple,Lo<:Tuple,Mo,C<:NamedTuple,Mod,U,G,LS,R}
     const model::Mod
-    const mesh::M
+    mesh::M
     const units::OpticalUnits
     const precision::P
     const backend::B
     const layout::L
     q::A
     q_next::QN
-    const res::A
-    const local_elements::LE
-    const states::St
+    res::A
+    local_elements::LE
+    states::St
     const term_names::Vector{String}
-    const schedule::Sc
-    const ends::En
-    const locals::Lo
-    const monitors::Mo
-    const coupling::C
+    schedule::Sc
+    ends::En
+    locals::Lo
+    monitors::Mo
+    coupling::C
     const update!::U
-    const ghosts::G
-    const steps::LS
+    ghosts::G
+    steps::LS
+    const refinement::R
     n::Int
     t::Float64
 end
@@ -139,7 +143,7 @@ dimension(ws::DGWorkspace) = dimension(ws.mesh)
 with_mesh(ws::DGWorkspace, mesh) =
     DGWorkspace(ws.model, mesh, ws.units, ws.precision, ws.backend, ws.layout, ws.q, ws.q_next, ws.res,
                 ws.local_elements, ws.states, ws.term_names, ws.schedule, ws.ends, ws.locals, ws.monitors,
-                ws.coupling, ws.update!, ws.ghosts, ws.steps, ws.n, ws.t)
+                ws.coupling, ws.update!, ws.ghosts, ws.steps, ws.refinement, ws.n, ws.t)
 
 @kernel function rk_update!(q, @Const(res), b)
     i = @index(Global)
@@ -179,10 +183,11 @@ Advance by one time step: the stages of the low-storage Runge–Kutta method (14
 Float64 fields, 5 otherwise; `rk_method`), each running the terms in execution order and
 updating the fields; then the terms that wait for the end of the step; then the monitors sample.
 With [`ADER_LTS`](@ref) it is the longest of the local steps, after which all elements meet again.
-Allocates nothing on the CPU.
+Allocates nothing on the CPU, except where a [`RefinementPolicy`](@ref) looks at the fields before the step.
 """
 function step!(ws::DGWorkspace)
     ws.n == 0 && sample_all!(Tuple(ws.monitors), ws)
+    refine!(ws, ws.refinement)
     dt = ws.mesh.dt
     advance!(ws, ws.steps)
     run_phase!(ws.ends, ws, EndStep(), StepInfo(ws.n, ws.t, dt))
@@ -341,6 +346,7 @@ function set_initial_field!(ws::DGWorkspace{DGMesh}, Efun; H = nothing, pml_init
     fill_halo!(ws)
     forget_sample!(ws)
     initialize_film!(ws, Efun, H, pml_initialization)
+    refine_start!(ws, ws.refinement) && return set_initial_field!(ws, Efun; H, pml_initialization)
     for s in ws.states
         refresh_term!(s, ws)
     end
@@ -368,6 +374,7 @@ function set_initial_field!(ws::DGWorkspace{DGMesh3D}, Efun; H = nothing, pml_in
     fill_halo!(ws)
     forget_sample!(ws)
     initialize_film!(ws, Efun, H, pml_initialization)
+    refine_start!(ws, ws.refinement) && return set_initial_field!(ws, Efun; H, pml_initialization)
     for s in ws.states
         refresh_term!(s, ws)
     end

@@ -248,9 +248,9 @@ function sample_power!(m::FieldMeter, ws, rule)
     return nothing
 end
 
-function energetics(m::FieldMeter, ws)
+function energetics(m::FieldMeter, ws, fields = sampled_fields(ws))
     vd, _, _, vn = m.sizes
-    m.energy!(m.energy, sampled_fields(ws), m.elements, m.mass, m.eps_inf, vd, vn; ndrange = length(m.elements))
+    m.energy!(m.energy, fields, m.elements, m.mass, m.eps_inf, vd, vn; ndrange = length(m.elements))
     return (; stored = device_sum(m.energy), dissipated = total_work(m.loss))
 end
 

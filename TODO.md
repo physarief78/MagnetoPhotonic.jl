@@ -109,6 +109,16 @@ and `test/dg_safety.jl` for the package regressions.
 - [ ] A ledger that adds up to rounding with local steps. Each element would add its flux and its losses in its own steps.
 - [ ] A `PointDipole` inside a dispersive medium with `ADER_LTS`.
 
+# Stop 5.2 follow-up — meshes that follow the fields
+
+- [ ] Magnets that change on such a mesh. Their cells would need a method of `carry_over!` for the magnetization, and the exchange between cells of several sizes.
+- [ ] `ModeSource`, `SParameterMonitor` and films given with `film`.
+- [ ] Curved surfaces that get closer to the shape in the scene when their elements are halved. Now they keep the shape of the first mesh, and its error stays: 4e-4 in the
+  light that a gold sphere scatters and 2e-3 in what it absorbs with 12 elements around, whatever the tolerance.
+- [ ] The rule for ∫φφ/J in curved elements is exact only where J is constant. When elements are joined, the energy that the solver itself finds in the part of the
+  field that nothing resolves can rise a little, though that of the field falls. A finer rule keeps it within 2e-7.
+- [ ] Larger elements in the absorbing layers of generated meshes: of the 39,000 to 58,000 tetrahedra around two spheres, 33,000 to 51,000 are in the layer.
+
 # Speed — after the release of 1.0
 
 Ideas that wait until the features are complete. Try each at most three times.
@@ -126,5 +136,7 @@ Ideas that wait until the features are complete. Try each at most three times.
 - [ ] An `EnergyLedger` looks at the fields after every Δt, and with `ADER_LTS` each look evaluates the fluxes once more (`sampled_fields`). A
   `FluxSpectrum` samples a few times per period only.
 - [ ] Levels with few elements. Each takes a kernel launch for every kind of element in every step of its own.
+- [ ] A change of the mesh (`RefinementPolicy`) with 70,000 tetrahedra takes 0.7 to 0.9 s, as long as 15 to 20 of the longest steps. Most of it goes into the operators
+  of all elements, though few of them change: keep those of the others.
 - [ ] The series of curved elements on a processor. The same functions compiled by Julia, on its own threads, take two thirds of the time that they take through
   KernelAbstractions (PoCL).

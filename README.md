@@ -124,6 +124,26 @@
 > 2.7 times. Media, sources, layers, monitors and magnets work as before, films with `VolumetricFilm()`;
 > `SheetFilmGSTC` keeps the default stepper. See [the gap between two gold rods](examples/nanogap.jl).
 >
+> The mesh can follow the fields as well. With a `RefinementPolicy` the solver halves elements where the fields need smaller ones, and joins the
+> halves again when the light is gone:
+>
+> ```julia
+> settings = NodalDGTD(; mesh, degree = 3, stepper = ADER_LTS(), refinement = RefinementPolicy(tolerance = 1e-2))
+> ```
+>
+> The mesh you give is the coarsest one. It should resolve the light far from small structures, and the shape of curved surfaces. This saves time in two cases:
+>
+> - A short pulse in a long scene. Over 25 wavelengths in a 3D bar a run takes 18 s on an RTX 3050, and a fixed mesh takes 87 s for the same error.
+> - Sharp edges, where the field has no limit. For [a row of square gold rods](examples/adaptive_mesh.jl), at most 980 elements give the transmission at
+>   550 nm to 0.4 % in 7.5 s on six threads. A fixed mesh with 5 nm elements in the gold is 0.7 % off after 86 s.
+>
+> Around smooth curved metals the mesher makes small elements by itself, and a fixed mesh does as well: for two spheres 5 nm apart both take about 170 s
+> for the same errors. A `RefinementPolicy` does not work yet with magnets that change, `ModeSource`, `SParameterMonitor` and `film`.
+>
+> Set `max_elements` to cap the accepted mesh. CUDA also checks the estimated storage for the current
+> and proposed arrays together against 90% of the memory initially free. Leave room for temporary
+> allocations during transfer. If a rebuild fails, the current mesh and refinement history stay available.
+>
 > `DispersivePoles(damping_scale = …)` requires Yee.
 > DG absorbing layers require nondispersive material and unit κ. Both `CPML` and
 > `SphericalPML` accept a constant `alpha` in rad/s. The default `alpha = 0` keeps the
@@ -151,8 +171,10 @@
 > DG estimates the step from the curl operator, material rates and absorbing layers.
 > Check both spatial and temporal convergence. The mesh must resolve all visible
 > interfaces. Preflight can detect some missed regions but cannot certify a mesh.
-> `FieldTrace` returns the sampled position and truncation flag, plus the element and
-> medium on DG meshes. Compare samples at matching physical sites and times.
+> Choose a finite `FieldTrace` position inside the scene. A fixed grid or mesh samples the nearest
+> site. An adaptive DG mesh interpolates at the requested point, which must lie in the initial mesh.
+> Results include the sampled position and truncation flag, plus the element and medium on DG meshes.
+> Compare samples at matching physical sites and times.
 >
 > The following documentation describes v0.3.0 on `main`.
 

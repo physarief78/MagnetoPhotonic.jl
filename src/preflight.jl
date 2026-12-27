@@ -199,6 +199,14 @@ function describe_levels(ws, settings, noun)
            (length(counts) == 1 ? "" : @sprintf("; %.2g times fewer updates than with one step for all", same / updates))
 end
 
+function describe_refinement(r::Refinement, u, noun)
+    (; tolerance, halvings, every) = r.policy
+    amplitude = r.amplitude > 0 ? @sprintf("%.4g V/m", si(u, r.amplitude, ElectricField())) : "the initial field"
+    return @sprintf("tolerance %.2g of %s, up to %d halvings, every %d steps%s%s", tolerance, amplitude, halvings, every,
+                    r.policy.max_elements === nothing ? "" : ", at most $(r.policy.max_elements) $noun",
+                    r.memory == Inf ? "" : ", two meshes within $(format_bytes(r.memory))")
+end
+
 function preflight(io::IO, ws::DGWorkspace, settings::NodalDGTD, free = nothing)
     u, m = ws.units, ws.mesh
     backend = nameof(typeof(ws.backend))
@@ -213,6 +221,7 @@ function preflight(io::IO, ws::DGWorkspace, settings::NodalDGTD, free = nothing)
             length(m.curved) ÷ copies, " curved; inscribed radius ", format_length(minimum(sizes)), "–", format_length(maximum(sizes)),
             copies == 1 ? "" : "; twice, for complex fields")
     println(io, "  time step ", ws.steps === nothing ? describe_time_step(ws, settings) : describe_levels(ws, settings, noun))
+    ws.refinement === nothing || println(io, "  refining  ", describe_refinement(ws.refinement, u, noun))
     nabs, npec = count(<(0), m.exterior), count(==(0), m.exterior)
     bloch = bloch_vector(ws.model, u)
     phase(a) = bloch[a] == 0 ? "" : @sprintf(" with the phase %.4g°", rem(rad2deg(bloch[a] * internal(u, ws.model.scene.size[a], Length())), 360, RoundNearest))

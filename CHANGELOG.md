@@ -268,6 +268,29 @@ Stop 5.1 (local time steps on DG meshes, in 2D and 3D, on the CPU and on CUDA):
   `sampled_fields(ws)` the fields that monitors see.
 - New example `nanogap.jl`.
 
+Stop 5.2 (DG meshes that follow the fields, in 2D and 3D, on the CPU and on CUDA):
+
+- `NodalDGTD(refinement = RefinementPolicy(tolerance = 1e-2))` halves elements where the fields need smaller ones and joins the halves when the light is
+  gone. It takes `stepper = ADER_LTS()`. Dispersive and magnetized media, plane waves, beams, dipoles, absorbing layers, periodic and Bloch-periodic cells,
+  spectra, far fields, traces and ledgers work with it. Magnets that change, `ModeSource`, `SParameterMonitor` and films given with `film` do not yet.
+- Splitting preserves the represented fields. Coarsening projects them onto a smaller basis. An `EnergyLedger` counts the change in stored
+  energy as dissipation. On curved elements numerical integration can give a small apparent energy increase.
+  Mesh changes take place between the longest steps. Reading results leaves the simulation unchanged.
+- `FieldTrace` requires finite coordinates in the scene. Adaptive DG traces interpolate inside the initial mesh and reject points outside it.
+  Element searches now include large elements surrounded by many smaller ones.
+- This saves time where a short pulse crosses a long scene: over 25 wavelengths in a 3D bar (degree 3, RTX 3050) 18 s in place of 87 s for the same error. At sharp
+  edges a run finds the place of the small elements by itself: a row of square gold rods takes 7.5 s (at most 980 triangles, 6 threads), and a fixed mesh with 5 nm
+  elements in the gold is less accurate after 86 s. For two gold spheres 5 nm apart (Float32, RTX 3050) it takes 172 s, and the mesh that the mesher makes by itself
+  has the same errors after 165 s, or 495 s with `RungeKutta`.
+- A curved surface keeps the shape that the first mesh gives it.
+- `max_elements` limits accepted meshes. Oversized split requests are screened before tree expansion. CUDA checks estimated array storage
+  for both meshes during refinement and coarsening. A failed rebuild restores the previous tree and error history.
+- Fixed (stop 5.1): `ADER_LTS` could become unstable on triangles that a curved edge almost folds, with an angle of about 1° or less between the arc and
+  the next edge. Such triangles now take shorter steps. All others keep theirs.
+- New in the protocol: `supports_refinement(x)` tells whether a term or a monitor can follow a mesh that changes, and `carry_over!` moves its variables.
+- New example `adaptive_mesh.jl`.
+- The tests can run in parts, for example with `Pkg.test("MagnetoPhotonic"; test_args = ["steps", "quality"])`. On GitHub each part has a job of its own.
+
 ## v0.3.0 - 2026-12-07
 
 - Fixed (changes results): the magneto-optic probe update. In v0.2.0 the diagonal pole state

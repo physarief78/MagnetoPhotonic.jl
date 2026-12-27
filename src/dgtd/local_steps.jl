@@ -21,13 +21,17 @@
 # s = q − ½ (1 − P) F(U, U′) with the U of the last step of each element.
 
 """
-    face_rates(m::AbstractDGMesh) -> μ
+    face_rates(m::AbstractDGMesh, elements = 1:nelements(m)) -> μ
 
-The rate at which each element loses its own values at the faces through the upwind fluxes, in inverse length: the largest
+The rate at which each of the elements loses its own values at the faces through the upwind fluxes, in inverse length: the largest
 eigenvalue of Mₖ⁻¹ ∮ φᵢ φⱼ dS. With the speed c = 1/√ε∞ a step of [`ADER_LTS`](@ref) is stable up to [`step_factor`](@ref) times 2/(c μ), for
 all shapes of elements.
+
+The series of a curved element takes 1/J at its nodes (dgtd/element_series.jl). Where the element is nearly folded, as between an arc and an edge that leaves it at
+less than 1°, that is much larger at the corner than the integrals here see. Then μ is the rate of a straight element with the steepest slope sJ/J at the nodes of
+each face, divided by 1.5: the longest stable step of such triangles was at least 1.57 times the one for that rate, for all degrees and angles down to 0.05°.
 """
-function face_rates(m::AbstractDGMesh{D}) where {D}
+function face_rates(m::AbstractDGMesh{D}, elements = 1:nelements(m)) where {D}
     ref, Nfp, Np = m.ref, nface_nodes(m.ref), nnodes(m)
     R = cholesky(Symmetric(ref.mass)).U
     faces = map(1:D+1) do f
@@ -35,10 +39,20 @@ function face_rates(m::AbstractDGMesh{D}) where {D}
         S[:, ref.face_nodes[:, f]] = ref.lift[:, (f - 1) * Nfp + 1:f * Nfp]
         R * S / R                                        # symmetric for polynomials of unit norm
     end
-    μ = zeros(nelements(m))
-    Threads.@threads for k in 1:nelements(m)
+    largest(slope) = eigmax(Symmetric(sum(slope[f] .* faces[f] for f in 1:D+1)))
+    curved = [k for k in elements if m.curved_id[k] > 0]
+    at_nodes = reshape(face_normals(m, node_metrics(m, curved))[D+1, :, :], Nfp, D + 1, :)
+    number, μ = cumsum([m.curved_id[k] > 0 for k in elements]), zeros(length(elements))
+    Threads.@threads for i in eachindex(elements)
+        k = elements[i]
         c = m.curved_id[k]
-        μ[k] = eigmax(Symmetric(c == 0 ? sum(m.fscale[f, k] .* faces[f] for f in 1:D+1) : curved_face_rate(m, k, c)))
+        if c == 0
+            μ[i] = largest(view(m.fscale, :, k))
+        else
+            μ[i] = eigmax(Symmetric(curved_face_rate(m, k, c)))
+            gentlest, steepest = (vec(e(view(at_nodes, :, :, number[i]); dims = 1)) for e in (minimum, maximum))
+            any(steepest .> 1.5 .* gentlest) && (μ[i] = max(μ[i], largest(steepest) / 1.5))
+        end
     end
     return μ
 end
@@ -54,15 +68,15 @@ function curved_face_rate(m::AbstractDGMesh{D}, k, c) where {D}
     return L \ ((S + S') / 2) / L'
 end
 
-"σ + α of the absorbing layers in each element, in internal units: where layers overlap, the sum of the two strongest."
-function layer_rates(model, m::AbstractDGMesh, units)
-    rates = zeros(nelements(m))
+"σ + α of the absorbing layers in each of the elements, in internal units: where layers overlap, the sum of the two strongest."
+function layer_rates(model, m::AbstractDGMesh, units, elements = 1:nelements(m))
+    rates = zeros(length(elements))
     for t in all_terms(model)
         σ = layer_profile(t, model, m, units)
         σ === nothing && continue
-        for k in 1:nelements(m)
+        for (i, k) in enumerate(elements)
             peak = maximum(n -> σ(n, k), 1:nnodes(m))
-            peak > 0 && (rates[k] = max(rates[k], peak + internal(units, t.alpha, Rate())))
+            peak > 0 && (rates[i] = max(rates[i], peak + internal(units, t.alpha, Rate())))
         end
     end
     return rates
@@ -83,16 +97,23 @@ function layer_profile(t::SphericalPML, model, m::DGMesh3D, units)
     return (n, k) -> spherical_pml_profile(t, x[1][n, k], x[2][n, k], x[3][n, k], index, units)[4]
 end
 
+"The [`face_rates`](@ref) and [`layer_rates`](@ref) of a list of elements."
+struct ElementRates
+    faces::Vector{Float64}
+    layers::Vector{Float64}
+end
+element_rates(model, m, units, elements = 1:nelements(m)) = ElementRates(face_rates(m, elements), layer_rates(model, m, units, elements))
+
 """
-    element_steps(model, m, units, courant) -> steps
+    element_steps(model, m, units, courant, rates) -> steps
 
 The step of each element for [`ADER_LTS`](@ref) (internal units): `courant` times its limit from the fluxes and from its material
 or layer, as in `dg_step_limits` for the Runge–Kutta methods.
 """
-function element_steps(model, m::AbstractDGMesh{D}, units, courant) where {D}
+function element_steps(model, m::AbstractDGMesh{D}, units, courant, rates::ElementRates) where {D}
     M = largest_magnetization(model, m, units)
     speed, rate = [1 / sqrt(md.eps_inf) for md in m.media], [material_rate(md, units, M) for md in m.media]
-    μ, σ, factor = face_rates(m), layer_rates(model, m, units), step_factor(m.ref.N, D)
+    μ, σ, factor = rates.faces, rates.layers, step_factor(m.ref.N, D)
     steps = map(1:nelements(m)) do k
         md = m.medium[k]
         return courant * min(2factor / (speed[md] * μ[k] + rate[md]), 0.4 / rate[md], 0.75 / σ[k])
@@ -122,22 +143,28 @@ element_updates(p::StepLevels) = (sum(l -> exp2(l), p.level) / p.dt, length(p.le
 The longest step, up to `longest`, and the levels that take the least time, with a step of a level counted as `s.overhead` updates of elements more.
 Steps of neighbours differ by at most a factor of two, and are the same across the end of a Bloch-periodic axis.
 """
-function step_levels(steps, m::AbstractDGMesh{D}, s::ADER_LTS; longest = Inf) where {D}
-    K = nelements(m)
-    beside = [neighbour(m, k, f) for f in 1:D+1, k in 1:K]
-    same = m.bloch === nothing ? falses(D + 1, K) : [is_bloch_face(m, k, f) for f in 1:D+1, k in 1:K]
+function step_levels(steps, m::AbstractDGMesh, s::ADER_LTS; longest = Inf)
+    K, (beside, same) = nelements(m), level_links(m)
     shortest, top = extrema(steps)
     best = (Inf, shortest, zeros(Int, K))
     for x in range(0, s.levels - 1; step = 1 / 8)
         dt = min(shortest * exp2(x), longest)
-        level = [max(0, ceil(Int, log2(dt / step) - 1e-9)) for step in steps]
-        smooth_levels!(level, beside, same)
+        level = levels_of(steps, dt, beside, same)
         cost = (sum(exp2, level) + s.overhead * (exp2(maximum(level) + 1) - 1)) / dt
         cost < best[1] && (best = (cost, dt, level))
         dt ≥ min(top, longest) && break
     end
     return StepLevels(steps, best[2], best[3])
 end
+
+"The elements across the faces of each element, and whether the levels of the two have to be the same."
+function level_links(m::AbstractDGMesh{D}) where {D}
+    K = nelements(m)
+    return [neighbour(m, k, f) for f in 1:D+1, k in 1:K],
+           m.bloch === nothing ? falses(D + 1, K) : BitMatrix([is_bloch_face(m, k, f) for f in 1:D+1, k in 1:K])
+end
+"The levels of elements with these longest `steps` if the longest one of all is dt."
+levels_of(steps, dt, beside, same) = smooth_levels!([max(0, ceil(Int, log2(dt / step) - 1e-9)) for step in steps], beside, same)
 
 is_bloch_face(m, k, f) = (row = (f - 1) * nface_nodes(m.ref) + 1; m.bloch.exterior[row, k] != m.exterior[row, k])
 
@@ -176,15 +203,19 @@ function check_local_steps(model, m)
     return nothing
 end
 
-"The levels of a model on its mesh for the settings of a [`NodalDGTD`](@ref), or nothing with [`RungeKutta`](@ref)."
+"""
+The levels of a model on its mesh for the settings of a [`NodalDGTD`](@ref), or nothing with [`RungeKutta`](@ref). `dt` sets the longest step; by default it is
+the one that costs the least time.
+"""
 plan_steps(::RungeKutta, model, m, units, courant) = nothing
-function plan_steps(s::ADER_LTS, model, m, units, courant)
+function plan_steps(s::ADER_LTS, model, m, units, courant; rates = element_rates(model, m, units), dt = nothing)
     check_local_steps(model, m)
-    ω = maximum((pulse_top_frequency(t, units) for t in all_terms(model)); init = 0.0)
-    steps = element_steps(model, m, units, courant)
+    steps = element_steps(model, m, units, courant, rates)
     held = [first(found) for t in all_terms(model) if t isa PointDipole
             for found in (locate(m, [internal(units, x, Length()) for x in t.position]),) if found !== nothing]
     steps[around(m, held)] ./= 4                               # the fields near a point source are not smooth
+    dt === nothing || return StepLevels(steps, dt, levels_of(steps, dt, level_links(m)...))
+    ω = maximum((pulse_top_frequency(t, units) for t in all_terms(model)); init = 0.0)
     return step_levels(steps, m, s; longest = courant * 0.3 / ω)
 end
 
@@ -320,7 +351,8 @@ function neighbour_columns(m::AbstractDGMesh{D}, level) where {D}
     return (; exterior, now, half, whole, fields, integrals = fields + length(shorter))
 end
 
-function LocalSteps(levels::StepLevels, m::AbstractDGMesh{D}, states, layout, backend, T, places, sample) where {D}
+"`all_kinds` keeps a place for kinds of elements that this mesh does not have, so that the type is that of the next mesh too."
+function LocalSteps(levels::StepLevels, m::AbstractDGMesh{D}, states, layout, backend, T, places, sample; all_kinds = false) where {D}
     (; level) = levels
     maxwell, top, K, N = first(states), maximum(level), nelements(m), m.ref.N
     index(x) = to_device(backend, Int32.(x))
@@ -343,7 +375,7 @@ function LocalSteps(levels::StepLevels, m::AbstractDGMesh{D}, states, layout, ba
     series = Any[]
     for (i, memory) in enumerate(memories), curved in (false, true)
         chosen = [k for k in 1:K if owner[k] == i - 1 && (m.curved_id[k] > 0) == curved]
-        isempty(chosen) && continue
+        isempty(chosen) && !all_kinds && continue
         push!(series, SeriesPart(curls[1 + curved], memory, by_level(l -> filter(k -> level[k] == l, chosen)),
                                  by_element ? series_elements!(backend) : series_block!(backend, m.npad * batch(curved))))
     end
@@ -358,7 +390,7 @@ function LocalSteps(levels::StepLevels, m::AbstractDGMesh{D}, states, layout, ba
     faces = Any[]
     for (curved, operator) in zip((false, true), face_operators(maxwell, to_device(backend, T.(face_normals(m, metric))))), near in (false, true)
         chosen = findall(k -> (m.curved_id[k] > 0) == curved && rough[k] == near, 1:K)
-        isempty(chosen) && continue
+        isempty(chosen) && !all_kinds && continue
         push!(faces, FacePart(operator, near ? lifts[1] : lifts[2], near ? nothing : lifts[3], by_level(l -> filter(k -> level[k] == l, chosen)),
                               by_element ? rate_elements!(backend) : rate_block!(backend, m.npad * batch(curved))))
     end
@@ -477,7 +509,7 @@ end
 
 "Whether a monitor looks at the [`sampled_fields`](@ref); a `FieldTrace` takes a value of the fields as they are."
 samples_fields(::Any) = true
-samples_fields(::Union{FieldTraceState,MagnetTraceState}) = false
+samples_fields(::Union{FieldTraceState,PointTraceState,MagnetTraceState}) = false
 
 """
     sampled_fields(ws) -> array

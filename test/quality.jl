@@ -154,6 +154,9 @@ function local_models(alpha)
             (first(noisy_magnet(D, :volume; stepper)) for D in (2, 3))..., first(lit_ferromagnet(3, :dg; stepper)))
 end
 
+"DG meshes that follow the fields."
+changing_models() = (first(build(; stepper = LOCAL_STEPS.stepper, refinement = RefinementPolicy(amplitude = 1.0))) for build in (dg_cell, dg_ball))
+
 @testset "7. no allocations, type stability, package quality" begin
     alpha = 0.1 * MP.c₀ / 1e-6
     # step! allocates nothing, on small and large grids, in 1D and 3D, with smoothing too,
@@ -176,6 +179,11 @@ end
                lit_models()..., hot_magnets()..., turning_magnets()..., local_models(alpha)...)
         @test_opt target_modules = (MagnetoPhotonic,) step!(ws)
         @test_call target_modules = (MagnetoPhotonic,) step!(ws)
+    end
+    # On a mesh that changes, the steps between two looks at the fields allocate nothing.
+    for ws in changing_models()
+        foreach(_ -> step!(ws), 1:20)
+        @test step_allocation(ws) == 0
     end
     JET.test_package(MagnetoPhotonic; target_modules = (MagnetoPhotonic,))
 

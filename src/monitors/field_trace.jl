@@ -2,7 +2,9 @@
     FieldTrace(; position, component, every = 1, capacity = 2^17)
 
 The time trace of one field component, `:Ex`, `:Ey`, `:Ez`, `:Hx`, `:Hy` or `:Hz`, at the
-site nearest to `position` (m), recorded on the device every `every` steps, at most
+site nearest to `position` (m) on a fixed grid or mesh. The position must lie in the scene.
+With a [`RefinementPolicy`](@ref) the trace interpolates at that point, which must also lie
+in the initial mesh. It records on the device every `every` steps, at most
 `capacity` samples. The result holds the times (s; H is taken half a step before E) and
 the values in V/m or A/m, complex with a [`BlochPeriodic`](@ref). Both fields share the same timestamp on DG meshes.
 `position` is the actual sampled site (m). On DG meshes `element` and `medium`
@@ -37,10 +39,15 @@ function trace_site(m::FieldTrace, grid::YeeGrid{N}) where {N}
     end
 end
 
-function validate_monitor(m::FieldTrace, model, grid::YeeGrid{N}) where {N}
+function check_trace_position(m::FieldTrace, model, N)
     length(m.position) == N || throw(ArgumentError("a FieldTrace in a $(N)D scene needs $N coordinates"))
+    rounding = 8 .* eps.(model.scene.size)                        # by which a position computed on the edge may miss it
+    all(.-rounding .≤ m.position .≤ model.scene.size .+ rounding) || throw(ArgumentError(
+        "the FieldTrace at $(m.position) m needs finite coordinates inside the scene"))
     return nothing
 end
+
+validate_monitor(m::FieldTrace, model, ::YeeGrid{N}) where {N} = check_trace_position(m, model, N)
 
 struct FieldTraceState{A,K}
     field::Symbol
@@ -91,13 +98,14 @@ end
 # share the time of the step.
 
 function validate_monitor(m::FieldTrace, model, mesh::DGMesh)
-    length(m.position) == 2 || throw(ArgumentError("a FieldTrace in a 2D scene needs 2 coordinates"))
+    check_trace_position(m, model, 2)
     (m.field, m.component) in ((:E, 1), (:E, 2), (:H, 3)) || throw(ArgumentError(
         "NodalDGTD in 2D holds Eˣ, Eʸ and Hᶻ; a FieldTrace of $(m.field)$(AXIS_NAMES[m.component]) has nothing to record"))
     return nothing
 end
 
 function instantiate_monitor(m::FieldTrace, mesh::DGMesh, ctx)
+    ctx.place === nothing || return PointTraceState(m, mesh, ctx)
     check_film_gap(mesh, ctx.units, m.position, "the FieldTrace")
     x, y = (internal(ctx.units, v, Length()) for v in m.position)
     _, i = findmin(@. (mesh.x - x)^2 + (mesh.y - y)^2)
@@ -108,12 +116,10 @@ function instantiate_monitor(m::FieldTrace, mesh::DGMesh, ctx)
                            record_site!(ctx.backend))
 end
 
-function validate_monitor(m::FieldTrace, model, mesh::DGMesh3D)
-    length(m.position) == 3 || throw(ArgumentError("a FieldTrace in a 3D scene needs 3 coordinates"))
-    return nothing
-end
+validate_monitor(m::FieldTrace, model, ::DGMesh3D) = check_trace_position(m, model, 3)
 
 function instantiate_monitor(m::FieldTrace, mesh::DGMesh3D, ctx)
+    ctx.place === nothing || return PointTraceState(m, mesh, ctx)
     check_film_gap(mesh, ctx.units, m.position, "the FieldTrace")
     x, y, z = (internal(ctx.units, v, Length()) for v in m.position)
     _, i = findmin(@. (mesh.x - x)^2 + (mesh.y - y)^2 + (mesh.z - z)^2)
@@ -131,6 +137,74 @@ function sample!(s::FieldTraceState, ws::DGWorkspace)
     1 ≤ k ≤ length(s.values) || return nothing
     s.record!(s.values, ws.q, s.site, s.twin, k; ndrange = 1)
     return nothing
+end
+
+"""
+    PointTraceState
+
+A [`FieldTrace`](@ref) on a mesh that changes. It stays at its position, in the element that holds this point now; `basis` has the values of the nodal basis there.
+At a node of the first mesh it is in the first element that has it, as on a fixed mesh.
+"""
+struct PointTraceState{A,V,K}
+    field::Symbol
+    component::Int             # of the field array
+    element::Int
+    twin::Int                  # the element in the copy for the imaginary part of complex fields, else 0
+    position::Vector{Float64}  # internal units
+    every::Int
+    basis::A
+    values::V
+    record!::K
+end
+
+function PointTraceState(m::FieldTrace, mesh::AbstractDGMesh{D}, ctx) where {D}
+    (; tree, first_mesh, leaves) = ctx.place
+    T, backend, x, nodes = field_type(ctx.precision), ctx.backend, coordinates(first_mesh), barycentric_nodes(mesh.ref)
+    r = [internal(ctx.units, l, Length()) for l in m.position]
+    apart, i = findmin(sum((x[a] .- r[a]) .^ 2 for a in 1:D))
+    if apart ≤ (64eps(maximum(abs, r) + first_mesh.size[i[2]]))^2
+        root, at = i[2], nodes[i[1], :]
+    else
+        found = locate(first_mesh, r)
+        found === nothing && throw(ArgumentError("the FieldTrace at $(m.position) m is outside the initial DG mesh"))
+        root, φ = found
+        at = nodes' * φ
+    end
+    leaf, λ = leaf_at(tree, root, Tuple(at))
+    element, basis = something(findfirst(==(leaf), leaves)), vec(basis_at(mesh.ref, reduce(hcat, λ)))
+    return PointTraceState(m.field, m.field === :E || D == 2 ? m.component : m.component + 3, element,
+                           ncopies(mesh) == 1 ? 0 : element + nelements(mesh) ÷ 2, r, m.every, to_device(backend, T.(basis)),
+                           device_zeros(backend, field_number(ctx), m.capacity), record_point!(backend))
+end
+
+@kernel function record_point!(values, @Const(q), @Const(basis), c, element, twin, sample)
+    @inbounds begin
+        re, im = zero(eltype(q)), zero(eltype(q))
+        for i in eachindex(basis)
+            re = muladd(basis[i], q[i, c, element], re)
+            twin > 0 && (im = muladd(basis[i], q[i, c, twin], im))
+        end
+        values[sample] = number_of(eltype(values), re, im)
+    end
+end
+@inline number_of(::Type{<:Real}, re, im) = re
+@inline number_of(::Type{<:Complex}, re, im) = complex(re, im)
+
+function sample!(s::PointTraceState, ws)
+    ws.n % s.every == 0 || return nothing
+    k = ws.n ÷ s.every + 1
+    1 ≤ k ≤ length(s.values) || return nothing
+    s.record!(s.values, ws.q, s.basis, s.component, s.element, s.twin, k; ndrange = 1)
+    return nothing
+end
+
+function result(s::PointTraceState, ws)
+    u, m = ws.units, ws.mesh
+    count = min(ws.n ÷ s.every + 1, length(s.values))
+    scale = unit_scale(u, s.field === :E ? ElectricField() : MagneticField())
+    return (; t = [si(u, (k - 1) * s.every * m.dt, Time()) for k in 1:count], values = host64(s.values)[1:count] .* scale,
+            position = Tuple(si(u, x, Length()) for x in s.position), s.element, medium = m.media[m.medium[s.element]].name,
+            truncated = ws.n ÷ s.every ≥ length(s.values))
 end
 
 function result(s::FieldTraceState, ws::DGWorkspace)

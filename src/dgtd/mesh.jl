@@ -92,7 +92,61 @@ struct ADER_LTS
 end
 
 """
-    NodalDGTD(; mesh = GmshMesher(), degree = 4, courant = 0.9, boundary = :auto, film = nothing, stepper = RungeKutta())
+    RefinementPolicy(; tolerance = 1e-2, halvings = 3, every = 4, amplitude = nothing, max_elements = nothing)
+
+Let the mesh of a [`NodalDGTD`](@ref) follow the fields: small elements where the fields need them and as long as they do. It takes
+`stepper = ADER_LTS()`.
+
+In every element the part of the highest degree in the fields says how well the element resolves them. Every `every` longest steps the root mean square
+of that part is compared with √(A² + the mean square of the fields in the element), A being the `amplitude`. Where the ratio is above `tolerance`, or
+will be with the light that arrives from the element beside it, the element is split, together with those that the mesh needs to fit together. Elements that
+have not needed their size for half a period of the light are joined again. The part of degree N is about the error that a polynomial of degree N - 1 would
+make, so the fields themselves are better: with a tolerance of 1e-2 their errors against exact solutions are 4e-4 to 2e-3 between two gold spheres 5 nm apart, and
+1.3e-2 for a pulse that has gone 25 wavelengths.
+
+This saves time where a short pulse crosses a long scene, and at sharp edges, where the field has no limit and the mesher does not know which elements have to be small.
+Around smooth curved metals a [`GmshMesher`](@ref) makes small elements by itself, and a fixed mesh does as well.
+
+The mesh given to `NodalDGTD` is the coarsest one, and its edges are halved at most `halvings` times. Take one that resolves the light far from small
+structures, above all in absorbing layers, which are not refined. A curved surface keeps the shape that the first mesh gives it, so its `curvature_grading` has to
+suit the accuracy too: for the two spheres 24 is enough, and with 16 the errors stay above 1e-3. Where polynomials cannot follow the field, as at the edges of
+a metal, take more `halvings`.
+
+`amplitude` (V/m) is by default the largest one of the incident waves, or else the largest value of E and Z₀H in the initial field. With a [`PointDipole`](@ref) it has
+to be given.
+
+The accepted mesh has at most `max_elements` elements. The old mesh stays until the new one is complete.
+On CUDA the estimated array storage for both meshes must fit into 90 % of the memory initially free.
+This estimate excludes temporary allocations during a rebuild. If a proposed refinement exceeds either budget,
+the tolerance is relaxed until there is room again. A coarsening that exceeds the memory budget is skipped.
+
+Splitting preserves the represented field. Coarsening projects it onto a smaller basis. An [`EnergyLedger`](@ref)
+counts the decrease in stored energy as dissipation. On curved elements quadrature can give a small apparent increase.
+To read fields and results never changes a run. A [`FieldTrace`](@ref) stays at its place, and faces on the surface of a [`FluxSpectrum`](@ref) or
+[`NearToFarMonitor`](@ref) are not joined. The list `ws.refinement.history` of a workspace has the step, the time and the numbers of elements for every change.
+
+Not available yet: magnets that change, [`ModeSource`](@ref), [`SParameterMonitor`](@ref) and films given with `film`.
+"""
+struct RefinementPolicy
+    tolerance::Float64
+    halvings::Int
+    every::Int
+    amplitude::Union{Nothing,Float64}
+    max_elements::Union{Nothing,Int}
+    function RefinementPolicy(; tolerance::Real = 1e-2, halvings::Integer = 3, every::Integer = 4, amplitude = nothing,
+                              max_elements::Union{Nothing,Integer} = nothing)
+        0 < Float64(tolerance) < 1 || throw(ArgumentError("the tolerance of a RefinementPolicy must lie between 0 and 1 in Float64, got $tolerance"))
+        1 ≤ halvings ≤ 8 || throw(ArgumentError("a RefinementPolicy halves edges 1 to 8 times, not $halvings"))
+        every > 0 || throw(ArgumentError("RefinementPolicy every must be positive"))
+        A = amplitude === nothing ? nothing : to_si(amplitude, ElectricField())
+        A === nothing || 0 < A < Inf || throw(ArgumentError("the amplitude of a RefinementPolicy must be positive; got $amplitude"))
+        max_elements === nothing || max_elements > 0 || throw(ArgumentError("max_elements must be positive"))
+        return new(tolerance, halvings, every, A, max_elements)
+    end
+end
+
+"""
+    NodalDGTD(; mesh = GmshMesher(), degree = 4, courant = 0.9, boundary = :auto, film = nothing, stepper = RungeKutta(), refinement = nothing)
 
 Omit `mesh` with `using Gmsh` to generate a conformal mesh from the model.
 Pass a [`GmshMesher`](@ref) to control the grading.
@@ -125,6 +179,8 @@ layers of flat elements. By default a film is meshed like any other shape.
 
 `stepper` = [`ADER_LTS`](@ref)`()` gives each element a time step of its own size. It saves time where a few elements
 are much smaller than the rest.
+
+`refinement` = [`RefinementPolicy`](@ref)`()` lets the mesh follow the fields, with small elements only where and while they are needed.
 """
 struct NodalDGTD{M<:DGGeometryMesh}
     mesh::M
@@ -133,19 +189,25 @@ struct NodalDGTD{M<:DGGeometryMesh}
     boundary::Symbol
     film::Union{Nothing,SheetFilmGSTC,VolumetricFilm}
     stepper::Union{RungeKutta,ADER_LTS}
+    refinement::Union{Nothing,RefinementPolicy}
     function NodalDGTD(mesh::M, degree::Integer, courant::Real, boundary::Symbol = :auto, film = nothing,
-                       stepper = RungeKutta()) where {M<:DGGeometryMesh}
+                       stepper = RungeKutta(), refinement = nothing) where {M<:DGGeometryMesh}
         boundary in (:auto, :absorbing, :conductor) ||
             throw(ArgumentError("boundary must be :auto, :absorbing or :conductor; got :$boundary"))
         film isa Union{Nothing,SheetFilmGSTC,VolumetricFilm} ||
             throw(ArgumentError("film must be SheetFilmGSTC(), VolumetricFilm() or nothing; got $film"))
         stepper isa Union{RungeKutta,ADER_LTS} ||
             throw(ArgumentError("stepper must be RungeKutta() or ADER_LTS(); got $stepper"))
-        new{M}(mesh, Int(degree), checked_courant(courant), boundary, film, stepper)
+        refinement isa Union{Nothing,RefinementPolicy} ||
+            throw(ArgumentError("refinement must be a RefinementPolicy or nothing; got $refinement"))
+        new{M}(mesh, Int(degree), checked_courant(courant), boundary, film, stepper, refinement)
     end
 end
 NodalDGTD(; mesh::DGGeometryMesh = GmshMesher(), degree::Integer = 4, courant = 0.9, boundary::Symbol = :auto, film = nothing,
-          stepper = RungeKutta()) = NodalDGTD(mesh, Int(degree), Float64(courant), boundary, film, stepper)
+          stepper = RungeKutta(), refinement = nothing) = NodalDGTD(mesh, Int(degree), Float64(courant), boundary, film, stepper, refinement)
+
+"The same settings with another mesh."
+with_mesh(s::NodalDGTD, mesh; film = s.film) = NodalDGTD(mesh, s.degree, s.courant, s.boundary, film, s.stepper, s.refinement)
 
 """
     medium_at(scene, p) -> Medium
@@ -194,6 +256,8 @@ of factors; curved ones carry their factors at the quadrature points of the
   the weight-adjusted inverse mass, M⁻¹ M₁/J; `nq` (2 × 3Nfq × Kc) and `sJq` (3Nfq × Kc):
   normals and length factors at the face points;
 - `size`: the size r of each element used for the time step; `dt`;
+- `centre` (2 × K): the mean position of the nodes of each element, which says on which side of a surface the element lies
+  ([`element_centre`](@ref));
 - `periodic`: the periodic axes, whose two ends `exterior` joins;
 - `film`: the film elements ([`FilmMesh`](@ref)) of a model with [`SheetFilmGSTC`](@ref), or
   nothing. The film acts on the faces they join, where `exterior` holds the nodes themselves;
@@ -224,6 +288,7 @@ struct DGMesh <: AbstractDGMesh{2}
     nq::Array{Float64,3}
     sJq::Matrix{Float64}
     size::Vector{Float64}
+    centre::Matrix{Float64}
     dt_limit::Float64
     dt::Float64
     periodic::NTuple{2,Bool}
@@ -416,18 +481,48 @@ function dg_mesh(scene::Scene{2}, settings::NodalDGTD, units::OpticalUnits; peri
         connect!(only(owners[high]), only(owners[low]), .-shift)
     end
 
-    # Geometric factors.
+    factors = element_factors(ref, x, y, is_curved)
+
+    # Each element must hold one medium: check the medium at its volume points.
+    for k in 1:K
+        X, Y = ref.Vq * x_si[:, k], ref.Vq * y_si[:, k]
+        for q in eachindex(X)
+            m = medium_at(scene, (X[q], Y[q]))
+            m == media[medium[k]] || throw(ArgumentError(
+                "triangle $k lies partly in $(media[medium[k]]) and partly in $m: the mesh must follow the interfaces"))
+        end
+    end
+
+    lobatto = lobatto_points(ref.N)
+    ε_min = minimum(m.eps_inf for m in media)
+    limit = 2 / 3 * (lobatto[2] - lobatto[1]) * minimum(factors.size) * sqrt(min(1.0, ε_min))
+    m = DGMesh(ref, mesh, npad, x, y, medium, media, exterior, factors..., mean_positions(ref, (x, y)),
+               limit, settings.courant * limit, periodic, nothing, nothing)
+    isempty(sheets) && return m
+    return with_film(m, film_mesh!(m, scene, layers, sheets, owners, units))
+end
+
+"The mean position of the nodes of each element, D × K."
+mean_positions(ref, x) = [sum(@view xa[:, k]) / nnodes(ref) for xa in x, k in axes(first(x), 2)]
+
+"""
+    element_factors(ref::ReferenceTriangle, x, y, is_curved) -> NamedTuple
+
+The geometric factors of triangles with nodes at `x`, `y`, straight or curved: the fields `rx` to `size` of a [`DGMesh`](@ref), in their order.
+"""
+function element_factors(ref::ReferenceTriangle, x, y, is_curved)
+    K, Np = size(x, 2), nnodes(ref)
     xr, xs, yr, ys = ref.Dr * x, ref.Ds * x, ref.Dr * y, ref.Ds * y
-    J = @. xr * ys - xs * yr
+    Jn = @. xr * ys - xs * yr
     curved = findall(is_curved)
     curved_id = zeros(Int, K)
     curved_id[curved] = eachindex(curved)
     Nq, Nfq = length(ref.wq), length(ref.tf)
-    rx, sx, ry, sy, Jk = zeros(K), zeros(K), zeros(K), zeros(K), zeros(K)
+    rx, sx, ry, sy, J = zeros(K), zeros(K), zeros(K), zeros(K), zeros(K)
     nx, ny, fscale = zeros(3, K), zeros(3, K), zeros(3, K)
     Gq, Wk = zeros(Nq, 4, length(curved)), zeros(Np, Np, length(curved))
     nq, sJq = zeros(2, 3Nfq, length(curved)), zeros(3Nfq, length(curved))
-    size_k = zeros(K)
+    sizes = zeros(K)
     # Derivatives at the face points of the reference triangle, for curved faces.
     face_r = [f == 1 ? t : f == 2 ? -t : -1.0 for f in 1:3 for t in ref.tf]
     face_s = [f == 1 ? -1.0 : t for f in 1:3 for t in ref.tf]
@@ -435,9 +530,9 @@ function dg_mesh(scene::Scene{2}, settings::NodalDGTD, units::OpticalUnits; peri
     Dfr, Dfs = Vfaces * ref.Dr, Vfaces * ref.Ds
     for k in 1:K
         if !is_curved[k]
-            minimum(view(J, :, k)) > 0 || throw(ArgumentError("triangle $k is inverted"))
-            j = J[1, k]
-            rx[k], sx[k], ry[k], sy[k], Jk[k] = ys[1, k] / j, -yr[1, k] / j, -xs[1, k] / j, xr[1, k] / j, j
+            minimum(view(Jn, :, k)) > 0 || throw(ArgumentError("triangle $k is inverted"))
+            j = Jn[1, k]
+            rx[k], sx[k], ry[k], sy[k], J[k] = ys[1, k] / j, -yr[1, k] / j, -xs[1, k] / j, xr[1, k] / j, j
             perimeter = 0.0
             for f in 1:3
                 n1 = ref.face_nodes[1, f]
@@ -445,7 +540,7 @@ function dg_mesh(scene::Scene{2}, settings::NodalDGTD, units::OpticalUnits; peri
                 nx[f, k], ny[f, k], fscale[f, k] = a, b, l / j
                 perimeter += l
             end
-            size_k[k] = 2j / perimeter
+            sizes[k] = 2j / perimeter
             continue
         end
         c = curved_id[k]
@@ -468,26 +563,9 @@ function dg_mesh(scene::Scene{2}, settings::NodalDGTD, units::OpticalUnits; peri
             end
             longest += longest_f
         end
-        size_k[k] = 2minimum(Jq) / longest
+        sizes[k] = 2minimum(Jq) / longest
     end
-
-    # Each element must hold one medium: check the medium at its volume points.
-    for k in 1:K
-        X, Y = ref.Vq * x_si[:, k], ref.Vq * y_si[:, k]
-        for q in eachindex(X)
-            m = medium_at(scene, (X[q], Y[q]))
-            m == media[medium[k]] || throw(ArgumentError(
-                "triangle $k lies partly in $(media[medium[k]]) and partly in $m: the mesh must follow the interfaces"))
-        end
-    end
-
-    lobatto = lobatto_points(ref.N)
-    ε_min = minimum(m.eps_inf for m in media)
-    limit = 2 / 3 * (lobatto[2] - lobatto[1]) * minimum(size_k) * sqrt(min(1.0, ε_min))
-    m = DGMesh(ref, mesh, npad, x, y, medium, media, exterior, rx, sx, ry, sy, Jk, nx, ny, fscale,
-               curved, curved_id, Gq, Wk, nq, sJq, size_k, limit, settings.courant * limit, periodic, nothing, nothing)
-    isempty(sheets) && return m
-    return with_film(m, film_mesh!(m, scene, layers, sheets, owners, units))
+    return (; rx, sx, ry, sy, J, nx, ny, fscale, curved, curved_id, Gq, Wk, nq, sJq, size = sizes)
 end
 
 """

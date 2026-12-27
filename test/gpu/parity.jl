@@ -194,6 +194,15 @@ stepped = [Symbol("steps_", name) => build for (name, build) in (
     (Symbol("magnet_$(D)d") => backend -> noisy_magnet(D, :volume, backend; every = 50, LOCAL_STEPS.stepper) for D in (2, 3))...,
     :spins => backend -> (first(lit_ferromagnet(3, :dg, backend; every = 50, LOCAL_STEPS.stepper)), 25e-15))]
 
+# Meshes that follow the fields.
+following(tolerance, halvings) = (; stepper = ADER_LTS(), refinement = RefinementPolicy(; tolerance, halvings, amplitude = 1.0))
+changing = [
+    :mesh_cell => backend -> (first(dg_cell(backend; every = 50, following(3e-2, 3)...)), 27e-15),
+    :mesh_lit_cell => backend -> (first(lit_cell(2, :dg, backend; every = 50, following(3e-2, 3)...)), 42e-15),
+    :mesh_lit_particle => backend -> (first(lit_particle(2, :dg, backend; every = 50, following(3e-2, 3)...)), 28e-15),
+    :mesh_ball => backend -> (first(dg_ball(backend; every = 50, following(3e-1, 2)...)), 20e-15),
+    :mesh_cell_3d => backend -> (first(dg_cell_3d(backend; every = 50, following(3e-1, 2)...)), 27e-15)]
+
 "The fields of either kind of workspace, as one array."
 state(ws::MP.YeeWorkspace) = (Array(ws.E), Array(ws.H))
 state(ws::MP.DGWorkspace{MP.DGMesh}) = (f = MP.fields(ws); (cat(f.E.x, f.E.y; dims = 3), f.H.z))
@@ -228,7 +237,7 @@ end
 @testset "CPU and CUDA agree in Float64" begin
     builds = (heated_line, dipole_plane, sphere_cell, smoothed_cell, yee_rod, dg_square, dg_rod, dg3d_box, dg3d_sphere,
               cell, cavity, cell_3d, ball, film, film_3d)
-    for (name, build) in [(nameof.(builds) .=> builds)...; lit; guides; magnets; ferromagnets; stepped]
+    for (name, build) in [(nameof.(builds) .=> builds)...; lit; guides; magnets; ferromagnets; stepped; changing]
         isempty(ARGS) || string(name) in ARGS || continue
         cpu, tstop = build(MP.KernelAbstractions.CPU())
         gpu, _ = build(CUDABackend())
@@ -247,6 +256,7 @@ end
         @printf("%-19s %5d steps   E %.1e   H %.1e   monitors %.1e   %d bytes per CUDA step\n",
                 name, cpu.n, dE, dH, dR, bytes)
         @test cpu.n == gpu.n - 11
+        startswith(string(name), "mesh_") && @test length(cpu.refinement.history) > 2
         @test dE < 1e-11 && dH < 1e-11 && dR < 1e-11
     end
 end

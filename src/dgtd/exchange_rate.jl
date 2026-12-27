@@ -30,13 +30,25 @@ How long a step of [`ADER_LTS`](@ref) may be with elements of degree N in D dime
 """
 step_factor(N, D) = (D == 2 ? (1.4, 1.2, 1.3, 1.4, 1.3, 1.0, 1.0) : (1.8, 1.3, 1.5, 1.5, 1.3))[N]
 
-"The projection P above as a matrix on the nodal values of an element."
-function start_projection(ref)
+"Orthonormal polynomials on the reference element in the order of their degrees: QᵀR takes nodal values to the coefficients."
+function ordered_modes(ref)
     N, x = ref.N, node_places(ref)
     powers = sort!(vec([p for p in Iterators.product(ntuple(_ -> 0:N, length(x))...) if sum(p) ≤ N]); by = sum)
     R = cholesky(Symmetric(ref.mass)).U
-    Q = Matrix(qr(R * [prod(x[a][i]^p[a] for a in eachindex(x)) for i in eachindex(x[1]), p in powers]).Q)     # orthonormal, by degree
-    return R \ (Q * Diagonal([Float64(START_WEIGHTS[N][sum(p) + 1]) for p in powers]) * Q' * R)
+    Q = Matrix(qr(R * [prod(x[a][i]^p[a] for a in eachindex(x)) for i in eachindex(x[1]), p in powers]).Q)
+    return (; Q, R, degrees = map(sum, powers))
+end
+
+"The projection P above as a matrix on the nodal values of an element."
+function start_projection(ref)
+    (; Q, R, degrees) = ordered_modes(ref)
+    return R \ (Q * Diagonal([Float64(START_WEIGHTS[ref.N][n + 1]) for n in degrees]) * Q' * R)
+end
+
+"The transposed matrix from the nodal values of an element to the coefficients of the highest degree, whose squares add up to a mean over the element."
+function highest_modes(ref)
+    (; Q, R, degrees) = ordered_modes(ref)
+    return R' * Q[:, degrees .== ref.N] ./ sqrt(sum(ref.mass))
 end
 node_places(ref::ReferenceTriangle) = (ref.r, ref.s)
 node_places(ref::ReferenceTetrahedron) = ntuple(a -> ref.L[:, a + 1], 3)

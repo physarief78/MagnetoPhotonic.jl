@@ -1397,12 +1397,14 @@ face_operators(s::LinearMaxwellDGState, normals) =
 face_operators(s::LinearMaxwellDG3DState, normals) =
     (StraightFaces3D(s.face, s.inv_eps), CurvedFaces(Val(3), normals, s.curved_id, s.upwind, s.inv_eps, s.inv_eps))
 
-"The ∂ξ_b/∂x_a at the nodes of the curved elements, in the row b + D(a - 1): npad × D² × curved elements."
-function node_metrics(m::AbstractDGMesh{D}) where {D}
-    slopes = [∂ * x[1:nnodes(m), m.curved] for ∂ in derivatives(m.ref), x in coordinates(m)]              # ∂x_a/∂ξ_b at [b, a]
-    metric = zeros(m.npad, D * D, length(m.curved))
-    for c in eachindex(m.curved), i in 1:nnodes(m)
-        metric[i, :, c] = vec(inv([slopes[b, a][i, c] for a in 1:D, b in 1:D]))
+"The ∂ξ_b/∂x_a at the nodes of curved elements, in the row b + D(a - 1): npad × D² × elements."
+function node_metrics(m::AbstractDGMesh{D}, elements = m.curved) where {D}
+    slopes = [∂ * x[1:nnodes(m), elements] for ∂ in derivatives(m.ref), x in coordinates(m)]              # ∂x_a/∂ξ_b at [b, a]
+    metric = zeros(m.npad, D * D, length(elements))
+    Threads.@threads for c in eachindex(elements)
+        for i in 1:nnodes(m)
+            metric[i, :, c] = vec(inv([slopes[b, a][i, c] for a in 1:D, b in 1:D]))
+        end
     end
     return metric
 end

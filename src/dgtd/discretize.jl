@@ -48,7 +48,12 @@ function check_dg_model(model, mesh)
     return nothing
 end
 
-function _build_dg_workspace(model, mesh, settings, backend, precision, units, verbose, free; report = true, levels = nothing)
+"""
+A workspace for a model on its mesh. With a [`RefinementPolicy`](@ref) `refinement` is its [`Refinement`](@ref) and `place` has the `tree`, the `first_mesh`
+and the `leaves` that are the elements of `mesh`.
+"""
+function _build_dg_workspace(model, mesh, settings, backend, precision, units, verbose, free; report = true, levels = nothing,
+                             refinement = nothing, place = nothing)
     terms = all_terms(model)
     order = execution_order(model)
     # The film comes last in every stage. The terms that wait for the end of the step follow it.
@@ -59,7 +64,7 @@ function _build_dg_workspace(model, mesh, settings, backend, precision, units, v
     # Instantiate the terms in execution order. On a 3D GPU the stage schedule and the
     # `has_local` mask of LinearMaxwell are set afterwards, once every term's elements are known.
     states = Any[]
-    ctx = (; mesh, units, precision, backend, model, terms = ordered, states, local_steps = levels !== nothing,
+    ctx = (; mesh, units, precision, backend, model, terms = ordered, states, local_steps = levels !== nothing, place,
            coupling = Dict{Symbol,Any}(), providers = Dict{Symbol,Any}())
     for term in ordered
         state = instantiate_term(term, mesh, ctx)
@@ -83,7 +88,8 @@ function _build_dg_workspace(model, mesh, settings, backend, precision, units, v
     places = levels === nothing ? (; fields = K + nghosts(mesh), integrals = K) : neighbour_columns(mesh, levels.level)
     q, res = field(places.fields), field(places.integrals)
     steps = levels === nothing ? nothing :
-            LocalSteps(levels, mesh, states, layout, backend, T, places, any(samples_fields, monitors) || !isempty(ends) ? field() : similar(q, 0, 0, 0))
+            LocalSteps(levels, mesh, states, layout, backend, T, places, any(samples_fields, monitors) || !isempty(ends) ? field() : similar(q, 0, 0, 0);
+                       all_kinds = refinement !== nothing)
     if pingpong
         q_next = field()
         films = Any[s for s in schedule if s isa SheetFilmState]
@@ -127,8 +133,9 @@ function _build_dg_workspace(model, mesh, settings, backend, precision, units, v
     end
     ws = DGWorkspace(model, mesh, units, precision, backend, layout, q, q_next, res, local_elements,
                      Tuple(states), [term_name(t) for t in ordered], schedule, ends, locals, monitors,
-                     coupling, update!, ghost_fill(mesh, T, backend), steps, 0, 0.0)
+                     coupling, update!, ghost_fill(mesh, T, backend), steps, refinement, 0, 0.0)
     if report
+        prepare_refinement!(refinement, ws, free)
         foreach(s -> check_time_step(s, ws), ws.states)
         verbose && preflight(stdout, ws, settings, free)
         warn_memory(ws, free)
@@ -151,6 +158,7 @@ function discretize(model::MaxwellModel{<:Scene{2}}, settings::NodalDGTD{Triangl
     free = free_memory(backend)
     periodic = periodic_axes(model, Val(2))
     settings = resolve_films(settings, model.scene, periodic)
+    settings.refinement === nothing || return adaptive_workspace(model, settings, units, backend, precision, verbose, free, periodic)
     mesh = dg_mesh(model.scene, settings, units; periodic)
     set_outer_boundary!(mesh, model, settings, units)
     mesh = bloch_mesh(mesh, model, units)
@@ -167,7 +175,7 @@ end
 function resolve_films(settings::NodalDGTD, scene, periodic)
     settings.film isa VolumetricFilm || return settings
     mesh = fill_film_layers(settings.mesh, scene, settings.film, periodic)
-    return NodalDGTD(mesh, settings.degree, settings.courant, settings.boundary, nothing, settings.stepper)
+    return with_mesh(settings, mesh; film = nothing)
 end
 
 """
@@ -240,6 +248,7 @@ function discretize(model::MaxwellModel{<:Scene{3}}, settings::NodalDGTD{Tetrahe
     free = free_memory(backend)
     periodic = periodic_axes(model, Val(3))
     settings = resolve_films(settings, model.scene, periodic)
+    settings.refinement === nothing || return adaptive_workspace(model, settings, units, backend, precision, verbose, free, periodic)
     mesh = dg_mesh(model.scene, settings, units; pad = dg_layout(backend) isa ElementKernels, periodic)
     set_outer_boundary!(mesh, model, settings, units)
     mesh = bloch_mesh(mesh, model, units)
@@ -278,6 +287,11 @@ supports_dg(::EnergyLedger) = true
 supports_dg(::SParameterMonitor) = true
 
 function discretize(model::MaxwellModel{<:Scene{N}}, settings::NodalDGTD{GmshMesher}; kwargs...) where {N}
-    mesh = generate_mesh(model, settings.mesh; degree = settings.degree, film = settings.film)
-    return discretize(model, NodalDGTD(mesh, settings.degree, settings.courant, settings.boundary, settings.film, settings.stepper); kwargs...)
+    # The mesher puts a vertex at the point of a FieldTrace. A mesh that changes takes the trace there without one, and vertices close to a
+    # surface would make its first elements small.
+    seen = settings.refinement === nothing ? model : MaxwellModel(model.scene; model.terms, model.sources, model.boundaries, monitors = without_traces(model.monitors))
+    mesh = generate_mesh(seen, settings.mesh; degree = settings.degree, film = settings.film)
+    return discretize(model, with_mesh(settings, mesh); kwargs...)
 end
+without_traces(monitors::Tuple) = filter(m -> !(m isa FieldTrace), monitors)
+without_traces(monitors::NamedTuple) = (; (name => m for (name, m) in pairs(monitors) if !(m isa FieldTrace))...)

@@ -65,6 +65,7 @@ The 3D tetrahedral mesh of a [`NodalDGTD`](@ref) workspace in internal units:
 - `nq` (3 × 4Nfq × Kc) and `sJq` (4Nfq × Kc): outward unit normals and surface Jacobians
   at the S₃-symmetric face quadrature points;
 - `size` (K): inscribed radius (for curved elements, min_q J_q / Σ_f max_q sJ_{f,q});
+- `centre` (3 × K): the mean position of the nodes of each element, as in [`DGMesh`](@ref);
 - `dt_limit`: the estimated Maxwell time step on this mesh, which
   [`discretize`](@ref) measures ([`stable_time_step`](@ref)); `dt`, the time step used.
   [`dg_mesh`](@ref) leaves both at 0;
@@ -91,6 +92,7 @@ struct DGMesh3D <: AbstractDGMesh{3}
     nq::Array{Float64,3}
     sJq::Matrix{Float64}
     size::Vector{Float64}
+    centre::Matrix{Float64}
     dt_limit::Float64
     dt::Float64
     periodic::NTuple{3,Bool}
@@ -400,26 +402,62 @@ function dg_mesh(scene::Scene{3}, settings::NodalDGTD{TetrahedronMesh}, units::O
         end
     end
 
-    # Straight and curved geometric factors.
+    factors = element_factors(ref, x, y, z, is_curved, mesh.points, mesh.tetrahedra, inv_L0)
+
+    # Verify every tetrahedron holds a single medium at all volume quadrature points.
+    if !isempty(scene.shapes)
+        bad = Threads.Atomic{Int}(0)
+        Threads.@threads for k in 1:K
+            bad[] != 0 && continue
+            md = media[medium[k]]
+            X = ref.Vq * @view(x_si[:, k])
+            Y = ref.Vq * @view(y_si[:, k])
+            Z = ref.Vq * @view(z_si[:, k])
+            for q in eachindex(X)
+                if medium_at(scene, (X[q], Y[q], Z[q])) != md
+                    Threads.atomic_cas!(bad, 0, k)
+                    break
+                end
+            end
+        end
+        if bad[] != 0
+            k = bad[]
+            throw(ArgumentError("tetrahedron $k straddles two media: the 3D mesh must follow every material interface"))
+        end
+    end
+
+    m = DGMesh3D(ref, mesh, npad, x, y, z, medium, media, exterior, factors..., mean_positions(ref, (x, y, z)),
+                 0.0, 0.0, periodic, nothing, nothing)
+    isempty(sheets) && return m
+    return with_film(m, film_mesh!(m, scene, layers, sheets, owners, units))
+end
+
+"""
+    element_factors(ref::ReferenceTetrahedron, x, y, z, is_curved, points, tetrahedra, inv_L0) -> NamedTuple
+
+The geometric factors of tetrahedra with nodes at `x`, `y`, `z`, straight or curved: the fields `vol` to `size` of a [`DGMesh3D`](@ref), in their
+order. Those of straight ones come from their vertices, the `points` (m) of `tetrahedra` times `inv_L0`.
+"""
+function element_factors(ref::ReferenceTetrahedron, x, y, z, is_curved, points, tetrahedra, inv_L0)
+    K = size(x, 2)
     curved = findall(is_curved)
     curved_id = zeros(Int, K)
     curved_id[curved] = eachindex(curved)
     Kc, Nq, Nfq = length(curved), length(ref.wq), length(ref.wfq)
     vol = zeros(10, K)
-    Jk = zeros(K)
+    Js = zeros(K)
     face_n = zeros(3, 4, K)
     fscale = zeros(4, K)
     invJq = zeros(Nq, Kc)
     nq = zeros(3, 4Nfq, Kc)
     sJq = zeros(4Nfq, Kc)
-    size_k = zeros(K)
+    sizes = zeros(K)
     inverted = Threads.Atomic{Int}(0)
 
     Threads.@threads for k in 1:K
         if !is_curved[k]
             # Affine tetrahedron: constant Jacobian from the four vertices (L₂=r, L₃=s, L₄=t).
-            t = mesh.tetrahedra[k]
-            p1, p2, p3, p4 = mesh.points[t[1]], mesh.points[t[2]], mesh.points[t[3]], mesh.points[t[4]]
+            p1, p2, p3, p4 = map(v -> points[v], tetrahedra[k])
             arx, ary, arz = (p2[1] - p1[1]) * inv_L0, (p2[2] - p1[2]) * inv_L0, (p2[3] - p1[3]) * inv_L0
             asx, asy, asz = (p3[1] - p1[1]) * inv_L0, (p3[2] - p1[2]) * inv_L0, (p3[3] - p1[3]) * inv_L0
             atx, aty, atz = (p4[1] - p1[1]) * inv_L0, (p4[2] - p1[2]) * inv_L0, (p4[3] - p1[3]) * inv_L0
@@ -432,7 +470,7 @@ function dg_mesh(scene::Scene{3}, settings::NodalDGTD{TetrahedronMesh}, units::O
             vol[4, k], vol[5, k], vol[6, k] = asx, asy, asz
             vol[7, k], vol[8, k], vol[9, k] = atx, aty, atz
             vol[10, k] = 1 / J
-            Jk[k] = J
+            Js[k] = J
             area_sum = 0.0
             for f in 1:4
                 nx, ny, nz, sJ = tet_face_geometry(f, g...)
@@ -440,7 +478,7 @@ function dg_mesh(scene::Scene{3}, settings::NodalDGTD{TetrahedronMesh}, units::O
                 fscale[f, k] = sJ / J
                 area_sum += sJ
             end
-            size_k[k] = J / area_sum
+            sizes[k] = J / area_sum
         else
             c = curved_id[k]
             xk, yk, zk = @view(x[:, k]), @view(y[:, k]), @view(z[:, k])
@@ -479,38 +517,12 @@ function dg_mesh(scene::Scene{3}, settings::NodalDGTD{TetrahedronMesh}, units::O
                 end
                 area_max_sum += sJ_max
             end
-            size_k[k] = Jmin / area_max_sum
+            sizes[k] = Jmin / area_max_sum
         end
     end
     inverted[] == 0 || throw(ArgumentError(
         "tetrahedron $(inverted[]) is inverted (J ≤ 0 at a quadrature point): refine the mesh along the curved surface"))
-
-    # Verify every tetrahedron holds a single medium at all volume quadrature points.
-    if !isempty(scene.shapes)
-        bad = Threads.Atomic{Int}(0)
-        Threads.@threads for k in 1:K
-            bad[] != 0 && continue
-            md = media[medium[k]]
-            X = ref.Vq * @view(x_si[:, k])
-            Y = ref.Vq * @view(y_si[:, k])
-            Z = ref.Vq * @view(z_si[:, k])
-            for q in 1:Nq
-                if medium_at(scene, (X[q], Y[q], Z[q])) != md
-                    Threads.atomic_cas!(bad, 0, k)
-                    break
-                end
-            end
-        end
-        if bad[] != 0
-            k = bad[]
-            throw(ArgumentError("tetrahedron $k straddles two media: the 3D mesh must follow every material interface"))
-        end
-    end
-
-    m = DGMesh3D(ref, mesh, npad, x, y, z, medium, media, exterior, vol, Jk, face_n, fscale,
-                 curved, curved_id, invJq, nq, sJq, size_k, 0.0, 0.0, periodic, nothing, nothing)
-    isempty(sheets) && return m
-    return with_film(m, film_mesh!(m, scene, layers, sheets, owners, units))
+    return (; vol, J = Js, face_n, fscale, curved, curved_id, invJq, nq, sJq, size = sizes)
 end
 
 """
