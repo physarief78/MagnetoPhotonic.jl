@@ -16,6 +16,7 @@ include(joinpath(@__DIR__, "..", "dg_meshes3d.jl"))
 include(joinpath(@__DIR__, "..", "dg_models.jl"))
 include(joinpath(@__DIR__, "..", "oblique_models.jl"))
 include(joinpath(@__DIR__, "..", "magnet_models.jl"))
+include(joinpath(@__DIR__, "..", "design_models.jl"))
 
 "A 30 nm gold slab in a closed 3 µm box, an initial pulse, lagged electron heating and a ledger."
 function heated_line(backend)
@@ -203,6 +204,8 @@ changing = [
     :mesh_ball => backend -> (first(dg_ball(backend; every = 50, following(3e-1, 2)...)), 20e-15),
     :mesh_cell_3d => backend -> (first(dg_cell_3d(backend; every = 50, following(3e-1, 2)...)), 27e-15)]
 
+designs = [Symbol(:design_, D, :d_run_, run) => backend -> (design_workspace(D, run, backend), 60e-15) for D in (2, 3) for run in (1, 2)]
+
 "The fields of either kind of workspace, as one array."
 state(ws::MP.YeeWorkspace) = (Array(ws.E), Array(ws.H))
 state(ws::MP.DGWorkspace{MP.DGMesh}) = (f = MP.fields(ws); (cat(f.E.x, f.E.y; dims = 3), f.H.z))
@@ -237,7 +240,7 @@ end
 @testset "CPU and CUDA agree in Float64" begin
     builds = (heated_line, dipole_plane, sphere_cell, smoothed_cell, yee_rod, dg_square, dg_rod, dg3d_box, dg3d_sphere,
               cell, cavity, cell_3d, ball, film, film_3d)
-    for (name, build) in [(nameof.(builds) .=> builds)...; lit; guides; magnets; ferromagnets; stepped; changing]
+    for (name, build) in [(nameof.(builds) .=> builds)...; lit; guides; magnets; ferromagnets; stepped; changing; designs]
         isempty(ARGS) || string(name) in ARGS || continue
         cpu, tstop = build(MP.KernelAbstractions.CPU())
         gpu, _ = build(CUDABackend())
@@ -258,5 +261,18 @@ end
         @test cpu.n == gpu.n - 11
         startswith(string(name), "mesh_") && @test length(cpu.refinement.history) > 2
         @test dE < 1e-11 && dH < 1e-11 && dR < 1e-11
+    end
+end
+
+@testset "CPU and CUDA give the same design gradient" begin
+    if isempty(ARGS) || "design_gradient" in ARGS
+        density, tstop = 0.5 .+ 0.8 .* scattered(4, 3), 200e-15
+        both = map(port -> one_way_guide(density, port), (:left, :right))
+        gradient(backend, precision) = design_gradient(isolation, both, YeeFDTD(dx = 50e-9); backend, tstop, precision).gradient
+        exact = gradient(MP.KernelAbstractions.CPU(), Float64Precision())
+        double, single = (relative(exact, gradient(CUDABackend(), p)) for p in (Float64Precision(), MixedPrecision()))
+        @printf("%-19s Float64 %.1e   Float32 fields %.1e\n", "design_gradient", double, single)
+        @test double < 1e-9
+        @test single < 1e-3
     end
 end

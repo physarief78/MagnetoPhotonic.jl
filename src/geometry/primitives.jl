@@ -6,7 +6,8 @@
     Shape
 
 A region of a [`Scene`](@ref) filled with one medium: [`Slab`](@ref), [`Box`](@ref),
-[`Sphere`](@ref), [`Cylinder`](@ref) or [`Polygon`](@ref), of which [`Strip`](@ref) makes guides.
+[`Sphere`](@ref), [`Cylinder`](@ref) or [`Polygon`](@ref), of which [`Strip`](@ref) makes guides. A
+[`DesignRegion`](@ref) fills a box in part.
 """
 abstract type Shape end
 

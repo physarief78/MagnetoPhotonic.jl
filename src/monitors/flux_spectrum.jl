@@ -186,6 +186,21 @@ struct FluxPlane{C}
     weight_cb::Matrix{Float64}
 end
 
+"""
+    plane_points(f, p::FluxPlane)
+
+Calls `f(u, v, e, h, area)` for each point (u, v) of a plane and each pair of components E_e and H_h there. The sum of `area` × E_e H_h over all
+of them is the flux of E × H through the plane, towards the side of its normal.
+"""
+function plane_points(f, p::FluxPlane)
+    b, c = mod1(p.axis + 1, 3), mod1(p.axis + 2, 3)
+    for v in axes(p.weight_bc, 2), u in axes(p.weight_bc, 1)
+        iszero(p.weight_bc[u, v]) || f(u, v, b, c, p.sign * p.weight_bc[u, v])             # not outside the plane, nor the padding of a field array
+        iszero(p.weight_cb[u, v]) || f(u, v, c, b, -p.sign * p.weight_cb[u, v])
+    end
+    return nothing
+end
+
 struct FluxSpectrumState{V,P<:Tuple,K}
     ω::V                         # internal angular frequencies
     planes::P

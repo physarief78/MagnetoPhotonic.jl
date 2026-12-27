@@ -1,6 +1,6 @@
 # MagnetoPhotonic.jl
 
-> **Branch `v1-dev` through Stop 5.1.** Use one `MaxwellModel` with `YeeFDTD` on
+> **Branch `v1-dev` through Stop 6.1.** Use one `MaxwellModel` with `YeeFDTD` on
 > Cartesian grids in 1D–3D or `NodalDGTD` on supplied or generated triangles and tetrahedra.
 > Load Gmsh for [automatic DG meshing](test/gmsh/README.md). The
 > [disk example](examples/automatic_mesh.jl) builds both solvers from the same scene.
@@ -12,7 +12,7 @@
 > Include `DispersivePoles()` for dispersive media. For an instantaneous control,
 > construct a separate `Medium` with only `eps_inf`. Both solvers support Drude, Lorentz and
 > critical-point laws, `PlaneWavePulse`, `HuygensSurfaceSource`, `PointDipole`, `Periodic`,
-> `BlochPeriodic`, `FluxSpectrum`, `NearToFarMonitor`, `EnergyLedger` and `FieldTrace`. Use DG for
+> `BlochPeriodic`, `FluxSpectrum`, `NearToFarMonitor`, `EnergyLedger`, `FieldTrace` and `FieldSpectrum`. Use DG for
 > curved metals: a Yee grid mixes metal and vacuum in its surface cells, which then absorb too much.
 > `YeeFDTD(whole_cell_metals = true)` builds them from whole cells instead. On cells of 2 nm a gold rod
 > of radius 50 nm then absorbs 5 to 9 % too much between 600 and 800 nm, against 37 to 410 % before.
@@ -143,6 +143,19 @@
 > Set `max_elements` to cap the accepted mesh. CUDA also checks the estimated storage for the current
 > and proposed arrays together against 90% of the memory initially free. Leave room for temporary
 > allocations during transfer. If a rebuild fails, the current mesh and refinement history stay available.
+>
+> A pattern with thousands of free values needs the derivatives of a result by all of them. A `DesignRegion` is a box that a medium fills in part, with a
+> density for each of its cells, and `design_gradient` gives any function of the spectra, far fields and scattering parameters together with its
+> derivatives, for about the price of two runs:
+>
+> ```julia
+> pattern(ρ) = DesignRegion(nitride; from = (2e-6, 1e-6), to = (5e-6, 2e-6), density = ρ, radius = 0.1e-6, steepness = 8)
+> (; value, gradient) = design_gradient(r -> abs2(r.S.S.right[1]), model(pattern(ρ)), YeeFDTD(dx = 25e-9); tstop = 500e-15)
+> ```
+>
+> The second run sends light back from the monitors with the magnetization reversed, so the derivatives of one-way devices are right too. Give each
+> run time until the light has left: a warning tells when it has not. Magnets lie beside the region and stay the same during the run. The region needs `YeeFDTD`.
+> See [an isolator](examples/isolator_design.jl).
 >
 > `DispersivePoles(damping_scale = …)` requires Yee.
 > DG absorbing layers require nondispersive material and unit κ. Both `CPML` and

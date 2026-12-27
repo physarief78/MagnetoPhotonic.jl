@@ -403,11 +403,11 @@ function H_site_box(grid::YeeGrid{N}, c, J) where {N}
     return first.(ends), last.(ends)
 end
 
-"The normal of the surface nearest to the centre of the box [lo, hi], of the shapes that reach into it; zero without one."
+"The normal of the surface nearest to the centre of the box [lo, hi], of the shapes that reach into it; zero without one. A DesignRegion has no sharp surface."
 function nearest_normal(octants::OctantMedia, lo, hi)
     centre, nearest, normal = (lo .+ hi) ./ 2, Inf, (0.0, 0.0, 0.0)
     for (shape, (from, to)) in zip(octants.painted, octants.bounds)
-        all(overlap.(from, to, lo, hi) .> 0) || continue
+        is_opaque(shape) && all(overlap.(from, to, lo, hi) .> 0) || continue
         distance, n = surface_normal(shape, centre)
         abs(distance) < nearest && ((nearest, normal) = (abs(distance), pad3(n)))
     end

@@ -507,9 +507,9 @@ function exchange!(ws, s::LocalSteps, p::StepPhase)
     return nothing
 end
 
-"Whether a monitor looks at the [`sampled_fields`](@ref); a `FieldTrace` takes a value of the fields as they are."
+"Whether a monitor looks at the [`sampled_fields`](@ref); one at a point takes the values of the fields as they are."
 samples_fields(::Any) = true
-samples_fields(::Union{FieldTraceState,PointTraceState,MagnetTraceState}) = false
+samples_fields(::Union{FieldTraceState,PointTraceState,FieldSpectrumState,MagnetTraceState}) = false
 
 """
     sampled_fields(ws) -> array

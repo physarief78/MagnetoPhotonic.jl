@@ -240,7 +240,8 @@ function port_turns(s::YeePortSection, grid::YeeGrid, ctx, index, fills)
 end
 
 "The frequencies that the differences in time make of ω: Ω in Maxwell's equations and W in the poles."
-grid_frequencies(s::YeePortSection, ω) = 2 * sin(ω * s.dt / 2) / s.dt, 2 * tan(ω * s.dt / 2) / s.dt
+grid_frequencies(dt::Real, ω) = 2 * sin(ω * dt / 2) / dt, 2 * tan(ω * dt / 2) / dt
+grid_frequencies(s::YeePortSection, ω) = grid_frequencies(s.dt, ω)
 
 "ε at each unknown of a port for the frequency W of the poles, without those poles for which `skip(pole)`."
 function port_permittivity(s::YeePortSection, W; skip = _ -> false)
@@ -380,9 +381,20 @@ reaction(s::YeePortSection, (β, E, H, _), (β′, E′, H′, _); kwargs...) =
 
 "The amplitude of a mode in E at the nodes one cell outside the plane of a port and H at the half nodes between."
 function amplitude(s::YeePortSection, m::GuidedMode, E, H)
-    p = outside(s, m.β)
+    w = amplitude_weights(s, m)
+    return sum(w.E .* E) + sum(w.H .* H)
+end
+
+"The N × 3 weights of E and H in the amplitude of a mode: [(E, H′)/p − (E′, H)/p²] / own, with the sums of `port_sum`."
+function amplitude_weights(s::YeePortSection, m::GuidedMode)
+    p, along = outside(s, m.β), i -> mod1(s.port.axis + i, 3)
     own = port_sum(s, m.E, m.H′) * p - port_sum(s, m.E′, m.H) / p
-    return (port_sum(s, E, m.H′) / p - port_sum(s, m.E′, H) / p^2) / own
+    E, H = zeros(ComplexF64, size(s.area)), zeros(ComplexF64, size(s.area))
+    for (c, d, sign) in ((1, 2, 1), (2, 1, -1)), l in axes(s.area, 1)
+        E[l, along(c)] = sign * s.area[l, along(c)] * m.H′[l, along(d), 1] / (p * own)
+        H[l, along(d)] = -sign * s.area[l, along(c)] * m.E′[l, along(c), 1] / (p^2 * own)
+    end
+    return (; E, H)
 end
 
 # Both modes with all their fields in the plane, so that the phase does not depend on the direction of the port.

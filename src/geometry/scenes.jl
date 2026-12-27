@@ -11,7 +11,8 @@ number or a 1-tuple in 1D, a 2-tuple in 2D, a 3-tuple in 3D. Add shapes with
         add!(s, Sphere(silver; center = (1e-6, 1e-6, 3e-6), radius = 0.2e-6))
     end
 
-Where shapes overlap, the shape added last wins. Media are identified by their names.
+Where shapes overlap, the shape added last wins, except for a [`DesignRegion`](@ref), which mixes with those below it.
+Media are identified by their names.
 """
 struct Scene{N}
     size::NTuple{N,Float64}
@@ -72,7 +73,7 @@ function media_in(scene::Scene{N}, lo::NTuple{N}, hi::NTuple{N}) where {N}
         if is_boxlike(shape) || shape isa Polygon                                      # their fraction is exact
             f = coverage(shape, lo, hi)
             f == 0 && continue
-            f == 1 && empty!(found)
+            f == 1 && is_opaque(shape) && empty!(found)
         end
         push!(found, shape.medium)
     end

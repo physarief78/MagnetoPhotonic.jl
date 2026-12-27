@@ -59,7 +59,8 @@ media with an interface normal gets ε̃∞⁻¹ from [`smoothed_inverse`](@ref)
 off-diagonal parts couple it to neighbours, it joins the [`SubpixelTensor`](@ref), with its
 neighbours, in the class ε∞ = 1; where ε̃∞⁻¹ is diagonal (a flat interface along the grid),
 its class holds 1/Kᵢᵢ. Sites holding a dispersive medium keep the volume average and never
-join the tensor, so their pole currents stay local.
+join the tensor, so their pole currents stay local. The same holds for the sites of a
+[`DesignRegion`](@ref), whose ε then follows from the density at the site alone.
 """
 function YeeMaterial(r::Raster, grid::YeeGrid, backend, ::Type{T}, ::AnisotropicSubpixel) where {T}
     eps = [m.eps_inf for m in r.media]
@@ -72,18 +73,19 @@ function YeeMaterial(r::Raster, grid::YeeGrid, backend, ::Type{T}, ::Anisotropic
     place, linear = CartesianIndices(r.pure), LinearIndices(r.pure)
     n, periodic = ncells(grid), periodic_axes(grid)
 
-    # Sites with poles; isotropic classes; the tensor of each plain two-media interface site.
-    pole_site = falses(size(r.pure))
+    # Sites that stay out of the tensor; isotropic classes; the tensor of each plain two-media interface site.
+    separate = falses(size(r.pure))
+    separate[r.design_site] .= true
     for s in eachindex(r.pure)
         id = r.pure[s]
-        id != 0 && dispersive[id] && (pole_site[s] = true)
+        id != 0 && dispersive[id] && (separate[s] = true)
     end
     mixed_class = zeros(Int, length(r.mixed_site))
     tensor = Dict{Int,NTuple{3,NTuple{3,Float64}}}()
     for (m, s) in enumerate(r.mixed_site)
         entries = r.mixed_first[m]:r.mixed_first[m + 1]-1
         has_poles = any(dispersive[r.mixed_id[e]] for e in entries)
-        has_poles && (pole_site[s] = true)
+        has_poles && (separate[s] = true)
         if has_poles || r.mixed_normal[m] == (0.0, 0.0, 0.0)
             mixed_class[m] = class_of(sum(r.mixed_fill[e] * r.media[r.mixed_id[e]].eps_inf for e in entries))
         else
@@ -109,7 +111,7 @@ function YeeMaterial(r::Raster, grid::YeeGrid, backend, ::Type{T}, ::Anisotropic
                 J = Base.setindex(Base.setindex(J₀, jc, c), jd, d)
                 is_active_E(d, J, n, periodic) || continue
                 j = linear[J..., d]
-                pole_site[j] && continue
+                separate[j] && continue
                 w = (jc < J₀[c] ? grid.axes[c].wrap : 1) * (jd > J₀[d] ? conj(grid.axes[d].wrap) : 1)   # across the ends
                 kw = valtype(pair)(k / 2 * w)
                 key, kw = s < j ? ((s, j), kw) : ((j, s), conj(kw))

@@ -71,6 +71,12 @@ Every 1024 steps, and at the end, the fields are checked for values that are not
 the first one found stops the run with its step, time and place.
 """
 function solve!(ws::YeeWorkspace; tstop)
+    run_to!(ws, tstop)
+    return results(ws)
+end
+
+"Step until the time reaches `tstop` (s)."
+function run_to!(ws::YeeWorkspace, tstop)
     t_end = internal(ws.units, to_si(tstop, Time()), Time())
     nsteps = max(0, ceil(Int, (t_end - ws.t) / ws.grid.dt - 1e-9))
     for s in 1:nsteps
@@ -78,7 +84,7 @@ function solve!(ws::YeeWorkspace; tstop)
         (s % 1024 == 0 || s == nsteps) && check_finite(ws)
     end
     KernelAbstractions.synchronize(ws.backend)
-    return results(ws)
+    return ws
 end
 
 """

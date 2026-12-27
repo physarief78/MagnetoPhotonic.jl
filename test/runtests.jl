@@ -17,6 +17,7 @@ include("dg_meshes3d.jl")
 include("dg_models.jl")
 include("oblique_models.jl")
 include("magnet_models.jl")
+include("design_models.jl")
 
 # The suite in parts. Without arguments all of them run, with `Pkg.test("MagnetoPhotonic"; test_args = ["steps", "quality"])` these two. On GitHub
 # each part has a job of its own.
@@ -72,6 +73,9 @@ const PARTS = (
         "dg_refinement.jl",     # checks 5.2-A to 5.2-H: meshes that follow the fields
         "dg_cfs.jl",
         "dg_cfs_bias.jl",
+    ),
+    design = (
+        "design.jl",            # checks 6.1-A to 6.1-H: design regions, reciprocity and gradients
     ),
     quality = ON_CUDA ? () : ("quality.jl",),   # check 7: allocations, JET, Aqua (CPU only)
 )

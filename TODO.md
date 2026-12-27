@@ -119,6 +119,14 @@ and `test/dg_safety.jl` for the package regressions.
   field that nothing resolves can rise a little, though that of the field falls. A finer rule keeps it within 2e-7.
 - [ ] Larger elements in the absorbing layers of generated meshes: of the 39,000 to 58,000 tetrahedra around two spheres, 33,000 to 51,000 are in the layer.
 
+# Stop 6.1 follow-up — design gradients
+
+- [ ] Magneto-optic media in the `DesignRegion` itself. The derivative then needs the spectra of the currents of their poles as well, in both runs, and entries in the
+  tables of `VoigtGyrotropy` where the density is zero.
+- [ ] Derivatives by the magnetization, for example of the pattern of a magnetized film.
+- [ ] Shapes on DG meshes (stop 6.2). A step on a mesh is reciprocal to rounding with curved elements, poles, magnets and periodic cells. Absorbing layers keep that to 1e-5 in 2D
+  and to 4e-4 in a coarse `SphericalPML`, because their stretching varies inside the elements, and a `SheetFilmGSTC` to 1e-4. Exact derivatives need the transposed step there.
+
 # Speed — after the release of 1.0
 
 Ideas that wait until the features are complete. Try each at most three times.
@@ -138,5 +146,8 @@ Ideas that wait until the features are complete. Try each at most three times.
 - [ ] Levels with few elements. Each takes a kernel launch for every kind of element in every step of its own.
 - [ ] A change of the mesh (`RefinementPolicy`) with 70,000 tetrahedra takes 0.7 to 0.9 s, as long as 15 to 20 of the longest steps. Most of it goes into the operators
   of all elements, though few of them change: keep those of the others.
+- [ ] The set-up of a scene with a large `DesignRegion`: with a million densities and eight million sites the grid takes 13 s and the derivatives of the mixtures 9 s, on one
+  thread. The second run could keep the grid of the first one, and a search the parts of the scene that stay the same.
+- [ ] Runs that stop when the light has left the scene. `tstop` is fixed now, for the light sent back too.
 - [ ] The series of curved elements on a processor. The same functions compiled by Julia, on its own threads, take two thirds of the time that they take through
   KernelAbstractions (PoCL).

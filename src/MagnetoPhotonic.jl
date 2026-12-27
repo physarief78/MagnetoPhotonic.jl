@@ -11,7 +11,7 @@ is at tag `v0.3.0`.
 module MagnetoPhotonic
 
 using Adapt: Adapt
-using ForwardDiff: Dual, partials
+using ForwardDiff: ForwardDiff, Dual, partials
 using KernelAbstractions
 using LinearAlgebra: Diagonal, I, SymTridiagonal, Symmetric, UpperTriangular, cholesky, cond, det, dot, eigen, eigmax, eigvals, ldiv!,
                      qr, lmul!, lu, mul!, norm
@@ -21,18 +21,18 @@ using StaticArrays: MArray, MMatrix, MVector
 
 export OpticalUnits, PrecisionPolicy, Float64Precision, MixedPrecision
 export Medium, Drude, Lorentz, CriticalPoint, permittivity, vacuum
-export Scene, Scene1D, Slab, Box, Sphere, Cylinder, Polygon, Strip, cosine_bend, circular_bend, add!
+export Scene, Scene1D, Slab, Box, Sphere, Cylinder, Polygon, Strip, cosine_bend, circular_bend, DesignRegion, add!
 export MaxwellModel, LinearMaxwell, DispersivePoles, VoigtGyrotropy, PlaneWavePulse, PointDipole
 export HuygensSurfaceSource, PlaneWave, GaussianBeam, incident_spectrum, dipole_spectrum
 export CPML, SphericalPML, Periodic, BlochPeriodic, MurBoundary
 export Ferrimagnet, FourTemperatureLLB, MagneticState, magnetic_state, evolve!
 export DynamicLLG, SpinState, Zeeman, UniaxialAnisotropy, Exchange, InverseFaradayTorque
-export FluxSpectrum, NearToFarMonitor, FieldTrace, EnergyLedger, MagnetTrace
+export FluxSpectrum, NearToFarMonitor, FieldTrace, FieldSpectrum, EnergyLedger, MagnetTrace
 export ModePort, ModeSource, SParameterMonitor, guided_modes
 export YeeFDTD, VolumeAverage, AnisotropicSubpixel
 export NodalDGTD, TriangleMesh, TetrahedronMesh, GmshMesher, generate_mesh, read_msh
 export SheetFilmGSTC, VolumetricFilm, RungeKutta, ADER_LTS, RefinementPolicy
-export discretize, step!, solve!, results, fields, set_initial_field!
+export discretize, step!, solve!, results, fields, set_initial_field!, design_gradient
 
 # The protocol for writing new terms and monitors.
 public AbstractTerm, validate_term, instantiate_term, apply_term!, term_energetics
@@ -55,6 +55,7 @@ include("materials/ferrimagnet.jl")
 include("geometry/primitives.jl")
 include("geometry/polygon.jl")
 include("geometry/parts.jl")
+include("geometry/design_region.jl")
 include("geometry/scenes.jl")
 include("geometry/magnetic_cells.jl")
 include("terms/protocol.jl")
@@ -113,6 +114,7 @@ include("monitors/flux_spectrum.jl")
 include("monitors/near_to_far.jl")
 include("monitors/s_parameters.jl")
 include("monitors/field_trace.jl")
+include("monitors/field_spectrum.jl")
 include("monitors/magnet_trace.jl")
 include("monitors/energy_ledger.jl")
 include("monitors/energy_ledger_dg.jl")
@@ -122,6 +124,9 @@ include("dgtd/local_steps.jl")
 include("dgtd/carry_over.jl")
 include("dgtd/refinement.jl")
 include("fdtd/discretize.jl")
+include("design/spectral_currents.jl")
+include("design/region_spectra.jl")
+include("design/design_gradient.jl")
 include("dgtd/discretize.jl")
 include("preflight.jl")
 

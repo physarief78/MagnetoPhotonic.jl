@@ -29,7 +29,7 @@ function array_bytes(state)
         x = getfield(state, f)
         x isa Union{AbstractArray,Tuple,NamedTuple,FaceSet,FluxSurface,FluxSpectrumState,FluxSpectrumDGState,PortJumps,PortModes,ElementMass,PowerIntegral,
                     FaceSites,IncidentLine,SurfaceSites,WaveLocal,SparseRows,ElementGyration,TurnedCurrents,GyrationMatrices,
-                    TurningMatrices,VolumeEnergyMap} &&
+                    TurningMatrices,VolumeEnergyMap,SiteSpectra} &&
             (total += array_bytes(x))
     end
     return total
@@ -97,6 +97,7 @@ describe_monitor(name, m::EnergyLedger) = "$name: EnergyLedger of $(describe_reg
 describe_monitor(name, m::SParameterMonitor) =
     "$name: SParameterMonitor of the ports $(join(keys(m.ports), ", ", " and ")), $(length(m.wavelengths)) wavelengths"
 describe_monitor(name, m::FieldTrace) = "$name: FieldTrace of $(m.field)$(AXIS_NAMES[m.component])"
+describe_monitor(name, m::FieldSpectrum) = "$name: FieldSpectrum, $(length(m.wavelengths)) wavelengths"
 describe_monitor(name, m) = "$name: $(nameof(typeof(m)))"
 
 function describe_axis(u, ax::YeeAxis, name)

@@ -10,7 +10,8 @@ does not depend on the order in which disjoint shapes were added.
 
 For the anisotropic smoothing a mixed site of two media also holds the normal of the
 interface and the fraction of the first medium (by id) on its side ([`interface_plane`](@ref));
-the normal is zero where the box holds more media or the interface has no clear direction.
+the normal is zero where the box holds more media or the interface has no clear direction,
+and where a [`DesignRegion`](@ref) mixes them.
 
 Sites are linear indices into the E arrays of size `(Nx, Ny, Nz, 3)`.
 """
@@ -23,6 +24,7 @@ struct Raster
     mixed_fill::Vector{Float64}
     mixed_normal::Vector{NTuple{3,Float64}}   # interface normal of each mixed site (if asked)
     mixed_plane_fill::Vector{Float64}         # fraction of its first medium (if asked)
+    design_site::Vector{Int}      # the sites that a DesignRegion reaches, increasing
 end
 
 "Fractions below this are rounding slivers where an interface meets a cell boundary."
@@ -54,6 +56,12 @@ function site_intervals(ax::YeeAxis, at_half::Bool)
     return lo, hi
 end
 
+"The averaging intervals of the sites of each component along the axes of the scene."
+site_boxes(grid::YeeGrid{N}) where {N} = [ntuple(a -> site_intervals(grid.axes[a], a == c), N) for c in 1:3]
+
+"The corners (m) of the box of the site with the array index I = (i, j, k, component)."
+site_box(boxes::Vector{<:NTuple{N,Any}}, I) where {N} = ntuple(a -> boxes[I[4]][a][1][I[a]], N), ntuple(a -> boxes[I[4]][a][2][I[a]], N)
+
 "The indices along each axis whose intervals overlap the shape's bounding box."
 function shape_ranges(shape, intervals::NTuple{N}) where {N}
     slo, shi = bounds(shape, Val(N))
@@ -77,9 +85,9 @@ end
     rasterize(scene, grid; normals = false) -> Raster
 
 Paint the scene onto the E sites, shape by shape in the order they were added. A shape
-that fully covers a site's box replaces what was there; one that covers part of it is
-kept in a list, and the fractions of those sites are worked out at the end, with the
-interface normals when `normals` is true.
+that fully covers a site's box replaces what was there; one that covers part of it, or lets
+it show through, is kept in a list, and the fractions of those sites are worked out at the end,
+with the interface normals when `normals` is true.
 """
 function rasterize(scene::Scene{N}, grid::YeeGrid{N}; normals::Bool = false) where {N}
     painted = painted_shapes(scene, grid)
@@ -91,7 +99,7 @@ function rasterize(scene::Scene{N}, grid::YeeGrid{N}; normals::Bool = false) whe
     partial = Dict{Int,Vector{Tuple{Int,Float64}}}()
     listed = falses(size(pure))
     sites = LinearIndices(pure)
-    boxes = [ntuple(a -> site_intervals(grid.axes[a], a == c), N) for c in 1:3]
+    boxes = site_boxes(grid)
     for c in 1:3
         intervals = boxes[c]
         for (k, shape) in enumerate(painted)
@@ -102,7 +110,7 @@ function rasterize(scene::Scene{N}, grid::YeeGrid{N}; normals::Bool = false) whe
                 f = coverage(shape, lo, hi; plane = normals)
                 f ≤ SLIVER && continue
                 s = sites[full_index(J)..., c]
-                if f ≥ 1 - SLIVER                     # covered: earlier shapes no longer matter
+                if f ≥ 1 - SLIVER && is_opaque(shape) # covered: earlier shapes no longer matter
                     pure[s] = id[shape.medium.name]
                     listed[s] && (delete!(partial, s); listed[s] = false)
                 else
@@ -115,12 +123,12 @@ function rasterize(scene::Scene{N}, grid::YeeGrid{N}; normals::Bool = false) whe
 
     mixed_site, mixed_first, mixed_id, mixed_fill = Int[], Int[1], UInt8[], Float64[]
     mixed_normal, mixed_plane_fill = NTuple{3,Float64}[], Float64[]
+    design_site = Int[]
     place = CartesianIndices(pure)
     for s in sort!(collect(keys(partial)))
-        I = place[s]
-        lo = ntuple(a -> boxes[I[4]][a][1][I[a]], N)
-        hi = ntuple(a -> boxes[I[4]][a][2][I[a]], N)
+        lo, hi = site_box(boxes, place[s])
         list = partial[s]
+        all(((k, _),) -> is_opaque(painted[k]), list) || push!(design_site, s)
         fills = site_mixture(list, pure[s], painted, id, lo, hi)
         if length(fills) == 1
             pure[s] = first(fills)[1]
@@ -139,7 +147,27 @@ function rasterize(scene::Scene{N}, grid::YeeGrid{N}; normals::Bool = false) whe
             push!(mixed_first, length(mixed_id) + 1)
         end
     end
-    return Raster(media, pure, mixed_site, mixed_first, mixed_id, mixed_fill, mixed_normal, mixed_plane_fill)
+    return Raster(media, pure, mixed_site, mixed_first, mixed_id, mixed_fill, mixed_normal, mixed_plane_fill, design_site)
+end
+
+"""
+    shapes_over(shapes, background, lo, hi; plane) -> (base, list)
+
+What [`rasterize`](@ref) finds in the box [lo, hi]: the medium of the last shape that covers it whole, and the later shapes as
+(number, covered fraction).
+"""
+function shapes_over(shapes, background, lo, hi; plane)
+    base, list = background, Tuple{Int,Float64}[]
+    for (k, shape) in enumerate(shapes)
+        f = coverage(shape, lo, hi; plane)
+        if f ≥ 1 - SLIVER && is_opaque(shape)
+            base = shape.medium
+            empty!(list)
+        elseif f > SLIVER
+            push!(list, (k, f))
+        end
+    end
+    return base, list
 end
 
 "All media of the scene ordered by name; two different media with one name are an error."
@@ -161,7 +189,8 @@ One shape: its fraction is exact. Several: see [`box_mixture`](@ref).
 """
 function site_mixture(list, base, shapes, id, lo, hi)
     length(list) == 1 || return box_mixture([shapes[k] for (k, _) in list], base, id, lo, hi)
-    k, f = only(list)
+    k, covered = only(list)
+    f = covered * opacity(shapes[k], lo, hi)
     fills = [(UInt8(base), 1 - f), (id[shapes[k].medium.name], f)]
     return normalized_fills(fills)
 end
@@ -175,21 +204,31 @@ or sampled when a curved shape or polygons along different axes are among them.
 """
 function box_mixture(here, base, id, lo::NTuple{N}, hi::NTuple{N}) where {N}
     fills = Tuple{UInt8,Float64}[]
-    top(p) = (j = findlast(sh -> is_inside(sh, p), here); j === nothing ? base : id[here[j].medium.name])
+    function add_part!(p, rest)                            # from the top shape at the point p down
+        for s in Iterators.reverse(here)
+            is_inside(s, p) || continue
+            share = rest * opacity(s, lo, hi)
+            push!(fills, (id[s.medium.name], share))
+            rest -= share
+            rest > 0 || return nothing
+        end
+        push!(fills, (UInt8(base), rest))
+        return nothing
+    end
     volume = prod(hi .- lo)
     axis = prism_axis(here, lo, hi)
     if all(s -> is_boxlike(s, lo, hi), here)
         for (a₀, a₁) in box_parts(here, lo, hi)
-            push!(fills, (top((a₀ .+ a₁) ./ 2), prod(a₁ .- a₀) / volume))
+            add_part!((a₀ .+ a₁) ./ 2, prod(a₁ .- a₀) / volume)
         end
     elseif axis !== nothing
         for (p, part) in prism_parts(here, axis, lo, hi)
-            push!(fills, (top(p), rounded(part / volume)))
+            add_part!(p, rounded(part / volume))
         end
     else
         n = COVERAGE_SAMPLES
         for J in CartesianIndices(ntuple(_ -> n, N))
-            push!(fills, (top(ntuple(a -> lo[a] + (J[a] - 0.5) / n * (hi[a] - lo[a]), N)), 1 / n^N))
+            add_part!(ntuple(a -> lo[a] + (J[a] - 0.5) / n * (hi[a] - lo[a]), N), 1 / n^N)
         end
     end
     return normalized_fills(fills)
@@ -218,11 +257,11 @@ comes from its distance function at the centre of the box, and the fraction is t
 painted (exact for flat faces, from the tangent plane for curved ones, see
 [`coverage`](@ref)). When several shapes cut the box, the normal follows the change of the
 first medium's fraction across the box. The normal is zero when the box holds more than
-two media or that change vanishes.
+two media, when a [`DesignRegion`](@ref) mixes them, or when that change vanishes.
 """
 function interface_plane(list, base, shapes, id, fills, lo::NTuple{N}, hi::NTuple{N}) where {N}
     none = ((0.0, 0.0, 0.0), 0.0)
-    length(fills) == 2 || return none
+    length(fills) == 2 && all(((k, _),) -> is_opaque(shapes[k]), list) || return none
     m₁ = fills[1][1]
     centre = (lo .+ hi) ./ 2
     if length(list) == 1                         # f is exact, or a tangent-plane fraction

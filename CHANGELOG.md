@@ -291,6 +291,19 @@ Stop 5.2 (DG meshes that follow the fields, in 2D and 3D, on the CPU and on CUDA
 - New example `adaptive_mesh.jl`.
 - The tests can run in parts, for example with `Pkg.test("MagnetoPhotonic"; test_args = ["steps", "quality"])`. On GitHub each part has a job of its own.
 
+Stop 6.1 (design gradients on Yee grids, in 1D, 2D and 3D, on the CPU and on CUDA):
+
+- `design_gradient(f, model, settings; tstop)` returns the value of a function of the results and its derivatives by all densities of a design, for about the
+  price of two runs. `f` may use every `FluxSpectrum`, `FieldSpectrum`, `SParameterMonitor` and `NearToFarMonitor`. With several models, for example one for
+  each port, it takes the results of all.
+- The second run sends light back from the monitors through the scene with −**m**, and with −**k** in a `BlochPeriodic` cell. So the derivatives hold for one-way
+  devices too. They are those of the discrete equations and agree with centred differences to 1e-9 when no light is left at `tstop`. `unsettled` measures
+  what is left, and above 1 % there is a warning.
+- `DesignRegion(medium; from, to, density, radius, steepness)` is a box that a medium fills in part, for `YeeFDTD`. `radius` smooths the pattern, and
+  `steepness` pushes it towards one medium or none. Metals and other dispersive media work, magneto-optic media in the region itself do not yet.
+- `FieldSpectrum(position, wavelengths)` is the spectrum of E at a point, in both solvers.
+- New example `isolator_design.jl`.
+
 ## v0.3.0 - 2026-12-07
 
 - Fixed (changes results): the magneto-optic probe update. In v0.2.0 the diagonal pole state

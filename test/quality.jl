@@ -154,6 +154,9 @@ function local_models(alpha)
             (first(noisy_magnet(D, :volume; stepper)) for D in (2, 3))..., first(lit_ferromagnet(3, :dg; stepper)))
 end
 
+"Both runs of a design gradient."
+design_runs() = (design_workspace(D, run) for D in (2, 3), run in (1, 2))
+
 "DG meshes that follow the fields."
 changing_models() = (first(build(; stepper = LOCAL_STEPS.stepper, refinement = RefinementPolicy(amplitude = 1.0))) for build in (dg_cell, dg_ball))
 
@@ -165,7 +168,7 @@ changing_models() = (first(build(; stepper = LOCAL_STEPS.stepper, refinement = R
                dg_square(), dg_rod(), dg_box_3d(), dg_sphere_3d(),
                dg_square(; alpha), dg_box_3d(; alpha), dg_sphere_3d(; alpha),
                first(dg_cell()), first(dg_cavity()), first(dg_cell_3d()), first(dg_ball()), first(dg_film(2)), first(dg_film(3)),
-               lit_models()..., hot_magnets()..., turning_magnets()..., local_models(alpha)...)
+               lit_models()..., hot_magnets()..., turning_magnets()..., design_runs()..., local_models(alpha)...)
         for _ in 1:20
             step!(ws)
         end
@@ -176,7 +179,7 @@ changing_models() = (first(build(; stepper = LOCAL_STEPS.stepper, refinement = R
     for ws in (slab_line(4e-6), coupled_line(), spheres_3d(1), smoothed_3d(), yee_rod(), dg_square(), dg_rod(), dg_box_3d(), dg_sphere_3d(),
                dg_square(; alpha), dg_box_3d(; alpha), dg_sphere_3d(; alpha),
                first(dg_cell()), first(dg_cavity()), first(dg_cell_3d()), first(dg_ball()), first(dg_film(2)), first(dg_film(3)),
-               lit_models()..., hot_magnets()..., turning_magnets()..., local_models(alpha)...)
+               lit_models()..., hot_magnets()..., turning_magnets()..., design_runs()..., local_models(alpha)...)
         @test_opt target_modules = (MagnetoPhotonic,) step!(ws)
         @test_call target_modules = (MagnetoPhotonic,) step!(ws)
     end

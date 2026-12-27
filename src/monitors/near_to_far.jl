@@ -132,54 +132,91 @@ function radiated(s::SurfaceCurrents, k, d, Z)
     return Z .* (N .- dot3(d, N) .* d) .- cross3(d, L)
 end
 
-function result(s::NearToFarState, ws)
-    (; near, index, monitor) = s
-    u, D, ω = ws.units, dimension(ws), Array(near.ω)
-    (; wavelength, flux) = result(near, ws)
-    currents = [surface_currents(near, ws, w) for w in eachindex(ω)]
-    weight = sqrt(spectral_weight(ws.model))                    # of complex fields
-    volts = unit_scale(u, ElectricField()) * unit_scale(u, Time())
-    monitor.directions === nothing && return (; wavelength, diffraction_orders(monitor, currents, index .* ω, index, ws, weight, volts)..., flux)
-
-    directions, k = monitor.directions, index .* ω
-    f = zeros(ComplexF64, 3, length(directions), length(ω))
-    factor(k) = D == 3 ? im * k / 4π : im * k * cispi(1 / 4) / sqrt(8π * k)
-    Threads.@threads for i in eachindex(directions)
-        for w in eachindex(ω)
-            f[:, i, w] .= weight * factor(k[w]) .* radiated(currents[w], k[w], directions[i], 1 / index)
-        end
-    end
-    E = reshape(f, 3, size(directions)..., length(ω))
-    intensity = dropdims(sum(abs2, E; dims = 1); dims = 1) .* (index * flux_scale(u, D))
-    return (; wavelength, directions, E = E .* (volts * unit_scale(u, Length())^((D - 1) / 2)), intensity, flux)
+"""
+A wave far from a surface: its direction d̂ and the factor of its E (V s, V s/√m or V s/m) over that of [`radiated`](@ref). A
+diffraction order that does not travel has NaN and 0.
+"""
+struct FarWave
+    d::NTuple{3,Float64}
+    factor::ComplexF64
 end
 
-"The waves of the diffraction orders on the two sides of a plane in a periodic cell."
-function diffraction_orders(m::NearToFarMonitor, currents, k, index, ws, weight, volts)
-    u, D, a = ws.units, dimension(ws), m.near.axis
-    size = map(l -> internal(u, l, Length()), ws.model.scene.size)
-    across = [b for b in 1:D if b != a]
-    bloch, area = bloch_vector(ws.model, u), prod(size[across])
-    # The part of the wavevector along the periodic axes.
-    along(o) = ntuple(b -> (i = findfirst(==(b), across); i === nothing ? 0.0 : bloch[b] + 2π * o[i] / size[b]), 3)
-    travels(o, k) = length3(along(o)) < k * (1 - 1e-9)
-    orders = m.orders === nothing ? travelling_orders(size[across], bloch[across], o -> travels(o, maximum(k))) : m.orders
-    sides = map((1.0, -1.0)) do side
-        E, d = zeros(ComplexF64, 3, length(orders), length(k)), fill(NaN, 3, length(orders), length(k))
-        flux = zeros(length(orders), length(k))
-        for w in eachindex(k), (i, o) in enumerate(orders)
-            travels(o, k[w]) || continue
-            K = along(o)
-            κ = sqrt(k[w]^2 - sum(abs2, K))
-            d̂ = ntuple(b -> b == a ? side * κ : K[b], 3) ./ k[w]
-            e = (-weight * side * k[w] / (2κ * area)) .* radiated(currents[w], k[w], d̂, 1 / index)
-            E[:, i, w] .= e .* volts
-            d[:, i, w] .= d̂
-            flux[i, w] = index * sum(abs2, e) * area * κ / k[w] * flux_scale(u, D)
-        end
-        (; directions = d, E, flux)
+"The far waves at each frequency (waves × frequencies): in the directions of a monitor, or the orders of the two sides of its plane."
+function far_waves(s::NearToFarState, model, u)
+    (; monitor, index) = s
+    D, k = dimension(model.scene), index .* Vector{Float64}(Array(s.near.ω))
+    volts = sqrt(spectral_weight(model)) * unit_scale(u, ElectricField()) * unit_scale(u, Time())             # for complex fields too
+    if monitor.directions !== nothing
+        factor(k) = D == 3 ? im * k / 4π : im * k * cispi(1 / 4) / sqrt(8π * k)
+        return (; far = [FarWave(d, volts * unit_scale(u, Length())^((D - 1) / 2) * factor(κ)) for d in vec(monitor.directions), κ in k])
     end
-    return (; orders = D == 3 ? orders : first.(orders), forward = sides[1], backward = sides[2])
+    a, size, bloch = monitor.near.axis, map(l -> internal(u, l, Length()), model.scene.size), bloch_vector(model, u)
+    wave(o, k, side) = begin
+        K = along_plane(o, a, size, bloch)
+        length3(K) < k * (1 - 1e-9) || return FarWave((NaN, NaN, NaN), 0.0)
+        κ = sqrt(k^2 - sum(abs2, K))
+        FarWave(Base.setindex(K, side * κ, a) ./ k, -volts * side * k / (2κ * cell_area(a, size)))
+    end
+    orders = diffraction_orders(monitor, size, bloch, maximum(k))
+    return (; forward = [wave(o, κ, 1.0) for o in orders, κ in k], backward = [wave(o, κ, -1.0) for o in orders, κ in k])
+end
+
+"The part along the periodic axes of the wavevector of the diffraction order o behind a plane across axis a."
+function along_plane(o, a, size, bloch)
+    across = [b for b in eachindex(size) if b != a]
+    return ntuple(b -> (i = findfirst(==(b), across); i === nothing ? 0.0 : bloch[b] + 2π * o[i] / size[b]), 3)
+end
+cell_area(a, size) = prod((size[b] for b in eachindex(size) if b != a); init = 1.0)
+
+"The diffraction orders of a monitor: those asked for, or all that travel for wavenumbers up to k."
+function diffraction_orders(m::NearToFarMonitor, size, bloch, k)
+    m.orders === nothing || return m.orders
+    across = [b for b in eachindex(size) if b != m.near.axis]
+    return travelling_orders(size[across], bloch[across], o -> length3(along_plane(o, m.near.axis, size, bloch)) < k * (1 - 1e-9))
+end
+
+"The energy per solid angle (3D) or angle (2D) in far waves with the amplitudes E (3 × directions… × frequencies)."
+function far_intensity(s::NearToFarState, model, u, E)
+    D = dimension(model.scene)
+    volts = unit_scale(u, ElectricField()) * unit_scale(u, Time()) * unit_scale(u, Length())^((D - 1) / 2)
+    return dropdims(sum(abs2, E; dims = 1); dims = 1) .* (s.index * flux_scale(u, D) / volts^2)
+end
+
+"The energy per cell in diffraction orders with the directions d and the amplitudes E, both 3 × orders × frequencies."
+function order_flux(s::NearToFarState, model, u, d, E)
+    a, size = s.monitor.near.axis, map(l -> internal(u, l, Length()), model.scene.size)
+    scale = s.index * cell_area(a, size) * flux_scale(u, dimension(model.scene)) / (unit_scale(u, ElectricField()) * unit_scale(u, Time()))^2
+    slant = map(x -> isnan(x) ? 0.0 : abs(x), d[a, :, :])
+    return dropdims(sum(abs2, E; dims = 1); dims = 1) .* slant .* scale
+end
+
+"The amplitudes E (3 × waves × frequencies) of far waves of the `currents` on the surface, which are given for each frequency."
+function far_amplitudes(waves, currents, ω, index)
+    E = zeros(ComplexF64, 3, size(waves)...)
+    Threads.@threads for i in axes(waves, 1)
+        for w in eachindex(ω)
+            (; d, factor) = waves[i, w]
+            iszero(factor) || (E[:, i, w] .= factor .* radiated(currents[w], index * ω[w], d, 1 / index))
+        end
+    end
+    return E
+end
+
+function result(s::NearToFarState, ws)
+    (; near, index, monitor) = s
+    u, ω, model = ws.units, Array(near.ω), ws.model
+    (; wavelength, flux) = result(near, ws)
+    currents, waves = [surface_currents(near, ws, w) for w in eachindex(ω)], far_waves(s, model, u)
+    if monitor.directions !== nothing
+        E = reshape(far_amplitudes(waves.far, currents, ω, index), 3, size(monitor.directions)..., length(ω))
+        return (; wavelength, monitor.directions, E, intensity = far_intensity(s, model, u, E), flux)
+    end
+    sides = map(waves) do side
+        directions, E = [w.d[c] for c in 1:3, w in side], far_amplitudes(side, currents, ω, index)
+        (; directions, E, flux = order_flux(s, model, u, directions, E))
+    end
+    orders = diffraction_orders(monitor, map(l -> internal(u, l, Length()), model.scene.size), bloch_vector(model, u), index * maximum(ω))
+    return (; wavelength, orders = dimension(ws) == 3 ? orders : first.(orders), sides..., flux)
 end
 
 "All orders (m₁, m₂) of a cell with the given sizes for which `travels` holds, from the lowest."
@@ -209,22 +246,17 @@ function surface_media(m::FluxSpectrum, grid::YeeGrid{N}, ctx) where {N}
 end
 
 function surface_currents(s::FluxSpectrumState, ws, w)
-    grid = ws.grid
     points = sum(p -> 2length(p.weight_bc), s.planes)
     out = SurfaceCurrents(zeros(3, points), zeros(ComplexF64, 3, points), zeros(ComplexF64, 3, points))
     j = 0
     for p in s.planes
-        a, b, c = p.axis, mod1(p.axis + 1, 3), mod1(p.axis + 2, 3)
+        b = mod1(p.axis + 1, 3)
         Eb, Ec, Hb, Hc = (Array(view(F, w, :, :)) for F in (p.Eb, p.Ec, p.Hb, p.Hc))
-        for v in axes(Eb, 2), u in axes(Eb, 1)
-            I = place(a, p.node, u + p.offset[1], v + p.offset[2])
-            for (comp, area, E, H, sign) in ((b, p.weight_bc[u, v], Eb[u, v], Hc[u, v], -p.sign), (c, p.weight_cb[u, v], Ec[u, v], Hb[u, v], p.sign))
-                iszero(area) && continue                        # outside the plane, or the padding of a field array
-                j += 1
-                out.r[:, j] .= site_position(grid, :E, comp, I)
-                out.M[b + c - comp, j] = sign * area * E
-                out.J[comp, j] = sign * area * H
-            end
+        plane_points(p) do u, v, e, h, area
+            j += 1
+            out.r[:, j] .= site_position(ws.grid, :E, e, place(p.axis, p.node, u + p.offset[1], v + p.offset[2]))
+            out.M[h, j] = -area * (e == b ? Eb : Ec)[u, v]
+            out.J[e, j] = -area * (h == b ? Hb : Hc)[u, v]
         end
     end
     return SurfaceCurrents(out.r[:, 1:j], out.J[:, 1:j], out.M[:, 1:j])

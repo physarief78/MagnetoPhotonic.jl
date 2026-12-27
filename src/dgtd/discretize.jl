@@ -155,6 +155,7 @@ on the assembled operator ([`stable_time_step`](@ref)), which takes a few second
 function discretize(model::MaxwellModel{<:Scene{2}}, settings::NodalDGTD{TriangleMesh}; backend = CPU(),
                     precision::PrecisionPolicy = Float64Precision(), units::OpticalUnits = OpticalUnits(),
                     verbose::Bool = true)
+    refuse_design_region(model.scene)
     free = free_memory(backend)
     periodic = periodic_axes(model, Val(2))
     settings = resolve_films(settings, model.scene, periodic)
@@ -245,6 +246,7 @@ end
 function discretize(model::MaxwellModel{<:Scene{3}}, settings::NodalDGTD{TetrahedronMesh}; backend = CPU(),
                     precision::PrecisionPolicy = Float64Precision(), units::OpticalUnits = OpticalUnits(),
                     verbose::Bool = true)
+    refuse_design_region(model.scene)
     free = free_memory(backend)
     periodic = periodic_axes(model, Val(3))
     settings = resolve_films(settings, model.scene, periodic)
@@ -281,6 +283,7 @@ supports_dg(::BlochPeriodic) = true
 supports_dg(::CPML) = true
 supports_dg(::SphericalPML) = true
 supports_dg(::FieldTrace) = true
+supports_dg(::FieldSpectrum) = true
 supports_dg(::FluxSpectrum) = true
 supports_dg(::NearToFarMonitor) = true
 supports_dg(::EnergyLedger) = true

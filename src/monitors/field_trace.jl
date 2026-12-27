@@ -39,15 +39,17 @@ function trace_site(m::FieldTrace, grid::YeeGrid{N}) where {N}
     end
 end
 
-function check_trace_position(m::FieldTrace, model, N)
-    length(m.position) == N || throw(ArgumentError("a FieldTrace in a $(N)D scene needs $N coordinates"))
+"Check the `position` of a monitor at a point."
+function check_position(m, model, N)
+    name = nameof(typeof(m))
+    length(m.position) == N || throw(ArgumentError("a $name in a $(N)D scene needs $N coordinates"))
     rounding = 8 .* eps.(model.scene.size)                        # by which a position computed on the edge may miss it
     all(.-rounding .≤ m.position .≤ model.scene.size .+ rounding) || throw(ArgumentError(
-        "the FieldTrace at $(m.position) m needs finite coordinates inside the scene"))
+        "the $name at $(m.position) m needs finite coordinates inside the scene"))
     return nothing
 end
 
-validate_monitor(m::FieldTrace, model, ::YeeGrid{N}) where {N} = check_trace_position(m, model, N)
+validate_monitor(m::FieldTrace, model, ::YeeGrid{N}) where {N} = check_position(m, model, N)
 
 struct FieldTraceState{A,K}
     field::Symbol
@@ -98,7 +100,7 @@ end
 # share the time of the step.
 
 function validate_monitor(m::FieldTrace, model, mesh::DGMesh)
-    check_trace_position(m, model, 2)
+    check_position(m, model, 2)
     (m.field, m.component) in ((:E, 1), (:E, 2), (:H, 3)) || throw(ArgumentError(
         "NodalDGTD in 2D holds Eˣ, Eʸ and Hᶻ; a FieldTrace of $(m.field)$(AXIS_NAMES[m.component]) has nothing to record"))
     return nothing
@@ -116,7 +118,7 @@ function instantiate_monitor(m::FieldTrace, mesh::DGMesh, ctx)
                            record_site!(ctx.backend))
 end
 
-validate_monitor(m::FieldTrace, model, ::DGMesh3D) = check_trace_position(m, model, 3)
+validate_monitor(m::FieldTrace, model, ::DGMesh3D) = check_position(m, model, 3)
 
 function instantiate_monitor(m::FieldTrace, mesh::DGMesh3D, ctx)
     ctx.place === nothing || return PointTraceState(m, mesh, ctx)

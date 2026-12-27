@@ -70,6 +70,7 @@ films empty and is the same on both sides of each layer.
 function generate_mesh(model::MaxwellModel, options::GmshMesher = GmshMesher();
                        degree::Integer = 4, film = nothing, save = nothing)
     degree > 0 || throw(ArgumentError("degree must be positive"))
+    refuse_design_region(model.scene)
     return gmsh_extension().generate(model, options, degree, save, film)
 end
 
