@@ -188,12 +188,18 @@ Allocates nothing on the CPU, except where a [`RefinementPolicy`](@ref) looks at
 function step!(ws::DGWorkspace)
     ws.n == 0 && sample_all!(Tuple(ws.monitors), ws)
     refine!(ws, ws.refinement)
+    step_unwatched!(ws)
+    sample_all!(Tuple(ws.monitors), ws)
+    return ws
+end
+
+"The step without the monitors, on the mesh as it is."
+function step_unwatched!(ws::DGWorkspace)
     dt = ws.mesh.dt
     advance!(ws, ws.steps)
     run_phase!(ws.ends, ws, EndStep(), StepInfo(ws.n, ws.t, dt))
     ws.n += 1
     ws.t = ws.n * dt
-    sample_all!(Tuple(ws.monitors), ws)
     return ws
 end
 
@@ -226,6 +232,12 @@ Step until the time reaches `tstop` (s) and return the monitor results in SI uni
 1024 steps, and at the end, the fields are checked for values that are not finite.
 """
 function solve!(ws::DGWorkspace; tstop)
+    run_to!(ws, tstop)
+    return results(ws)
+end
+
+"Step until the time reaches `tstop` (s)."
+function run_to!(ws::DGWorkspace, tstop)
     t_end = internal(ws.units, to_si(tstop, Time()), Time())
     nsteps = max(0, ceil(Int, (t_end - ws.t) / ws.mesh.dt - 1e-9))
     for s in 1:nsteps
@@ -233,7 +245,7 @@ function solve!(ws::DGWorkspace; tstop)
         (s % 1024 == 0 || s == nsteps) && check_finite(ws)
     end
     KernelAbstractions.synchronize(ws.backend)
-    return results(ws)
+    return ws
 end
 
 const DG_COMPONENTS_2D = ("Ex", "Ey", "Hz")

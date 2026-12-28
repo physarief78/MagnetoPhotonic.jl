@@ -97,8 +97,150 @@ function design_workspace(D, run, backend = BACKEND; precision = Float64Precisio
                          monitors = (; grating.monitors..., point = FieldSpectrum(; position = middle, wavelengths),
                                        plane = FluxSpectrum(; position = 0.45e-6, axis = (:x, :y, :z)[D], wavelengths)))
     settings, options = YeeFDTD(dx = D == 2 ? 25e-9 : 50e-9), (; backend, precision, units = OpticalUnits(), verbose = false)
-    run == 1 && return first(MP.watched_workspace(model, settings, options))
+    run == 1 && return first(MP.watched_workspace(model, settings, options, MP.RegionSpectra))
     seen = MP.first_run(model, settings, 25e-15, options)
     found = MP.run_spectra(seen)
-    return MP.return_workspace(seen, MP.with_numbers(found, ones(MP.count_numbers(found))), settings, 1e-6, options; reverse = true).ws
+    return MP.return_workspace(seen, MP.with_numbers(found, ones(MP.count_numbers(found))), 1e-6, options; reverse = true).ws
+end
+
+# Models of which the shapes are the parameters, with meshes that fit them at the design θ.
+
+"""
+    lit_triangle(corners; direction = (1, 0, 0), m = 0.9) -> MaxwellModel
+
+A magnet with the given `corners` (2 × 3 numbers, m) under a pulse in 2D: the light that it absorbs and scatters, and the field at a point beside it and at one inside.
+"""
+function lit_triangle(corners; direction = (1, 0, 0), m = 0.9, wavelengths = [650e-9, 750e-9])
+    scene = Scene(size = (1.6e-6, 1.4e-6)) do s
+        add!(s, Polygon(strong_gyrotropy(); points = [(corners[1, i], corners[2, i]) for i in axes(corners, 2)]))
+    end
+    wave = PlaneWave(; wavelength = 700e-9, duration = 5e-15, direction, polarization = (0, 1, 0))
+    box(d) = ((0.3e-6 + d, 0.2e-6 + d), (1.3e-6 - d, 1.1e-6 - d))
+    return MaxwellModel(scene; terms = (LinearMaxwell(), DispersivePoles(), VoigtGyrotropy(magnetization = (0.0, 0.0, m))),
+                        sources = (HuygensSurfaceSource(wave; box = box(0.1e-6)),), boundaries = (CPML(thickness = 0.2e-6),),
+                        monitors = (absorbed = FluxSpectrum(; box = box(0.2e-6), wavelengths),
+                                    far = NearToFarMonitor(; box = box(0.0), wavelengths, field_domain = :scattered, directions = [(1, 0), (0, 1), (-1, 1)]),
+                                    beside = FieldSpectrum(; position = (1.03e-6, 0.86e-6), wavelengths), inside = FieldSpectrum(; position = (0.67e-6, 0.58e-6), wavelengths)))
+end
+triangle_corners() = 1e-6 .* [0.6 0.9 0.6; 0.5 0.5 0.8]
+triangle_mesh() = rectangle_mesh(size = (1.6e-6, 1.4e-6), n = (16, 14))
+
+"Numbers of the order of 1 from all monitors of a `lit_triangle`."
+light_around(r) = log(-sum(r.absorbed.flux)) + r.far.intensity[2, 1] / r.far.intensity[1, 2] + real(r.far.E[2, 1, 1] / r.far.E[1, 2, 1]) +
+                  abs2(r.beside.E[2, 1] / r.beside.E[1, 2]) + angle(r.inside.E[2, 1] / r.inside.E[1, 1])
+
+"""
+    lit_disks(θ) -> MaxwellModel
+
+A gold disk of the radius `θ.radius` with its centre at `θ.at` in a glass disk of the radius `θ.shell`, in 2D (m).
+"""
+function lit_disks(θ; wavelengths = [650e-9, 750e-9])
+    c = (0.8e-6, 0.8e-6)
+    scene = Scene(size = 2 .* c) do s
+        add!(s, Sphere(vacuum; center = c, radius = 0.8e-6))
+        add!(s, Sphere(glass(); center = c, radius = θ.shell))
+        add!(s, Sphere(gold_drude(); center = c .+ θ.at, radius = θ.radius))
+    end
+    wave = PlaneWave(wavelength = 700e-9, duration = 5e-15, direction = (0.6, 0.8, 0.0), polarization = (0.8, -0.6, 0.0))
+    return MaxwellModel(scene; terms = (LinearMaxwell(), DispersivePoles()), sources = (HuygensSurfaceSource(wave; sphere = (c, 0.5e-6)),),
+                        monitors = (far = NearToFarMonitor(; sphere = (c, 0.6e-6), wavelengths, field_domain = :scattered, directions = [(1, 0), (0, 1)]),
+                                    inside = FieldSpectrum(; position = c .+ (0.02e-6, 0.24e-6), wavelengths)))
+end
+disk_sizes() = (radius = 0.2e-6, at = (0.0, 0.0), shell = 0.3e-6)
+disks_mesh() = disk_mesh(center = (0.8e-6, 0.8e-6), radius = 0.8e-6, rings = 8)
+light_of_disks(r) = log(r.far.intensity[1, 1]) + r.far.intensity[2, 2] / r.far.intensity[1, 2] + abs2(r.inside.E[1, 1] / r.inside.E[2, 2])
+
+"""
+    slotted_guide(θ, port) -> MaxwellModel
+
+A silicon guide with a slot of the width `θ.width` at `θ.at` (m), half of it filled with a magnet, driven at one of the ports `:left` and `:right`, in 2D.
+"""
+function slotted_guide(θ, port::Symbol)
+    ports = (left = ModePort(position = 1e-6), right = ModePort(position = 3e-6, direction = -1))
+    ends = (θ.at - θ.width / 2, θ.at + θ.width / 2)
+    scene = Scene(size = (4e-6, 2e-6)) do s
+        add!(s, Slab(silicon(); axis = :y, from = 0.8e-6, to = 1.2e-6))
+        add!(s, Box(glass(); from = (ends[1], 0.8e-6), to = (ends[2], 1.0e-6)))
+        add!(s, Box(strong_gyrotropy(); from = (ends[1], 1.0e-6), to = (ends[2], 1.2e-6)))
+    end
+    return MaxwellModel(scene; terms = (LinearMaxwell(), DispersivePoles(), VoigtGyrotropy(magnetization = (0.0, 0.0, 1.0))),
+                        sources = (ModeSource(ports[port]; wavelength = 1.55e-6, duration = 20e-15),), boundaries = (CPML(thickness = 0.4e-6),),
+                        monitors = (; S = SParameterMonitor(ports; wavelengths = [1.5e-6, 1.6e-6])))
+end
+slot_sizes() = (at = 2e-6, width = 0.4e-6)
+slotted_mesh() = rectangle_mesh(size = (4e-6, 2e-6), n = (20, 10))
+
+"How differently light passes a guide in both directions, its phase, and the light sent back."
+one_way(left, right) = log(abs2(left.S.S.right[1]) / abs2(right.S.S.left[1])) + angle(left.S.S.right[2]) + abs2(right.S.S.right[2])
+
+"""
+    tilted_rods(θ; angle = 25) -> MaxwellModel
+
+Magnetized rods of the width `θ.width` and the height `θ.height` at `θ.at` (m) in each cell on a glass plate, under a wave at an `angle` (degrees), in 2D.
+"""
+function tilted_rods(θ; angle = 25, period = 0.5e-6, wavelengths = [650e-9, 750e-9])
+    wave = PlaneWave(wavelength = 700e-9, duration = 6e-15, direction = (sind(angle), -cosd(angle), 0), polarization = (cosd(angle), sind(angle), 0))
+    scene = Scene(size = (period, 1.6e-6)) do s
+        add!(s, Slab(glass(); axis = :y, from = 0.0, to = 0.6e-6))
+        add!(s, Box(strong_gyrotropy(); from = (θ.at - θ.width / 2, 0.6e-6), to = (θ.at + θ.width / 2, 0.6e-6 + θ.height)))
+    end
+    across = (; axis = :y, wavelengths)
+    return MaxwellModel(scene; terms = (LinearMaxwell(), DispersivePoles(), VoigtGyrotropy(magnetization = (0.0, 0.0, 0.7))),
+                        sources = (HuygensSurfaceSource(wave; position = 1.2e-6, axis = :y),), boundaries = (CPML(thickness = 0.2e-6, axes = (:y,)), BlochPeriodic(wave, :x)),
+                        monitors = (back = NearToFarMonitor(; position = 1.3e-6, field_domain = :scattered, across...), through = FluxSpectrum(; position = 0.4e-6, across...),
+                                    beside = FieldSpectrum(; position = (0.07e-6, 0.64e-6), wavelengths)))
+end
+rods_mesh() = rectangle_mesh(size = (0.5e-6, 1.6e-6), n = (5, 16))
+light_of_rods(r) = log(abs(r.through.flux[1])) + sum(abs2, r.back.forward.E[:, 1, 2]) / sum(abs2, r.back.forward.E[:, 1, 1]) + abs2(r.beside.E[1, 1] / r.beside.E[2, 2])
+
+"A dipole in 3D, for the models with shapes as parameters."
+shape_dipole(position) = PointDipole(; position, polarization = :x, wavelength = 700e-9, duration = 5e-15, moment = 1e-29)
+
+"""
+    prism_on_plate(θ) -> MaxwellModel
+
+A magnetized prism with three corners at `θ.x`, `θ.y` and its top at `θ.top` (m) on a glass plate in 3D, with a dipole beside it.
+"""
+function prism_on_plate(θ)
+    scene = Scene(size = (1.2e-6, 1.2e-6, 1.1e-6)) do s
+        add!(s, Slab(glass(); axis = :z, from = 0.0, to = 0.4e-6))
+        add!(s, Polygon(strong_gyrotropy(); points = [(θ.x[i], θ.y[i]) for i in 1:3], axis = :z, from = 0.4e-6, to = θ.top))
+    end
+    return MaxwellModel(scene; terms = (LinearMaxwell(), DispersivePoles(), VoigtGyrotropy(magnetization = (0.3, -0.4, 0.7))),
+                        sources = (shape_dipole((0.93e-6, 0.96e-6, 0.93e-6)),),
+                        monitors = (; beside = FieldSpectrum(position = (0.29e-6, 0.97e-6, 0.97e-6), wavelengths = [650e-9, 750e-9])))
+end
+prism_sizes() = (x = 1e-6 .* [0.4, 0.8, 0.8], y = 1e-6 .* [0.4, 0.4, 0.8], top = 0.55e-6)
+prism_mesh() = drawn_mesh(rectangle_mesh(size = (1.2e-6, 1.2e-6), n = (6, 6)), 1e-6 .* [0.0, 0.2, 0.4, 0.55, 0.8, 1.1])
+
+"""
+    lit_ball(θ; alpha = 0) -> MaxwellModel
+
+A magnetized ball of the radius `θ.radius`, shifted by `θ.shift` along z (m), beside a dipole in a spherical absorbing layer, with the light that it sends out.
+"""
+function lit_ball(θ; alpha = 0.0, wavelengths = [650e-9, 750e-9])
+    c = (0.9e-6, 0.9e-6, 0.9e-6)
+    scene = Scene(size = 2 .* c) do s
+        add!(s, Sphere(vacuum; center = c, radius = 0.8e-6))
+        add!(s, Sphere(strong_gyrotropy(); center = c .+ (0.0, 0.0, θ.shift), radius = θ.radius))
+    end
+    return MaxwellModel(scene; terms = (LinearMaxwell(), DispersivePoles(), VoigtGyrotropy(magnetization = (0.3, -0.4, 0.8))),
+                        sources = (shape_dipole(c .+ (0.05e-6, 0.02e-6, 0.45e-6)),),
+                        boundaries = (SphericalPML(; center = c, inner_radius = 0.55e-6, outer_radius = 0.8e-6, reflection = 1e-2, alpha),),
+                        monitors = (; far = NearToFarMonitor(; sphere = (c, 0.55e-6), wavelengths, directions = [(0.6, 0.0, 0.8), (0.0, -1.0, 0.0)])))
+end
+ball_sizes() = (radius = 0.2e-6, shift = 0.0)
+lit_ball_mesh() = ball_mesh_3d(center = (0.9e-6, 0.9e-6, 0.9e-6), radii = (0.2e-6, 0.36e-6, 0.55e-6, 0.8e-6), subdiv = 1)
+light_of_ball(r) = log(sum(r.far.flux)) + r.far.intensity[1, 1] / r.far.intensity[2, 2] + real(r.far.E[2, 1, 2] / r.far.E[1, 2, 2])
+
+"""
+    returning_light(model, mesh; degree = 2, backend) -> workspace
+
+The second run of a gradient by shapes for a `model` of the shape tests, with the light sent back from all its monitors.
+"""
+function returning_light(model, mesh; degree = 2, backend = BACKEND)
+    options, settings = (; backend, precision = Float64Precision(), units = OpticalUnits(), verbose = false), NodalDGTD(; mesh, degree)
+    run = MP.moving_run(model, settings, [1, 2], 1:6, 5e-15, options)
+    found = MP.run_spectra(run)
+    return MP.return_workspace(run, MP.with_numbers(found, ones(MP.count_numbers(found))), 1e-6, options; reverse = true).ws
 end

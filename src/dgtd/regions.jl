@@ -128,16 +128,7 @@ function locate(m::AbstractDGMesh{D}, r) where {D}
             end
             inside || continue
         end
-        ξ = reference_centre(ref)
-        φ = nodal_basis(ref, ξ)
-        for _ in 1:20
-            F = [dot(φ, @view(x[a][:, k])) - r[a] for a in 1:D]
-            step = [dot(φ, Dξ * @view(x[a][:, k])) for a in 1:D, Dξ in derivatives(ref)] \ F
-            ξ -= step
-            maximum(abs, ξ) < 10 || break                       # far outside this element
-            φ = nodal_basis(ref, ξ)
-            maximum(abs, step) < 1e-13 && break
-        end
+        ξ, φ = element_basis(m, k, r)
         in_reference(ref, ξ, 1e-10) || continue
         # A failed Newton iteration can end inside the reference simplex.
         residual = 0.0
@@ -147,6 +138,22 @@ function locate(m::AbstractDGMesh{D}, r) where {D}
         residual ≤ tol && return k, φ
     end
     return nothing
+end
+
+"The place ξ of the point r (internal units) in the reference element of element k, and the values of the nodal basis there."
+function element_basis(m::AbstractDGMesh{D}, k, r) where {D}
+    x, ref = coordinates(m), m.ref
+    ξ = reference_centre(ref)
+    φ = nodal_basis(ref, ξ)
+    for _ in 1:20
+        F = [dot(φ, @view(x[a][:, k])) - r[a] for a in 1:D]
+        step = [dot(φ, Dξ * @view(x[a][:, k])) for a in 1:D, Dξ in derivatives(ref)] \ F
+        ξ -= step
+        maximum(abs, ξ) < 10 || break                           # far outside this element
+        φ = nodal_basis(ref, ξ)
+        maximum(abs, step) < 1e-13 && break
+    end
+    return ξ, φ
 end
 
 "Whether the point r (m) of a DG model lies in an absorbing layer."

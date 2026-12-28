@@ -296,8 +296,8 @@ struct DGMesh <: AbstractDGMesh{2}
     bloch::Union{Nothing,BlochHalo}
 end
 
-"The same mesh with other values of the named fields."
-remade(m::M; changes...) where {M<:AbstractDGMesh} = M((get(changes, f, getfield(m, f)) for f in fieldnames(M))...)
+"The same mesh, or state of a term, with other values of the named fields."
+remade(m::M; changes...) where {M} = M((get(changes, f, getfield(m, f)) for f in fieldnames(M))...)
 
 "The same mesh with the measured limit `dt_limit` and the time step `dt` set."
 with_time_step(m::AbstractDGMesh, dt_limit, dt) = remade(m; dt_limit = Float64(dt_limit), dt = Float64(dt))

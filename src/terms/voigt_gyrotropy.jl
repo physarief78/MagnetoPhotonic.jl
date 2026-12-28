@@ -353,14 +353,16 @@ end
     end
 end
 
-function apply_term!(s::VoigtGyrotropyYeeState, ws, ::EStep, info)
-    rows = length(s.entry)
+apply_term!(s::VoigtGyrotropyYeeState, ws, ::EStep, info) = turn_currents!(s, pole_currents(ws), s.rate)
+
+"Turn the currents J, poles × entries, by the angles `rate`, poles × media."
+function turn_currents!(s::VoigtGyrotropyYeeState, J, rate)
+    rows, T = length(s.entry), eltype(rate)
     rows == 0 && return nothing
-    J, T = pole_currents(ws), eltype(s.rate)
-    s.first_turn!(s.y[1], J, s.entry, s.medium, s.first, s.partner, s.value, s.rate; ndrange = rows)
+    s.first_turn!(s.y[1], J, s.entry, s.medium, s.first, s.partner, s.value, rate; ndrange = rows)
     for n in 2:s.nterms
         old, new = isodd(n) ? (s.y[2], s.y[1]) : (s.y[1], s.y[2])
-        s.next_turn!(new, J, old, s.entry, s.medium, s.first, s.partner, s.value, s.rate, T(n), n == s.nterms; ndrange = rows)
+        s.next_turn!(new, J, old, s.entry, s.medium, s.first, s.partner, s.value, rate, T(n), n == s.nterms; ndrange = rows)
     end
     return nothing
 end

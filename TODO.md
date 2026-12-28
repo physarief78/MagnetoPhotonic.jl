@@ -124,8 +124,25 @@ and `test/dg_safety.jl` for the package regressions.
 - [ ] Magneto-optic media in the `DesignRegion` itself. The derivative then needs the spectra of the currents of their poles as well, in both runs, and entries in the
   tables of `VoigtGyrotropy` where the density is zero.
 - [ ] Derivatives by the magnetization, for example of the pattern of a magnetized film.
-- [ ] Shapes on DG meshes (stop 6.2). A step on a mesh is reciprocal to rounding with curved elements, poles, magnets and periodic cells. Absorbing layers keep that to 1e-5 in 2D
-  and to 4e-4 in a coarse `SphericalPML`, because their stretching varies inside the elements, and a `SheetFilmGSTC` to 1e-4. Exact derivatives need the transposed step there.
+- [x] Shapes on DG meshes: stop 6.2.
+
+# Stop 6.2 follow-up — gradients by shapes
+
+- [ ] The thickness of a film as a parameter, for `SheetFilmGSTC` and `VolumetricFilm`, and surfaces that move at a film.
+- [ ] The step of a `SheetFilmGSTC` is reciprocal to 1e-4 only, and so are gradients with such a film in the scene. The reason is not known yet.
+- [ ] Derivatives by ε∞ and the poles of a medium in the same run, by the angle and the wavelength of a wave.
+- [ ] Local time steps in the second run. `SpectralCurrents` would need the integrals of its pulses over the steps of each element. The first run can use `ADER_LTS` today, and the
+  gradient is then right to about 1e-4.
+- [ ] A magnetization that varies inside a magnet that moves.
+
+# Stop 6.2 follow-up — gradients of runs that change a magnet
+
+- [ ] `DynamicLLG`. The cells of a ferromagnet act on each other, so the way back needs the transposed stages of its Runge–Kutta step, with the second derivatives of the energies.
+- [ ] Shapes, densities of a `DesignRegion` and the constants of media as parameters of such a run.
+- [ ] Monitors of the light in the objective. Today a probe needs a run of its own, with the magnet as a `MagneticState` that stands still.
+- [ ] A `CriticalPoint` in the medium of the magnet itself. Beside the magnet it works.
+- [ ] `ADER_LTS`, `RefinementPolicy` and `SheetFilmGSTC`.
+- [ ] The Curie temperature and the rule that switches GdFeCo as parameters.
 
 # Speed — after the release of 1.0
 
@@ -149,5 +166,17 @@ Ideas that wait until the features are complete. Try each at most three times.
 - [ ] The set-up of a scene with a large `DesignRegion`: with a million densities and eight million sites the grid takes 13 s and the derivatives of the mixtures 9 s, on one
   thread. The second run could keep the grid of the first one, and a search the parts of the scene that stay the same.
 - [ ] Runs that stop when the light has left the scene. `tstop` is fixed now, for the light sent back too.
+- [ ] The absorbing layers of the second run on a mesh multiply by the mass matrix of each element and by its inverse. Where most elements lie in a layer, as in small 2D scenes, a step
+  takes twice as long as in the first run. For straight elements both matrices are the same, and a layer that is constant in each element needs neither.
+- [ ] `design_gradient` with several models makes the mesh, its motion and its rates for each of them, also where the scenes are the same.
+- [ ] For each parameter of the shapes `design_gradient` sets up the whole mesh twice, a little step to both sides: 0.5 s on a processor with 28,600 tetrahedra. With many
+  parameters, such as the corners of a long wall, only the elements that move should be set up.
+- [ ] The derivatives of an objective by the state of a magnet take one evaluation for every dozen numbers that it uses: 0.1 s for the mean m of 1,800 cells and 39 s for that of
+  40,000. A number type that records the calculation would need one evaluation for all.
+- [ ] The magnet's way back on graphics cards that are slow in Float64. With one derivative at a time in fourteen work items a cell takes 1.3 µs for a step on an RTX 3050. With all at
+  once it takes 1.8 µs on a processor with six cores. The derivatives of a step written out by hand would need far fewer operations. Each constant of the magnet takes the steps again by
+  itself. All in one launch would share the values.
+- [ ] Memory while the light goes back: the fields of the run itself could wait on the host.
+- [ ] A thin `SphericalPML` makes a generated mesh large: 102,000 tetrahedra with a layer of 0.2 µm, 20,000 with 0.6 µm around the same two gold spheres. The mesher could say so.
 - [ ] The series of curved elements on a processor. The same functions compiled by Julia, on its own threads, take two thirds of the time that they take through
   KernelAbstractions (PoCL).

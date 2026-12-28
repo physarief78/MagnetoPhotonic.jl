@@ -139,7 +139,7 @@ function guided_modes(s::PortSection, ω, direction; count, near = nothing, leas
     wanted = min(count + 1, limit)                                # the next one may belong to a pair with the last
     while true
         modes, duals = solutions(wanted)
-        found = min(length(modes), length(duals)) > (wanted < limit ? count : 0) ? paired(s, modes, duals) : GuidedMode[]
+        found = min(length(modes), length(duals)) > (wanted < limit ? count : 0) ? paired(s, modes, duals, count) : GuidedMode[]
         if wanted == limit || length(found) ≥ count
             guided = filter(m -> carries_power(s, m, ω), first(found, count))
             length(guided) ≥ least || throw(ArgumentError(
@@ -151,16 +151,17 @@ function guided_modes(s::PortSection, ω, direction; count, near = nothing, leas
 end
 
 """
-    paired(s, modes, duals) -> Vector{GuidedMode}
+    paired(s, modes, duals, count) -> Vector{GuidedMode}
 
-Give each mode the dual that sees only it. Degenerate modes are first combined so that each
-has its electric field along one axis as far as possible, the first across axis first.
+Give each of the first `count` modes the dual that sees only it, among them and the partners of the
+last one. Degenerate modes are first combined so that each has its electric field along one axis as
+far as possible, the first across axis first.
 
 Modes count as degenerate if the mesh cannot tell them apart. The energy of ∇ · H, over that of
 ω²|H|², is zero in an exact mode and falls with the error of the mesh: in round and square
 guides it was 4 to 40 times the fraction by which the mesh split β of the two polarizations.
 """
-function paired(s::PortSection, modes, duals)
+function paired(s::PortSection, modes, duals, count)
     found = 1:min(length(modes), length(duals))
     table(; pairs...) = [reaction(s, modes[j], duals[i]; pairs...) for i in found, j in found]
     N = table()
@@ -170,7 +171,7 @@ function paired(s::PortSection, modes, duals)
     n = something(findlast(regular, found))
     V = Matrix{ComplexF64}(I, n, n)
     i = 1
-    while i ≤ n
+    while i ≤ min(n, count)
         j = i
         while j < n && degenerate(modes[i], modes[j+1])
             j += 1
@@ -183,11 +184,14 @@ function paired(s::PortSection, modes, duals)
         end
         i = j + 1
     end
-    W, V⁻¹ = inv(N[1:n, 1:n] * V), inv(V)
-    β(j) = sum(V⁻¹[j, k] * modes[k][1] * V[k, j] for k in 1:n)
-    combine(list, part, c) = sum(c[k] .* list[k][part] for k in 1:n)
+    # The next solutions are of no use here. On a mesh the duals would see a little of them, and which of two equally distant ones comes first is chance.
+    used = 1:min(n, i - 1)
+    V = V[used, used]
+    W, V⁻¹ = inv(N[used, used] * V), inv(V)
+    β(j) = sum(V⁻¹[j, k] * modes[k][1] * V[k, j] for k in used)
+    combine(list, part, c) = sum(c[k] .* list[k][part] for k in used)
     return [GuidedMode(β(j), combine(modes, 2, V[:, j]), combine(modes, 3, V[:, j]), combine(duals, 2, W[j, :]), combine(duals, 3, W[j, :]))
-            for j in 1:n]
+            for j in used]
 end
 
 "Whether a mode carries power, against the most that fields of its size could carry."

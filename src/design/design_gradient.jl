@@ -14,13 +14,14 @@
 # the numbers which the simulation returns. In the layers of a CPML the matrix is symmetric for fields that are stretched
 # like the coordinates. This changes nothing outside the layers, where all monitors, sources and regions lie.
 
-"The derivatives a of an objective by the spectra at the sites of E and H: for each site a value for each frequency."
+"The derivatives a of an objective by the spectra at the sites of E and H of a Yee grid: for each site a value for each frequency."
 struct SpectrumSlopes
     ω::Vector{Float64}
     E::Dict{Int,Vector{ComplexF64}}
     H::Dict{Int,Vector{ComplexF64}}
 end
-SpectrumSlopes(ω) = SpectrumSlopes(ω, Dict{Int,Vector{ComplexF64}}(), Dict{Int,Vector{ComplexF64}}())
+field_slopes(::YeeGrid, ω) = SpectrumSlopes(ω, Dict{Int,Vector{ComplexF64}}(), Dict{Int,Vector{ComplexF64}}())
+has_slopes(d::SpectrumSlopes, w) = any(a -> !iszero(a[w]), values(d.E)) || any(a -> !iszero(a[w]), values(d.H))
 
 function add_slope!(d::SpectrumSlopes, field, site, ω, a)
     iszero(a) && return nothing
@@ -93,12 +94,16 @@ function add_slopes!(d::SpectrumSlopes, m::FluxSpectrumState, run, s)
     return nothing
 end
 
-# The radiation integrals: with a the derivatives by E of a wave along n̂, those by N are Z(a − n̂ n̂·a) and those by L are n̂ × a.
-function add_slopes!(d::SpectrumSlopes, m::NearToFarState, run, s)
-    add_slopes!(d, m.near, run, s)
+"""
+    radiation_slopes(m, run, s) -> [[(K, by_N, by_L), …], …]
+
+For each frequency the far waves on which an objective depends: their wavevectors K, and its derivatives by the radiation integrals N(K) and L(K). With a those by E
+of a wave along n̂, they are Z(a − n̂ n̂·a) and n̂ × a.
+"""
+function radiation_slopes(m::NearToFarState, run, s)
     waves = far_waves(m, run.model, run.units)
     by_far = map((s, side) -> reshape(s, 3, size(side)...), s[keys(waves)], waves)
-    for (w, ω) in enumerate(monitor_frequencies(m.near))
+    return map(enumerate(monitor_frequencies(m.near))) do (w, ω)
         by_wave = NTuple{3,NTuple{3,ComplexF64}}[]
         for (side, a) in zip(waves, by_far), i in axes(side, 1)
             n̂, factor = side[i, w].d, side[i, w].factor
@@ -106,6 +111,13 @@ function add_slopes!(d::SpectrumSlopes, m::NearToFarState, run, s)
             a′ = factor .* conj.((a[1, i, w], a[2, i, w], a[3, i, w]))
             push!(by_wave, (m.index * ω .* n̂, (a′ .- dot3(n̂, a′) .* n̂) ./ m.index, cross3(n̂, a′)))
         end
+        by_wave
+    end
+end
+
+function add_slopes!(d::SpectrumSlopes, m::NearToFarState, run, s)
+    add_slopes!(d, m.near, run, s)
+    for (ω, by_wave) in zip(monitor_frequencies(m.near), radiation_slopes(m, run, s))
         isempty(by_wave) && continue
         for p in m.near.planes
             plane_points(p) do u, v, e, h, area
@@ -145,16 +157,18 @@ end
 # ---------------------------------------------------------------------------------------
 # The objective. It sees the results of the monitors with dual numbers in the entries above.
 
-"In the place of the result of a monitor that `design_gradient` cannot differentiate by."
+const LIGHT_MONITORS = "a FluxSpectrum, a FieldSpectrum, an SParameterMonitor or a NearToFarMonitor"
+
+"In the place of the result of a monitor that `design_gradient` cannot differentiate by; `others` are those that it can."
 struct NoGradient
     name::Symbol
     monitor::Symbol
+    others::String
 end
 Base.getproperty(x::NoGradient, ::Symbol) = no_gradient(x)
 Base.getindex(x::NoGradient, i...) = no_gradient(x)
 no_gradient(x::NoGradient) = throw(ArgumentError(
-    "the objective uses the $(getfield(x, :monitor)) :$(getfield(x, :name)), which design_gradient cannot differentiate by. " *
-    "It can use a FluxSpectrum, a FieldSpectrum, an SParameterMonitor or a NearToFarMonitor"))
+    "the objective uses the $(getfield(x, :monitor)) :$(getfield(x, :name)), which design_gradient cannot differentiate by. It can use $(getfield(x, :others))"))
 
 "How many real numbers the arrays in x hold."
 count_numbers(x::AbstractArray{<:Real}) = length(x)
@@ -185,7 +199,7 @@ monitor_name(k) = k isa Symbol ? k : Symbol(k)
 function results_with(run, new)
     replaced = map(keys(run.monitors)) do k
         name = monitor_name(k)
-        haskey(new, name) ? with_spectra(run.monitors[k], run.results[k], new[name], run) : NoGradient(name, nameof(typeof(run.model.monitors[k])))
+        haskey(new, name) ? with_spectra(run.monitors[k], run.results[k], new[name], run) : NoGradient(name, nameof(typeof(run.model.monitors[k])), get(run, :others, LIGHT_MONITORS))
     end
     return run.results isa NamedTuple ? NamedTuple{keys(run.results)}(replaced) : replaced
 end
@@ -222,7 +236,8 @@ the first run and **λ** that of the second,
 by Lorentz reciprocity, ``\mathbf ε(\mathbf m)^\mathsf{T} = \mathbf ε(-\mathbf m)``. Without the reversal the gradient of a one-way device is wrong. The formula is
 applied to the equations of the grid, so the gradient is that of the numbers which the run returns. Three things limit its accuracy: the light that is
 left at `tstop`; the `tolerance` for the spectra of the light sent back; and rounding, with [`MixedPrecision`](@ref) about 10⁻⁴. `unsettled` tells how much
-the gradient still changed during the last tenth of the runs, relative to its size. Above 1 % a warning asks for a longer `tstop`. Light that travels
+the gradient still changed during the last tenth of the runs, relative to its size. It is `Inf` if a nonzero gradient falls to zero.
+Above 1 % a warning asks for a longer `tstop`. Light that travels
 along a periodic cell hardly leaves at all, and a single point sends it back that way. So take diffraction orders as the aim in such a cell, or give the scene layers on all sides.
 
 The magnetization must not change during the run, and the media in the region must not be magneto-optic themselves: magnets may lie
@@ -241,29 +256,91 @@ end
 design_gradient(f, models::Tuple{Vararg{MaxwellModel}}, ::NodalDGTD; kwargs...) =
     throw(ArgumentError("a DesignRegion is a pattern on a Yee grid: use design_gradient with YeeFDTD"))
 
-"The work of [`design_gradient`](@ref). Without `reverse` the second runs keep m and k as they are, which is wrong for one-way devices."
+function check_design_time(tstop)
+    t = to_si(tstop, Time())
+    0 < t < Inf || throw(ArgumentError("design_gradient needs a tstop later than 0 and finite"))
+end
+
+function check_spectral_options(tstop, tolerance)
+    check_design_time(tstop)
+    0 ≤ tolerance < Inf || throw(ArgumentError("the tolerance of design_gradient must be finite and nonnegative"))
+end
+
+"The work of [`design_gradient`](@ref) for a pattern. Without `reverse` the second runs keep m and k as they are, which is wrong for one-way devices."
 function gradient_by_two_runs(f, models, settings; tstop, tolerance, options, reverse = true)
     isempty(models) && throw(ArgumentError("design_gradient needs a model"))
+    check_spectral_options(tstop, tolerance)
     regions = map(m -> design_regions(m.scene), models)
     all(r -> length(r) == length(regions[1]) && all(((a, b),) -> a.fraction == b.fraction && a.density == b.density, zip(r, regions[1])), regions) ||
         throw(ArgumentError("the models of design_gradient hold different designs: give them the same DesignRegions"))
     runs = map(m -> first_run(m, settings, tstop, options), models)
+    value, slopes = objective_slopes(f, runs)
+    parts = map((run, s) -> fraction_slopes(run, second_run(run, s, tolerance, options; reverse)), runs, slopes)
+    gradient, before = ([density_slopes(r, sum(p[k][i] for p in parts)) for (i, r) in enumerate(regions[1])] for k in (:at_end, :before))
+    return (; value, gradient = length(gradient) == 1 ? only(gradient) : gradient, unsettled = unsettled_part(gradient, before), results = map(r -> r.results, runs))
+end
 
+"The value of the objective f for the results of some runs, and its derivatives by the spectra of each run, under the names of their monitors."
+function objective_slopes(f, runs)
     parts = NamedTuple{ntuple(i -> Symbol(i), length(runs))}(map(run_spectra, runs))
-    objective(v) = f(map(results_with, runs, values(with_numbers(parts, v)))...)
-    v = numbers(parts)
-    value = objective(v)
+    objective(parts) = f(map(results_with, runs, values(parts))...)
+    value = objective(parts)
     value isa Real || throw(ArgumentError("the objective of design_gradient must return a real number; got $(typeof(value))"))
-    slopes = ForwardDiff.gradient(objective, v)
+    isfinite(value) || throw(ArgumentError("the objective of design_gradient must be finite, got $value"))
+    used = count_numbers(parts) > 300 ? used_arrays(objective, parts) : parts
+    slopes = ForwardDiff.gradient(v -> objective(with_arrays(parts, with_numbers(used, v))), numbers(used))
     all(isfinite, slopes) || throw(ArgumentError("the objective has no finite derivatives by the results of the monitors at this design"))
+    return value, values(with_arrays(with_numbers(parts, zeros(count_numbers(parts))), with_numbers(used, slopes)))
+end
 
-    back = map((run, s) -> second_run(run, s, settings, tolerance, options; reverse), runs, values(with_numbers(parts, slopes)))
-    gradient, before = ([density_slopes(r, sum(b[k][i] for b in back)) for (i, r) in enumerate(regions[1])] for k in (:at_end, :before))
-    size_ = sqrt(sum(g -> sum(abs2, g), gradient))
-    unsettled = iszero(size_) ? 0.0 : sqrt(sum(((g, b),) -> sum(abs2, g .- b), zip(gradient, before))) / size_
-    unsettled > 0.01 && @warn "There is light left at tstop: the design gradient still changed by $(round(100unsettled; sigdigits = 2)) % during the last tenth " *
+"""
+Find which arrays the objective uses before differentiating every entry of a large result.
+One ordinary directional derivative per array can vanish by cancellation even when the
+individual derivatives are nonzero. Mark only that array's tangent with NaN so a sum or
+difference cannot cancel the marker. The primal values are unchanged. This pass may keep
+extra arrays, and the actual gradient is always computed afresh with ordinary seeds.
+"""
+function used_arrays(objective, parts)
+    v, lengths = numbers(parts), array_lengths(parts)
+    array = [a for a in eachindex(lengths) for _ in 1:lengths[a]]
+    marked(s) = with_numbers(parts, [mark_tangent(v[i], s[array[i]]) for i in eachindex(v)])
+    hits = ForwardDiff.gradient(s -> objective(marked(s)), zeros(length(lengths)))
+    return something(picked(parts, with_numbers(parts, hits[array])), (;))
+end
+
+function mark_tangent(x, seed::ForwardDiff.Dual{Tag,V,N}) where {Tag,V,N}
+    markers = ntuple(i -> iszero(ForwardDiff.partials(seed)[i]) ? 0.0 : NaN, Val(N))
+    return ForwardDiff.Dual{Tag}(x, markers)
+end
+
+array_lengths(x::AbstractArray) = [count_numbers(x)]
+array_lengths(x::NamedTuple) = reduce(vcat, map(array_lengths, values(x)); init = Int[])
+
+"The arrays in x for which those in the same places of `hits` hold more than zeros, or nothing."
+picked(x::AbstractArray, hits) = all(iszero, hits) ? nothing : x
+function picked(x::NamedTuple, hits)
+    found = filter(p -> last(p) !== nothing, [name => picked(x[name], hits[name]) for name in keys(x)])
+    return isempty(found) ? nothing : NamedTuple(found)
+end
+
+"The structure x with the arrays that `new` holds in the same places."
+with_arrays(x::AbstractArray, new) = new
+with_arrays(x::NamedTuple, new) = merge(x, NamedTuple{keys(new)}(map(name -> with_arrays(x[name], new[name]), keys(new))))
+
+"How much a gradient changed during the last tenth of the runs, relative to its size, with a warning if that is more than 1 %."
+function unsettled_part(gradient, before)
+    size_ = norm(map(norm, gradient))
+    change = norm([norm(g .- b) for (g, b) in zip(gradient, before)])
+    isfinite(size_) && isfinite(change) || throw(ArgumentError("design_gradient produced a nonfinite gradient"))
+    if iszero(size_)
+        iszero(change) && return 0.0
+        @warn "The design gradient fell to zero during the last tenth of the runs. Make tstop longer to check convergence."
+        return Inf
+    end
+    part = change / size_
+    part > 0.01 && @warn "There is light left at tstop: the design gradient still changed by $(round(100part; sigdigits = 2)) % during the last tenth " *
         "of the runs. Make tstop longer."
-    return (; value, gradient = length(gradient) == 1 ? only(gradient) : gradient, unsettled, results = map(r -> r.results, runs))
+    return part
 end
 
 "The wavelengths (m) of the spectra that `design_gradient` can use."
@@ -271,39 +348,63 @@ design_wavelengths(m) = Float64[]
 design_wavelengths(m::Union{FluxSpectrum,FieldSpectrum,SParameterMonitor}) = m.wavelengths
 design_wavelengths(m::NearToFarMonitor) = m.near.wavelengths
 
-"The workspace of a model that also watches the light in the design regions, at the frequencies ω of the monitors."
-function watched_workspace(model, settings, options)
+"""
+The workspace of a model with one more monitor, `watch(ω)`, for the light that the gradient needs at the frequencies ω of the others. Checks whether
+the second run can take all terms.
+"""
+function watched_workspace(model, settings, options, watch)
     foreach(reversed_term, (model.terms..., model.boundaries...))
     ω = sort!(unique(2π / internal(options.units, λ, Length()) for m in model.monitors for λ in design_wavelengths(m)))
-    isempty(design_regions(model.scene)) && throw(ArgumentError("design_gradient needs a DesignRegion in the scene"))
     isempty(ω) && throw(ArgumentError("design_gradient needs a FluxSpectrum, a FieldSpectrum, an SParameterMonitor or a NearToFarMonitor in the model"))
-    watched = model.monitors isa NamedTuple ? merge(model.monitors, (; design_region = RegionSpectra(ω))) : (model.monitors..., RegionSpectra(ω))
+    for m in model.monitors
+        m isa FluxSpectrum && m.include_layers && throw(ArgumentError("design_gradient does not take a FluxSpectrum with include_layers = true"))
+    end
+    # Keep the user's monitor names, including a possible monitor named design_light.
+    if model.monitors isa NamedTuple
+        name = :design_light
+        while haskey(model.monitors, name)
+            name = Symbol(name, "_")
+        end
+        watched = merge(model.monitors, NamedTuple{(name,)}((watch(ω),)))
+    else
+        watched = (model.monitors..., watch(ω))
+    end
     return discretize(MaxwellModel(model.scene, model.terms, model.sources, model.boundaries, watched), settings; options...), ω
 end
 
-"The run of the model itself. What it returns leaves out the fields, so that a graphics card can hold those of the second run."
-function first_run(model, settings, tstop, options)
-    ws, ω = watched_workspace(model, settings, options)
-    mixture = DesignMixture(ws.model.scene, ws.grid, ws.raster; plane = settings.subpixel isa AnisotropicSubpixel)
-    check_design(ws, mixture)
-    E = region_light!(ws, tstop)
+"""
+Run a [`watched_workspace`](@ref). What it returns leaves out the fields, so that a graphics card can hold those of the second run. The `light` is what
+the last monitor saw, at the end and before the last tenth of the time.
+"""
+function watched_run!(ws, model, settings, tstop, ω, watch)
+    light = watched_light!(ws, tstop)
     own = model.monitors isa NamedTuple ? NamedTuple{keys(model.monitors)} : x -> x[1:end-1]
     monitors = own(ws.monitors)
-    return (; model, scene = ws.model.scene, mixture, tstop, ω, ws.grid, ws.raster, ws.units, monitors, results = map(m -> result(m, ws), monitors), E)
+    return (; model, settings, tstop, ω, watch, grid = grid_of(ws), ws.units, monitors, results = map(m -> result(m, ws), monitors), light)
 end
+grid_of(ws::YeeWorkspace) = ws.grid
+grid_of(ws::DGWorkspace) = ws.mesh
 
-"The spectra of E in the design regions at the end of a run, and those before its last tenth. The last monitor takes them."
-function region_light!(ws, tstop)
-    spectra() = result(last(values(ws.monitors)), ws).E
+function watched_light!(ws, tstop)
+    spectra() = result(last(values(ws.monitors)), ws)
     run_to!(ws, 0.9 * to_si(tstop, Time()))
     before = spectra()
     run_to!(ws, tstop)
     return (; at_end = spectra(), before)
 end
 
+"The run of a model with a pattern."
+function first_run(model, settings, tstop, options)
+    isempty(design_regions(model.scene)) && throw(ArgumentError("design_gradient needs a DesignRegion in the scene"))
+    ws, ω = watched_workspace(model, settings, options, RegionSpectra)
+    mixture = DesignMixture(ws.model.scene, ws.grid, ws.raster; plane = settings.subpixel isa AnisotropicSubpixel)
+    check_design(ws, mixture)
+    return (; watched_run!(ws, model, settings, tstop, ω, RegionSpectra)..., scene = ws.model.scene, mixture, ws.raster)
+end
+
 "A term or boundary of the first run as the second one needs it: with the magnetization −m and the wavevector −k."
 reversed_term(t) = throw(ArgumentError("design_gradient does not take a $(nameof(typeof(t))): it needs a scene that stays the same during the run"))
-reversed_term(t::Union{LinearMaxwell,CPML,Periodic,MurBoundary}) = t
+reversed_term(t::Union{LinearMaxwell,CPML,SphericalPML,Periodic,MurBoundary}) = t
 reversed_term(b::BlochPeriodic) = BlochPeriodic(b.axes, -b.wavevector)
 reversed_term(t::DispersivePoles) = t.damping_scale === nothing ? t :
     throw(ArgumentError("design_gradient does not take a damping_scale: it needs a scene that stays the same during the run"))
@@ -332,9 +433,6 @@ function check_design(ws::YeeWorkspace{N}, mixture) where {N}
         is_gyrotropic(m) && throw(ArgumentError(
             "the density of the DesignRegion changes how much there is of the magneto-optic medium $(m.name): design_gradient takes such media beside the region only"))
     end
-    for m in model.monitors
-        m isa FluxSpectrum && m.include_layers && throw(ArgumentError("design_gradient does not take a FluxSpectrum with include_layers = true"))
-    end
     for port in model_ports(model)
         a = port.axis
         node = nearest_node(grid.axes[a], port.position)
@@ -356,34 +454,39 @@ function pulse_end(p, units)
 end
 
 """
-    second_run(run, slopes, settings, tolerance, options; reverse) -> (; at_end, before)
+    second_run(run, slopes, tolerance, options; reverse) -> (; used, light)
 
-The derivatives of an objective by the `fraction` of each design region, from its derivatives `slopes` by the spectra that a run gave: with all the light of
-both runs, and with that `before` their last tenth.
+The light that goes back from the monitors into the scene of a run, for the derivatives `slopes` of an objective by the spectra that the run gave. `light` is
+what the run watched, with the numbers `used` of the frequencies that take part. The result is `nothing` if all slopes are zero.
 """
-function second_run(run, slopes, settings, tolerance, options; reverse)
-    back = return_workspace(run, slopes, settings, tolerance, options; reverse)
+function second_run(run, slopes, tolerance, options; reverse)
+    back = return_workspace(run, slopes, tolerance, options; reverse)
+    back === nothing && return nothing
+    return (; back.used, light = map(λ -> back.scale .* λ, watched_light!(back.ws, back.tstop)))
+end
+
+"The derivatives of an objective by the `fraction` of each design region: with all the light of both runs, and with that `before` their last tenth."
+function fraction_slopes(run, back)
     if back === nothing
         none = [zero(r.fraction) for r in design_regions(run.scene)]
         return (; at_end = none, before = none)
     end
-    λ = region_light!(back.ws, back.tstop)
-    return map((E, λ) -> region_slopes(run, run.ω[back.used], E[back.used, :], back.scale .* λ), run.E, λ)
+    return map((E, λ) -> region_slopes(run, run.ω[back.used], E[back.used, :], λ), run.light, back.light)
 end
 
 """
-    return_workspace(run, slopes, settings, tolerance, options; reverse) -> (; ws, used, scale, tstop)
+    return_workspace(run, slopes, tolerance, options; reverse) -> (; ws, used, scale, tstop)
 
-The workspace of the second run, which sends light back into the scene of a run, with the `used` ones of its frequencies. The spectra that it finds times `scale` are
+The workspace of the second run, with the `used` ones of the frequencies of the first. The spectra that it finds times `scale` are
 those of the light that belongs to the `slopes`. The result is `nothing` if they are all zero.
 """
-function return_workspace(run, slopes, settings, tolerance, options; reverse)
+function return_workspace(run, slopes, tolerance, options; reverse)
     (; grid, units, model) = run
-    d = SpectrumSlopes(run.ω)
+    d = field_slopes(grid, run.ω)
     for k in keys(run.monitors)
         haskey(slopes, monitor_name(k)) && add_slopes!(d, run.monitors[k], run, slopes[monitor_name(k)])
     end
-    used = [w for w in eachindex(d.ω) if any(a -> !iszero(a[w]), values(d.E)) || any(a -> !iszero(a[w]), values(d.H))]
+    used = filter(w -> has_slopes(d, w), eachindex(d.ω))
     isempty(used) && return nothing
     ω = d.ω[used]
 
@@ -392,19 +495,27 @@ function return_workspace(run, slopes, settings, tolerance, options; reverse)
     ends = [pulse_end(p, units) for p in model.sources]
     σ = max(maximum(last, ends; init = 0.0), 6 / first(ω))
     F = field_number(model, options.precision)
-    currents, scale = SpectralCurrents(current_spectra(grid, d.E, :E, used), current_spectra(grid, d.H, :H, used), ω, σ, tolerance, F)
+    currents, scale = SpectralCurrents(current_spectra(grid, d, used)..., ω, σ, tolerance, F)
     after = max(0.0, t_end - maximum(first, ends; init = 0.0))
     t_back = currents.t₀ + max(CURRENT_SPAN * currents.σ, 5 * currents.σ + after)
     t_back > 5t_end && @warn "The second run of design_gradient takes $(round(Int, t_back / t_end)) times as many steps as the first: " *
         "the wavelengths lie close together, and the objective asks for different light at each. Use fewer wavelengths or a larger tolerance."
 
     turn = reverse ? reversed_term : identity
-    ws = discretize(MaxwellModel(model.scene; terms = map(turn, model.terms), sources = (currents,), boundaries = map(turn, model.boundaries),
-                                 monitors = (; region = RegionSpectra(ω))), settings; options...)
-    return (; ws, used, scale, tstop = si(units, t_back, Time()))
+    back = MaxwellModel(model.scene; terms = map(turn, model.terms), sources = (currents,), boundaries = map(turn, model.boundaries),
+                        monitors = (; design_light = run.watch(ω)))
+    return (; ws = return_discretize(back, run, options; reverse), used, scale, tstop = si(units, t_back, Time()))
 end
+return_discretize(model, run, options; reverse) = return_discretize(run.grid, model, run, options; reverse)
+return_discretize(::YeeGrid, model, run, options; reverse) = discretize(model, run.settings; options...)
 
-"The sites of E or H that the grid updates among those of `slopes`, and the spectra of the currents there: a/V for E and −a/V for H."
+"""
+    current_spectra(grid, d, used) -> (J, K)
+
+The electric and magnetic currents that send back the light for the derivatives `d` of an objective by the spectra on a grid: the sites, and the spectra
+there at the `used` frequencies. On a Yee grid they are a/V for E and −a/V for H, at the sites that the grid updates.
+"""
+current_spectra(grid::YeeGrid, d::SpectrumSlopes, used) = current_spectra(grid, d.E, :E, used), current_spectra(grid, d.H, :H, used)
 function current_spectra(grid::YeeGrid, slopes, field, used)
     place, n, periodic = CartesianIndices((array_size(grid)..., 3)), ncells(grid), periodic_axes(grid)
     active(I) = field === :E ? is_active_E(I[4], I[1:3], n, periodic) : is_active_H(I[4], I[1:3], n)

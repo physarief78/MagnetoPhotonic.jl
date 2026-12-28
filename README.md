@@ -157,6 +157,38 @@
 > run time until the light has left: a warning tells when it has not. Magnets lie beside the region and stay the same during the run. The region needs `YeeFDTD`.
 > See [an isolator](examples/isolator_design.jl).
 >
+> On a mesh the shapes themselves can be the parameters: radii, gaps, thicknesses, the corners of a polygon. `model(θ)` returns the model for the sizes θ, and
+> `gradient` has the same form as θ:
+>
+> ```julia
+> settings = NodalDGTD(mesh = GmshMesher(h_max = 80e-9), degree = 4)
+> (; value, gradient) = design_gradient(r -> sum(abs2, r.middle.E), model, (gap = 20e-9, radius = 60e-9), settings; tstop = 60e-15)
+> ```
+>
+> The mesh follows the shapes with the elements that it has, so round surfaces stay round and no new mesh adds noise.
+> A tuple of models can include a fixed reference for normalization. Only models with moving shapes need a reverse solve.
+> The number of field solves is independent of the number of parameters. Evaluating perturbed geometry still adds work for each parameter.
+> For a gold cylinder it agrees with the exact theory to 1e-7 in the scattered light and 3e-5 in the absorbed light. Magnets may move
+> too. Surfaces that move must keep away from sources, ports, absorbing layers, films and the surfaces of monitors, by at least two elements. `moved_mesh` moves a mesh in the
+> same way for other uses. See [a gold rod beside a magnet](examples/dimer_design.jl), whose search makes one side dark.
+>
+> If light heats and switches the magnet of a `FourTemperatureLLB`, the numbers of the pulse and of the magnet are the parameters, in both solvers:
+>
+> ```julia
+> magnet = FourTemperatureLLB(gdfeco; easy_axis = :x, smooth = true)
+> monitors = (; final = MagnetSnapshot(after = 2e-12))
+> (; value, gradient) = design_gradient(r -> r.final.m_TM[1, 1], model, (amplitude = 2.6e8, duration = 50e-15), YeeFDTD(dx = 2e-9); tstop = 300e-15)
+> ```
+>
+> Use `smooth = true` for the switching gradient and keep the initial magnetic configuration fixed. With a zero parameter, supply
+> `steps` with the same field names and array sizes as the parameters. Each step must yield two distinct finite perturbations.
+> The gradient goes back through all steps of the light and of the magnet. See [how much light it takes to switch a film](examples/switching_threshold.jl), and which numbers of the
+> magnet decide it.
+>
+> For density and shape gradients, check `unsettled` before using a result. It compares the gradient at the end of the run
+> with the gradient a tenth of the run earlier. If a nonzero gradient falls to zero, the relative change is `Inf`.
+> Increase `tstop` and verify the observable before continuing an optimization.
+>
 > `DispersivePoles(damping_scale = …)` requires Yee.
 > DG absorbing layers require nondispersive material and unit κ. Both `CPML` and
 > `SphericalPML` accept a constant `alpha` in rad/s. The default `alpha = 0` keeps the

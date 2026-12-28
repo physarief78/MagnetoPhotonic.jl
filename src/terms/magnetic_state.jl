@@ -25,7 +25,7 @@ mutable struct MagneticState
     const grid::MagneticCells
     const number::Vector{Int}        # of each cell in the grid
     const volume::Vector{Float64}    # of the magnet in it (m³)
-    const cells::Vector{MagnetCell}
+    const cells::Vector{MagnetCell{Float64}}
     const seed::UInt64
     t::Float64                       # s
     substeps::Int
@@ -105,7 +105,7 @@ end
 
 # A state that turns the light: VoigtGyrotropy(magnetization = state).
 checked_magnetization(s::Union{MagneticState,SpinState}) = s
-largest_magnetization(t::VoigtGyrotropy{MagneticState}, model, m, units) = sum(abs.(optical_weights(t.magnetization.magnet)) .* LARGEST_ORDER)
+largest_magnetization(t::VoigtGyrotropy{MagneticState}, model, m, units) = largest_optical(t.magnetization.magnet)
 function magnetization_columns(t::VoigtGyrotropy{<:Union{MagneticState,SpinState}}, ctx)
     s = t.magnetization
     (; medium) = s
@@ -166,50 +166,66 @@ magnet_volumes(s::FourTemperatureLLBState) = s.heat.number, s.heat.volume
 magnet_time(s::FourTemperatureLLBState, ws) = s.done * time_step(ws)
 
 """
-    evolve!(state, duration; power = nothing, step = 1e-16, noise = false, every = duration / 200, backend = CPU())
+    evolve!(state, duration; power = nothing, step = 1e-16, noise = false, smooth = false, every = duration / 200, backend = CPU())
 
 Let the cells of a [`MagneticState`](@ref) evolve by `duration` (s) in steps of at most `step` (s), without light or
 with the absorbed power `power(t)` (W/m³) in every cell, t (s) from now on. Returns the means over the volume of the
 magnet at every multiple of `every` (s): the time `t`, the temperatures `Te`, `Tl`, `Ts_TM`, `Ts_RE` (K), the easy-axis
 components `m_TM` and `m_RE`, and the heat `absorbed` and `lost` to the substrate (J/m³). A pulse needs the steps of 0.1 fs. While a
-magnet cools, 1 to 4 fs are enough.
+magnet cools, 1 to 4 fs are enough. `noise` and `smooth` are those of the [`FourTemperatureLLB`](@ref).
 """
-function evolve!(state::MagneticState, duration; power = nothing, step = 1e-16, noise::Bool = false, every = nothing, backend = CPU())
+function evolve!(state::MagneticState, duration; power = nothing, step = 1e-16, noise::Bool = false, smooth::Bool = false, every = nothing, backend = CPU())
     T = to_si(duration, Time())
     isfinite(T) && T ≥ 0 || throw(ArgumentError("the duration must not be negative; got $duration"))
     n = ceil(Int, T / checked_step(step) - 1e-9)
     n == 0 && return trace_table([state.t], [trace_mean(state.cells, state.volume ./ sum(state.volume))], TRACE_NAMES)
     dt = T / n
     stride = every === nothing ? max(1, n ÷ 200) : max(1, round(Int, to_si(every, Time()) / dt))
-    g, device = state.magnet, x -> to_device(backend, x)
-    cells, table, volume, number = device(state.cells), device(equilibrium_table(g)), device(state.volume), device(Int32.(state.number))
-    share = device(state.volume ./ sum(state.volume))
+    share = to_device(backend, state.volume ./ sum(state.volume))
+    t, rows = [state.t], NTuple{length(TRACE_NAMES),Float64}[]
+    cells = evolved_cells(state, state.cells, state.magnet, n, dt, stride; power, noise, smooth, backend) do cells, done
+        done == 0 || push!(t, state.t + done * dt)
+        push!(rows, trace_mean(cells, share))
+    end
+    copyto!(state.cells, Array(cells))
+    state.t += T
+    state.substeps += n
+    return trace_table(t, rows, TRACE_NAMES)
+end
+
+"""
+    evolved_cells(watch, state, cells, g, n, dt, stride; power, noise, smooth, backend, table) -> cells
+
+The `cells` of a [`MagneticState`](@ref) on the device, after `n` steps dt with the constants g. `watch(cells, done)` sees them before the first step and after every
+`stride` steps. There can be several cells in a row for each cell of the state.
+"""
+function evolved_cells(watch::W, state::MagneticState, cells, g, n, dt, stride; power = nothing, noise, smooth, backend, table = equilibrium_table(g)) where {W}
+    device(x) = to_device(backend, x)
+    each = length(cells) ÷ length(state.volume)
+    cells, table, volume, number = device(cells), device(table), device(repeat(state.volume; inner = each)), device(repeat(Int32.(state.number); inner = each))
     # Short launches: a display driver stops a kernel that runs for seconds.
     batch = min(stride, clamp(10^7 ÷ length(cells), 1, 1000))
     p = device_zeros(backend, Float64, batch)
     evolve_cells! = evolve_batch!(backend)
-    t, rows, done = [state.t], [trace_mean(cells, share)], 0
+    watch(cells, 0)
+    done = 0
     while done < n
         steps = min(batch, stride - done % stride, n - done)
         power === nothing || copyto!(p, [Float64(power((done + s - 0.5) * dt)) for s in 1:batch])
-        evolve_cells!(cells, volume, number, table, p, g, dt, steps, state.substeps, state.seed, Val(noise); ndrange = length(cells))
+        evolve_cells!(cells, volume, number, table, p, g, dt, steps, state.substeps + done, state.seed, Val(noise), Val(smooth); ndrange = length(cells))
         done += steps
-        state.substeps += steps
         if done % stride == 0 || done == n
             KernelAbstractions.synchronize(backend)
-            push!(t, state.t + done * dt)
-            push!(rows, trace_mean(cells, share))
+            watch(cells, done)
         end
     end
-    copyto!(state.cells, Array(cells))
-    state.t += T
-    return trace_table(t, rows, TRACE_NAMES)
+    return cells
 end
 
-@kernel function evolve_batch!(cells, @Const(volume), @Const(number), @Const(table), @Const(power), g, dt, steps, done, seed, ::Val{noise}) where {noise}
+@kernel function evolve_batch!(cells, @Const(volume), @Const(number), @Const(table), @Const(power), g, dt, steps, done, seed, ::Val{noise}, smooth) where {noise}
     c = @index(Global)
     @inbounds begin
         random = noise ? (s -> (normals(seed, number[c], done + s), volume[c])) : nothing
-        cells[c] = advance(g, table, cells[c], s -> (@inbounds power[s]), (0.0, 0.0, 0.0), steps, dt, random)
+        cells[c] = advance(g, table, cells[c], s -> (@inbounds power[s]), (0.0, 0.0, 0.0), steps, dt, random, smooth)
     end
 end

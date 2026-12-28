@@ -105,6 +105,21 @@ function ball_mesh_3d(; center, radii, subdiv::Int = 1)
     return TetrahedronMesh(points, tets)
 end
 
+"""
+    drawn_mesh(mesh, heights) -> TetrahedronMesh
+
+A `mesh` of triangles drawn along z: between two of the `heights` (m) each triangle makes three tetrahedra.
+"""
+function drawn_mesh(mesh::TriangleMesh, heights)
+    n = length(mesh.points)
+    tets = NTuple{4,Int}[]
+    for i in 1:length(heights)-1, cell in mesh.triangles
+        a, b, c = sort(collect(cell)) .+ (i - 1) * n
+        push!(tets, (a, b, c, c + n), (a, b, b + n, c + n), (a, a + n, b + n, c + n))
+    end
+    return TetrahedronMesh([(p..., h) for h in heights for p in mesh.points], tets)
+end
+
 # First positive root of j₁(k) = (sin k − k cos k)/k² = 0 (tan k = k).
 const SPHERE_TE101_K = 4.493409457909064
 

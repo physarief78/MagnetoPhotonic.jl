@@ -661,19 +661,20 @@ end
 
 @inline memory_slot(v::PolesMemory, k) = Int(@inbounds v.slot[k])
 @inline nvariables(::PolesMemory{D,NPOLES}) where {D,NPOLES} = Val(2 * D * NPOLES)
-@inline pole_place(::PolesMemory{2}, i, d, c, p) = (i, c, p, d)
-@inline pole_place(::PolesMemory{3}, i, d, c, p) = (i, d, c, p)
+"The place of component c of pole p at node i of element d in the arrays of the currents and the polarizations of the poles on a mesh in D dimensions."
+@inline pole_place(i, d, c, p, ::Val{2}) = (i, c, p, d)
+@inline pole_place(i, d, c, p, ::Val{3}) = (i, d, c, p)
 
 "Component and pole of entry j of the components of all poles."
 @inline component_and_pole(j, ::Val{D}) where {D} = (mod1(j, D), (j - 1) ÷ D + 1)
 
 @inline function node_memory(v::PolesMemory{D,NPOLES}, i, d) where {D,NPOLES}
-    at(A, j) = @inbounds A[pole_place(v, i, d, component_and_pole(j, Val(D))...)...]
+    at(A, j) = @inbounds A[pole_place(i, d, component_and_pole(j, Val(D))..., Val(D))...]
     return (ntuple(j -> at(v.P, j), Val(D * NPOLES))..., ntuple(j -> at(v.J, j), Val(D * NPOLES))...)
 end
 @inline function save_memory!(v::PolesMemory{D,NPOLES}, i, d, m) where {D,NPOLES}
     ntuple(Val(D * NPOLES)) do j
-        place = pole_place(v, i, d, component_and_pole(j, Val(D))...)
+        place = pole_place(i, d, component_and_pole(j, Val(D))..., Val(D))
         @inbounds v.P[place...] = m[j]
         @inbounds v.J[place...] = m[j + D * NPOLES]
         nothing

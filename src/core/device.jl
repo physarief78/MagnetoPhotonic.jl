@@ -16,6 +16,14 @@ The CUDA extension gives it for `CUDABackend`.
 """
 free_memory(backend) = nothing
 
+"""
+    collect_memory(backend)
+
+Give back the memory of a device that arrays of earlier runs still hold. Something that wants a large part of the memory calls it first: on Windows a card that is full goes on
+in system memory, and every step runs much slower. Nothing to do on the CPU, where Julia sees to it.
+"""
+collect_memory(backend) = nothing
+
 "Zero-initialized array of type `T` on `backend`."
 device_zeros(backend, ::Type{T}, dims...) where {T} = KernelAbstractions.zeros(backend, T, dims...)
 

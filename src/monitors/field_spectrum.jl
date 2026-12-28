@@ -29,16 +29,20 @@ struct SiteSpectra{I,V,C,A,K1,K2}
     ω::V                     # internal angular frequencies
     phase::C                 # e^{+iωt} times the time between two samples, at the present one
     dft::A                   # frequencies × places
-    every::Int
+    period::Float64          # of the highest frequency
+    samples::Int             # at least that many in this period; 0 for one after every step
     phases!::K1
     add!::K2
 end
 
-function SiteSpectra(sites, ω, every, ctx)
+function SiteSpectra(sites, ω, samples, ctx)
     T, backend = accum_type(ctx.precision), ctx.backend
     return SiteSpectra(to_device(backend, Int32.(sites)), to_device(backend, T.(ω)), device_zeros(backend, Complex{T}, length(ω)),
-                       device_zeros(backend, Complex{T}, length(ω), length(sites)), every, dft_phases!(backend), add_sites_to_dft!(backend))
+                       device_zeros(backend, Complex{T}, length(ω), length(sites)), 2π / maximum(ω), samples, dft_phases!(backend), add_sites_to_dft!(backend))
 end
+
+"Steps between two samples. A 3D mesh learns its time step only after its monitors are made."
+sample_interval(s::SiteSpectra, ws) = s.samples == 0 ? 1 : max(1, floor(Int, s.period / (s.samples * time_step(ws))))
 
 @kernel function add_sites_to_dft!(dft, @Const(phase), @Const(F), @Const(site))
     w, i = @index(Global, NTuple)
@@ -46,8 +50,9 @@ end
 end
 
 function sample!(s::SiteSpectra, F, ws)
-    ws.n % s.every == 0 || return nothing
-    s.phases!(s.phase, s.ω, ws.t, s.every * time_step(ws); ndrange = length(s.phase))
+    every = sample_interval(s, ws)
+    ws.n % every == 0 || return nothing
+    s.phases!(s.phase, s.ω, ws.t, every * time_step(ws); ndrange = length(s.phase))
     s.add!(s.dft, s.phase, F, s.site; ndrange = size(s.dft))
     return nothing
 end
@@ -116,7 +121,7 @@ function instantiate_monitor(m::FieldSpectrum, grid::YeeGrid{N}, ctx) where {N}
         end
     end
     ω = [2π / internal(ctx.units, λ, Length()) for λ in m.wavelengths]
-    return FieldSpectrumState(SiteSpectra(map(x -> x[1], list), ω, 1, ctx), map(x -> x[2], list), map(x -> x[3], list))
+    return FieldSpectrumState(SiteSpectra(map(x -> x[1], list), ω, 0, ctx), map(x -> x[2], list), map(x -> x[3], list))
 end
 
 sample!(s::FieldSpectrumState, ws::YeeWorkspace) = sample!(s.spectra, ws.E, ws)
@@ -138,8 +143,7 @@ function instantiate_monitor(m::FieldSpectrum, mesh::AbstractDGMesh{D}, ctx) whe
     linear = LinearIndices((mesh.npad, D == 2 ? 3 : 6, nelements(mesh)))
     copies = ncopies(mesh) == 1 ? ((k, complex(1.0)),) : ((k, complex(1.0)), (k + nelements(mesh) ÷ 2, 1.0im))
     list = Tuple{Int,Int,ComplexF64}[(linear[i, c, e], c, w * φ[i]) for (e, w) in copies for c in 1:D for i in eachindex(φ)]
-    every = max(1, floor(Int, 2π / maximum(ω) / (FLUX_SAMPLES * mesh.dt)))
-    return FieldSpectrumState(SiteSpectra(map(x -> x[1], list), ω, every, ctx), map(x -> x[2], list), map(x -> x[3], list))
+    return FieldSpectrumState(SiteSpectra(map(x -> x[1], list), ω, FLUX_SAMPLES, ctx), map(x -> x[2], list), map(x -> x[3], list))
 end
 
 sample!(s::FieldSpectrumState, ws::DGWorkspace) = sample!(s.spectra, ws.q, ws)

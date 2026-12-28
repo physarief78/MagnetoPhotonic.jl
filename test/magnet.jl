@@ -447,6 +447,6 @@ end
         r = results(ws).trace
         @test length(r.t) == 1 + 1501 ÷ 40 && r.t[2] ≈ 40 * MP.si(ws.units, ws.grid.dt, MP.Time())
         @test occursin("FourTemperatureLLB (6 cells of 8 nm × 10 nm × 10 nm, every 8 steps)", sprint(io -> MP.preflight(io, ws, YeeFDTD(dx = 4e-9, courant = 0.9))))
-        @test MP.array_bytes(state_of(ws, MP.FourTemperatureLLBState)) > 6 * sizeof(MP.MagnetCell)
+        @test MP.array_bytes(state_of(ws, MP.FourTemperatureLLBState)) > 6 * sizeof(MP.MagnetCell{Float64})
     end
 end

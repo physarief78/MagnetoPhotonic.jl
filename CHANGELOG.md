@@ -304,6 +304,45 @@ Stop 6.1 (design gradients on Yee grids, in 1D, 2D and 3D, on the CPU and on CUD
 - `FieldSpectrum(position, wavelengths)` is the spectrum of E at a point, in both solvers.
 - New example `isolator_design.jl`.
 
+Stop 6.2, first part (gradients by shapes on DG meshes, in 2D and 3D, on the CPU and on CUDA):
+
+- `design_gradient(f, model, θ, settings::NodalDGTD; tstop)` returns the value of a function of the results and its derivatives by the places and sizes θ of the
+  shapes, for about the price of three runs. `model(θ)` returns a model, or a tuple of models. θ is a number, an array, or a tuple or named tuple of them, and
+  the gradient has its form. All shapes work, curved ones too, and all monitors that a `DesignRegion` takes.
+- The vertices of the mesh follow the surfaces, and the others their neighbours. In the elements that move the change of the discrete rates is known, so
+  the derivatives are those of the discrete equations. They agree with centred differences to 3e-7 in 2D and to 4e-5 in 3D when hardly any light is left at `tstop`.
+  For a gold cylinder they agree with Mie theory to 1e-7 for scattering and 3e-5 for absorption.
+- The second run sends the light back with −**m** and −**k**. Its absorbing layers are the exact transposes of those of the first run, so the reciprocity of a step on a
+  mesh now holds to 1e-13 with layers too. Films (`SheetFilmGSTC`) keep it to 1e-4.
+- `moved_mesh(mesh, from, to)` moves the mesh of one model to another with the same shapes at other places and in other sizes. `moved_mesh(mesh, model, θ, θ′)` moves it as
+  `design_gradient` does, for a check by finite differences. An error says when an element would collapse.
+- Fixed (stop 6.1): a `FieldSpectrum` on a 3D mesh with `RungeKutta()` stopped with an `InexactError` before the run, because it chose the time between its
+  samples before the time step was known.
+- New example `dimer_design.jl`.
+
+Stop 6.2, second part (gradients of runs in which light changes a magnet, on Yee grids and DG meshes, on the CPU and on CUDA):
+
+- With a `FourTemperatureLLB` in the models, `design_gradient(f, model, θ, settings; tstop)` returns the value of a function of a `MagnetTrace` or a
+  `MagnetSnapshot` and its derivatives by the numbers θ of the light and of the magnet: amplitude, duration, delay, wavelength, power or dipole moment of any source, the constants of
+  the `Ferrimagnet` but its Curie temperature, and the strength of an `InverseFaradayTorque`. It takes as long as two to three runs, however many numbers of the light
+  there are, a little more for each constant of the magnet, and longer for a magnet of many cells: four runs with 1,800 cells in 3D on an RTX 3050, and seven with 14,400.
+- The light goes back through all steps by reciprocity, with −**m** and −**k**, and each magnetic cell takes its steps again with numbers that carry their derivatives. On Yee
+  grids the derivatives are those of the numbers that the run returns, and agree with centred differences to about 1e-9 of the largest of them. On meshes they are those for exact
+  steps in time, and agree to between 1e-9 and 4e-6. The run keeps the light of as many steps as fit into the memory, and repeats the others from copies of its state.
+- `FourTemperatureLLB(…; smooth = true)`, which these gradients need, lets the thresholds of the model take effect at the moment at which they are crossed. By default they take
+  effect at the next step, so the result of a run jumps a little when the light changes a little. On average both differ by some 1e-4 or less. With steps of 1 fs in the dark single
+  cells whose magnetization is near zero were off by up to 2e-2 by default, and by 6e-4 with smooth steps. The default and its results stay as they were.
+  `evolve!` has the same keyword.
+- New monitor `MagnetSnapshot(; after)`: the state of the magnet at the end of a run, or some time later in the dark.
+- Fixed (stop 3.2, changes results a little): on a mesh the modes of a port took up a small part of the next solution, which is of no use, and which one that was could
+  depend on chance. The dual fields change by up to 1e-5 of their size.
+- The warning about a graphics card that is nearly full, and the free memory in the summary of a run, now count what other programs hold on the card. On Windows they did not.
+- New example `switching_threshold.jl`.
+- Fixed a case where cancellation in the large-objective shortcut discarded a nonzero gradient. A monitor named `design_light` now keeps its own results.
+- Shape-gradient objectives can combine changing devices with fixed references. The reference requires only a forward solve.
+- Gradient calculations reject nonfinite objectives and invalid perturbations, check model counts and preserve named parameter ordering.
+  Shape probing advances even for subnormal parameters. A gradient that falls to zero late in a spectral run now reports `unsettled = Inf` and warns.
+
 ## v0.3.0 - 2026-12-07
 
 - Fixed (changes results): the magneto-optic probe update. In v0.2.0 the diagonal pole state

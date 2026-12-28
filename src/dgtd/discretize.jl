@@ -50,10 +50,10 @@ end
 
 """
 A workspace for a model on its mesh. With a [`RefinementPolicy`](@ref) `refinement` is its [`Refinement`](@ref) and `place` has the `tree`, the `first_mesh`
-and the `leaves` that are the elements of `mesh`.
+and the `leaves` that are the elements of `mesh`. `transposed` layers are for the second run of [`design_gradient`](@ref).
 """
 function _build_dg_workspace(model, mesh, settings, backend, precision, units, verbose, free; report = true, levels = nothing,
-                             refinement = nothing, place = nothing)
+                             refinement = nothing, place = nothing, transposed = false)
     terms = all_terms(model)
     order = execution_order(model)
     # The film comes last in every stage. The terms that wait for the end of the step follow it.
@@ -68,6 +68,7 @@ function _build_dg_workspace(model, mesh, settings, backend, precision, units, v
            coupling = Dict{Symbol,Any}(), providers = Dict{Symbol,Any}())
     for term in ordered
         state = instantiate_term(term, mesh, ctx)
+        transposed && (state = transposed_state(state, mesh, field_type(precision), backend))
         for (name, array) in pairs(provided(state))
             ctx.coupling[name] = array
             ctx.providers[name] = state

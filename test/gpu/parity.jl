@@ -17,6 +17,7 @@ include(joinpath(@__DIR__, "..", "dg_models.jl"))
 include(joinpath(@__DIR__, "..", "oblique_models.jl"))
 include(joinpath(@__DIR__, "..", "magnet_models.jl"))
 include(joinpath(@__DIR__, "..", "design_models.jl"))
+include(joinpath(@__DIR__, "..", "switching_models.jl"))
 
 "A 30 nm gold slab in a closed 3 µm box, an initial pulse, lagged electron heating and a ledger."
 function heated_line(backend)
@@ -204,7 +205,9 @@ changing = [
     :mesh_ball => backend -> (first(dg_ball(backend; every = 50, following(3e-1, 2)...)), 20e-15),
     :mesh_cell_3d => backend -> (first(dg_cell_3d(backend; every = 50, following(3e-1, 2)...)), 27e-15)]
 
-designs = [Symbol(:design_, D, :d_run_, run) => backend -> (design_workspace(D, run, backend), 60e-15) for D in (2, 3) for run in (1, 2)]
+designs = [[Symbol(:design_, D, :d_run_, run) => backend -> (design_workspace(D, run, backend), 60e-15) for D in (2, 3) for run in (1, 2)];
+           [:shape_2d_run_2 => backend -> (returning_light(tilted_rods((at = 0.3e-6, width = 0.2e-6, height = 0.1e-6)), rods_mesh(); backend), 40e-15),
+            :shape_3d_run_2 => backend -> (returning_light(lit_ball(ball_sizes()), lit_ball_mesh(); backend), 20e-15)]]
 
 "The fields of either kind of workspace, as one array."
 state(ws::MP.YeeWorkspace) = (Array(ws.E), Array(ws.H))
@@ -220,6 +223,8 @@ that starts empty is zero up to rounding, so it is compared with the stored ener
 """
 function result_difference(r1, r2)
     d = 0.0
+    named(r) = map(x -> x isa AbstractArray ? (; light = x) : x, r)
+    r1, r2 = named(r1), named(r2)
     for name in keys(r1), field in keys(r1[name])
         if field in (:forward, :backward)                      # diffraction orders: one scale for the waves of both sides
             for part in (:E, :flux)
@@ -265,14 +270,44 @@ end
 end
 
 @testset "CPU and CUDA give the same design gradient" begin
+    # Check convergence in time alongside agreement across devices.
+    function settled(result)
+        @test result.unsettled < 0.01
+        return result.gradient
+    end
     if isempty(ARGS) || "design_gradient" in ARGS
-        density, tstop = 0.5 .+ 0.8 .* scattered(4, 3), 200e-15
+        density, tstop = 0.5 .+ 0.8 .* scattered(4, 3), 400e-15
         both = map(port -> one_way_guide(density, port), (:left, :right))
-        gradient(backend, precision) = design_gradient(isolation, both, YeeFDTD(dx = 50e-9); backend, tstop, precision).gradient
+        gradient(backend, precision) = settled(design_gradient(isolation, both, YeeFDTD(dx = 50e-9); backend, tstop, precision))
         exact = gradient(MP.KernelAbstractions.CPU(), Float64Precision())
         double, single = (relative(exact, gradient(CUDABackend(), p)) for p in (Float64Precision(), MixedPrecision()))
         @printf("%-19s Float64 %.1e   Float32 fields %.1e\n", "design_gradient", double, single)
         @test double < 1e-9
         @test single < 1e-3
+    end
+    if isempty(ARGS) || "shape_gradient" in ARGS
+        for (name, f, model, θ, settings, tstop) in (
+                ("shape_gradient_2d", light_around, lit_triangle, triangle_corners(), NodalDGTD(mesh = triangle_mesh()), 90e-15),
+                ("shape_gradient_3d", light_of_ball, lit_ball, ball_sizes(), NodalDGTD(mesh = lit_ball_mesh(), degree = 2), 60e-15))
+            by_shapes(backend, precision) = MP.parameters(settled(design_gradient(f, model, θ, settings; backend, tstop, precision)))
+            exact = by_shapes(MP.KernelAbstractions.CPU(), Float64Precision())
+            double, single = (relative(exact, by_shapes(CUDABackend(), p)) for p in (Float64Precision(), MixedPrecision()))
+            @printf("%-19s Float64 %.1e   Float32 fields %.1e\n", name, double, single)
+            @test double < 1e-8
+            @test single < 1e-3
+        end
+    end
+    if isempty(ARGS) || "switching_gradient" in ARGS
+        for (name, base) in (("switching_yee_3d", switching_run(:circular; D = 3)), ("switching_mesh_2d", switching_mesh_run(:oblique)), ("switching_mesh_3d", switching_mesh_run(:circular)))
+            # Start before the incident pulse and keep the observation time relative to its peak.
+            extra_delay = base.θ.duration
+            run = merge(base, (; θ = merge(base.θ, (; delay = base.θ.delay + extra_delay)), tstop = base.tstop + extra_delay))
+            by_numbers(backend, precision) = collect(switching_check(run; backend, precision, differences = false).gradient)
+            # In 3D a mesh takes other steps with fields in Float32, and the magnet with it.
+            double, single = (relative(by_numbers(MP.KernelAbstractions.CPU(), p), by_numbers(CUDABackend(), p)) for p in (Float64Precision(), MixedPrecision()))
+            @printf("%-19s Float64 %.1e   Float32 fields %.1e\n", name, double, single)
+            @test double < 1e-8
+            @test single < 1e-4
+        end
     end
 end

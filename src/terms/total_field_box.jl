@@ -231,19 +231,27 @@ end
 end
 
 # H outside the box first gets the incident E at t; then the line's H advances to t + Δt/2.
-function apply_term!(s::TotalFieldBoxState, ws, ::HStep, info)
-    l = s.line
-    s.add!(ws.H, s.H.site, s.H.source, s.H.coef, l.u; ndrange = length(s.H.site))
-    l.update_v!(l.v, l.ψv, l.u, l.cv, l.launch, incident(s, l.x_launch, info.t); ndrange = length(l.v))
+function apply_term!(s::TotalFieldBoxState, ws, phase::HStep, info)
+    s.add!(ws.H, s.H.site, s.H.source, s.H.coef, s.line.u; ndrange = length(s.H.site))
+    advance_line!(s, phase, info)
     return nothing
 end
 
 # E on the box gets the incident H at t + Δt/2; then the line's E advances to t + Δt.
-function apply_term!(s::TotalFieldBoxState, ws, ::EStep, info)
+function apply_term!(s::TotalFieldBoxState, ws, phase::EStep, info)
+    s.add!(ws.E, s.E.site, s.E.source, s.E.coef, s.line.v; ndrange = length(s.E.site))
+    advance_line!(s, phase, info)
+    return nothing
+end
+
+function advance_line!(s::TotalFieldBoxState, ::HStep, info)
     l = s.line
-    s.add!(ws.E, s.E.site, s.E.source, s.E.coef, l.v; ndrange = length(s.E.site))
-    l.update_u!(l.u, l.before, l.ψu, l.v, l.cu, l.launch, incident(s, l.x_half, info.t + info.dt / 2);
-                ndrange = length(l.ψu))
+    l.update_v!(l.v, l.ψv, l.u, l.cv, l.launch, incident(s, l.x_launch, info.t); ndrange = length(l.v))
+    return nothing
+end
+function advance_line!(s::TotalFieldBoxState, ::EStep, info)
+    l = s.line
+    l.update_u!(l.u, l.before, l.ψu, l.v, l.cu, l.launch, incident(s, l.x_half, info.t + info.dt / 2); ndrange = length(l.ψu))
     return nothing
 end
 

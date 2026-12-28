@@ -14,13 +14,10 @@ function region_sites(r::Raster, grid::YeeGrid)
     return filter(s -> (I = Tuple(place[s]); is_active_E(I[4], I[1:3], n, periodic)), r.design_site)
 end
 
-function instantiate_monitor(m::RegionSpectra, grid::YeeGrid, ctx)
-    every = max(1, floor(Int, 2π / maximum(m.ω) / (REGION_SAMPLES * grid.dt)))
-    return SiteSpectra(region_sites(ctx.raster, grid), m.ω, every, ctx)
-end
+instantiate_monitor(m::RegionSpectra, grid::YeeGrid, ctx) = SiteSpectra(region_sites(ctx.raster, grid), m.ω, REGION_SAMPLES, ctx)
 
 sample!(s::SiteSpectra, ws::YeeWorkspace) = sample!(s, ws.E, ws)
-result(s::SiteSpectra, ws) = (; E = ComplexF64.(Array(s.dft)))
+result(s::SiteSpectra, ws) = ComplexF64.(Array(s.dft))
 
 "The design regions of a scene."
 design_regions(scene) = [s for s in scene.shapes if s isa DesignRegion]

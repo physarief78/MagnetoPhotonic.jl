@@ -82,14 +82,14 @@ One iteration of the mean-field equilibrium: the magnetization of each sublattic
 temperature T in the exchange field of its 12 neighbours, for the exchange J between the
 sublattices.
 """
-@inline function mean_field(g::Ferrimagnet, m::NTuple{2}, J, T::NTuple{2})
+@inline function mean_field(g, m::NTuple{2}, J, T::NTuple{2})
     TM = brillouin(g.spin[1], (12 * g.exchange[1] * m[1] + 12 * J * m[2]) / (k_B * max(T[1], 1.0)))
     RE = brillouin(g.spin[2], (12 * g.exchange[2] * m[2] + 12 * J * m[1]) / (k_B * max(T[2], 1.0)))
     return TM, RE
 end
 
 "The exchange between the sublattices, which gets weaker above 300 K."
-@inline softened_exchange(g::Ferrimagnet, T, least = 0.0) = g.exchange[3] * max(least, 300 / max(T, 300.0))
+@inline softened_exchange(g, T, least = 0.0) = g.exchange[3] * max(least, 300 / max(T, 300.0))
 
 "The temperatures (K) of an [`equilibrium_table`](@ref)."
 const EQUILIBRIUM_TEMPERATURES = 1:1800
@@ -110,11 +110,15 @@ function equilibrium_table(g::Ferrimagnet)
     end
 end
 
+"The whole part of a number that is not negative."
+@inline whole_part(x::Real) = unsafe_trunc(Int, x)
+@inline whole_part(x::Dual) = whole_part(ForwardDiff.value(x))
+
 "The equilibrium magnetization of sublattice i at the temperature T, interpolated in the table."
 @inline function equilibrium(table, i, T)
     n = length(EQUILIBRIUM_TEMPERATURES)
     x = clamp(T - 1, 0.0, n - 1.0)
-    k = unsafe_trunc(Int, x) + 1
+    k = whole_part(x) + 1
     f = x - (k - 1)
     return @inbounds (1 - f) * table[k][i] + f * table[min(k + 1, n)][i]
 end

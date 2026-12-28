@@ -1,6 +1,6 @@
 # Currents with given spectra: the source of the second run of `design_gradient`.
 #
-# At some sites of a Yee grid and at the frequencies ω_k, the DFTs of the electric current J and of the magnetic current K are
+# At some sites of a Yee grid or nodes of a mesh and at the frequencies ω_k, the DFTs of the electric current J and of the magnetic current K are
 # given,
 #
 #     ∂ₜH = −∇ × E − K,        ε ∂ₜE = ∇ × H − J .
@@ -81,19 +81,20 @@ struct SpectralCurrentsState{I,C,V,G,K1,K2}
     σ::Float64
     t₀::Float64
     sites::NTuple{2,I}       # of H and of E
-    c::NTuple{2,C}           # what the pulses add to the fields there in one step
+    rate::NTuple{2,C}        # the rates of the fields there for each of the pulses
     pulses::G                # g_k now
+    elements::Vector{Int32}  # those of a mesh that hold the sites
     pulses!::K1
     add!::K2
 end
 
+SpectralCurrentsState(p::SpectralCurrents, sites, rates, elements, T, backend) =
+    SpectralCurrentsState(to_device(backend, p.ω), p.σ, p.t₀, map(s -> to_device(backend, Int32.(s)), sites), map(r -> to_device(backend, Complex{T}.(r)), rates),
+                          device_zeros(backend, Complex{T}, length(p.ω)), elements, pulses_at!(backend), add_currents!(backend))
+
 function instantiate_term(p::SpectralCurrents, grid::YeeGrid, ctx)
-    T, backend = field_type(ctx.precision), ctx.backend
     ε = ctx.material.eps_inf[Int.(Array(ctx.material.class)[p.J.site])]
-    dev(x) = to_device(backend, Complex{T}.(x))
-    return SpectralCurrentsState(to_device(backend, p.ω), p.σ, p.t₀, map(s -> to_device(backend, Int32.(s)), (p.K.site, p.J.site)),
-                                 (dev(-grid.dt .* p.K.c), dev(-grid.dt .* p.J.c ./ ε')), device_zeros(backend, Complex{T}, length(p.ω)),
-                                 pulses_at!(backend), add_currents!(backend))
+    return SpectralCurrentsState(p, (p.K.site, p.J.site), (-p.K.c, -p.J.c ./ ε'), Int32[], field_type(ctx.precision), ctx.backend)
 end
 
 @kernel function pulses_at!(g, @Const(ω), τ, σ)
@@ -101,26 +102,50 @@ end
     @inbounds g[k] = exp(-(τ / σ)^2 / 2) * cis(-ω[k] * τ)
 end
 
-@kernel function add_currents!(F, @Const(site), @Const(c), @Const(g))
+@kernel function add_currents!(F, @Const(site), @Const(rate), @Const(g), dt)
     i = @index(Global)
     @inbounds begin
         total = zero(eltype(F))
         for k in eachindex(g)
-            total += number_of(eltype(F), reim(c[k, i] * g[k])...)
+            total += number_of(eltype(F), reim(rate[k, i] * g[k])...)
         end
-        F[site[i]] += total
+        F[site[i]] += dt * total
     end
 end
 
-apply_term!(s::SpectralCurrentsState, ws, ::HStep, info) = add_currents_to!(ws.H, s, 1, info.t)
-apply_term!(s::SpectralCurrentsState, ws, ::EStep, info) = add_currents_to!(ws.E, s, 2, info.t + info.dt / 2)
+apply_term!(s::SpectralCurrentsState, ws, ::HStep, info) = add_currents_to!(ws.H, s, 1, info.t, info.dt)
+apply_term!(s::SpectralCurrentsState, ws, ::EStep, info) = add_currents_to!(ws.E, s, 2, info.t + info.dt / 2, info.dt)
 
-function add_currents_to!(F, s::SpectralCurrentsState, i, t)
+function add_currents_to!(F, s::SpectralCurrentsState, i, t, dt)
     τ, sites = t - s.t₀, s.sites[i]
     (isempty(sites) || abs(τ) > CURRENT_SPAN * s.σ) && return nothing
     s.pulses!(s.pulses, s.ω, τ, s.σ; ndrange = length(s.pulses))
-    s.add!(F, sites, s.c[i], s.pulses; ndrange = length(sites))
+    s.add!(F, sites, s.rate[i], s.pulses, real(eltype(F))(dt); ndrange = length(sites))
     return nothing
 end
 
 describe(s::SpectralCurrentsState) = " ($(sum(length, s.sites)) sites, $(length(s.pulses)) frequencies)"
+
+# Nodal DGTD: the sites are places in the array of all fields. The two copies of a mesh for complex fields take the real and the imaginary parts of the rates.
+
+supports_dg(::SpectralCurrents) = true
+validate_term(::SpectralCurrents, model, ::AbstractDGMesh) = nothing
+
+function instantiate_term(p::SpectralCurrents, m::AbstractDGMesh, ctx)
+    ctx.local_steps && throw(ArgumentError("SpectralCurrents need the stepper RungeKutta()"))
+    element(site) = (site - 1) ÷ (ncomponents(m) * m.npad) + 1
+    ε = [m.media[m.medium[element(s)]].eps_inf for s in p.J.site]
+    K, J = (p.K.site, -p.K.c), (p.J.site, -p.J.c ./ ε')
+    both((site, rate)) = ncopies(m) == 1 ? (site, rate) : ([site; twin_site.(Ref(m), site)], [rate -im .* rate])
+    parts = map(both, (K, J))
+    return SpectralCurrentsState(p, map(first, parts), map(last, parts), Int32.(sort!(unique!(map(element, reduce(vcat, map(first, parts)))))),
+                                 field_type(ctx.precision), ctx.backend)
+end
+
+dg_active_elements(s::SpectralCurrentsState, K::Int) = s.elements
+
+function apply_term!(s::SpectralCurrentsState, ws, ::RKStage, info)
+    add_currents_to!(ws.res, s, 1, info.t, info.dt)
+    add_currents_to!(ws.res, s, 2, info.t, info.dt)
+    return nothing
+end

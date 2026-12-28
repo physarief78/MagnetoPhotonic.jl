@@ -68,7 +68,14 @@ function upper_solve!(x, R)
     return x
 end
 
-"Maxwell rates `ws.res = L ws.q` of a 3D workspace, without the local terms."
+"Maxwell rates `ws.res = L ws.q` of a workspace, without the local terms. In 2D it must have none."
+function maxwell_rates!(ws::DGWorkspace{DGMesh})
+    fill_halo!(ws)
+    apply_term!(first(ws.states), ws, RKStage(), StageInfo(ws.n, ws.t, 1.0, 0.0, 0.0))
+    KernelAbstractions.synchronize(ws.backend)
+    return nothing
+end
+
 function maxwell_rates!(ws::DGWorkspace{DGMesh3D})
     i = findfirst(st -> st isa LinearMaxwellDG3DState, ws.states)
     i === nothing && throw(ArgumentError("a 3D NodalDGTD model needs LinearMaxwell"))

@@ -268,11 +268,15 @@ function without_incident!(E, H, U, p::PortModes)
     return nothing
 end
 
-function result(s::SParameterState, ws::DGWorkspace)
+"The incident field on the driven port at each frequency, from the samples of the monitor, and the amplitude of the mode that enters."
+function entering_mode(s::SParameterState)
     ω, driven = s.ω, s.ports[s.driven]
-    # The amplitude of the mode that enters, from the incident field at the samples of the monitor.
     U = [sum(view(s.source.profile, :, :, j, :) .* s.spectrum[j, w] for j in axes(s.spectrum, 1)) for w in eachindex(ω)]
-    a = [amplitude(driven.section, driven.into(s.mode, ω[w]), U[w][:, 1:3, :], U[w][:, 4:6, :]) for w in eachindex(ω)]
+    return U, [amplitude(driven.section, driven.into(s.mode, ω[w]), U[w][:, 1:3, :], U[w][:, 4:6, :]) for w in eachindex(ω)]
+end
+
+function result(s::SParameterState, ws::DGWorkspace)
+    ω, driven, (U, a) = s.ω, s.ports[s.driven], entering_mode(s)
     return scattering_table(s.ports, ω, a, ws.units) do p
         E, H = port_fields(p)
         p === driven && foreach(w -> without_incident!(view(E, :, :, :, w), view(H, :, :, :, w), U[w], p), eachindex(ω))

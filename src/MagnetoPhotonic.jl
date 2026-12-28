@@ -14,7 +14,7 @@ using Adapt: Adapt
 using ForwardDiff: ForwardDiff, Dual, partials
 using KernelAbstractions
 using LinearAlgebra: Diagonal, I, SymTridiagonal, Symmetric, UpperTriangular, cholesky, cond, det, dot, eigen, eigmax, eigvals, ldiv!,
-                     qr, lmul!, lu, mul!, norm
+                     qr, lmul!, lu, mul!, norm, pinv
 using Printf
 using SparseArrays: SparseMatrixCSC, dropzeros!, findnz, sparse, spzeros
 using StaticArrays: MArray, MMatrix, MVector
@@ -27,12 +27,12 @@ export HuygensSurfaceSource, PlaneWave, GaussianBeam, incident_spectrum, dipole_
 export CPML, SphericalPML, Periodic, BlochPeriodic, MurBoundary
 export Ferrimagnet, FourTemperatureLLB, MagneticState, magnetic_state, evolve!
 export DynamicLLG, SpinState, Zeeman, UniaxialAnisotropy, Exchange, InverseFaradayTorque
-export FluxSpectrum, NearToFarMonitor, FieldTrace, FieldSpectrum, EnergyLedger, MagnetTrace
+export FluxSpectrum, NearToFarMonitor, FieldTrace, FieldSpectrum, EnergyLedger, MagnetTrace, MagnetSnapshot
 export ModePort, ModeSource, SParameterMonitor, guided_modes
 export YeeFDTD, VolumeAverage, AnisotropicSubpixel
 export NodalDGTD, TriangleMesh, TetrahedronMesh, GmshMesher, generate_mesh, read_msh
 export SheetFilmGSTC, VolumetricFilm, RungeKutta, ADER_LTS, RefinementPolicy
-export discretize, step!, solve!, results, fields, set_initial_field!, design_gradient
+export discretize, step!, solve!, results, fields, set_initial_field!, design_gradient, moved_mesh
 
 # The protocol for writing new terms and monitors.
 public AbstractTerm, validate_term, instantiate_term, apply_term!, term_energetics
@@ -116,6 +116,7 @@ include("monitors/s_parameters.jl")
 include("monitors/field_trace.jl")
 include("monitors/field_spectrum.jl")
 include("monitors/magnet_trace.jl")
+include("monitors/magnet_snapshot.jl")
 include("monitors/energy_ledger.jl")
 include("monitors/energy_ledger_dg.jl")
 include("dgtd/bloch.jl")
@@ -123,11 +124,21 @@ include("dgtd/stable_step.jl")
 include("dgtd/local_steps.jl")
 include("dgtd/carry_over.jl")
 include("dgtd/refinement.jl")
+include("dgtd/moved_mesh.jl")
 include("fdtd/discretize.jl")
+include("core/run_state.jl")
 include("design/spectral_currents.jl")
 include("design/region_spectra.jl")
 include("design/design_gradient.jl")
+include("design/mesh_slopes.jl")
+include("design/transposed_layers.jl")
 include("dgtd/discretize.jl")
+include("design/shape_gradient.jl")
+include("design/magnet_back.jl")
+include("design/light_back.jl")
+include("design/source_slopes.jl")
+include("design/mesh_light_back.jl")
+include("design/switching_gradient.jl")
 include("preflight.jl")
 
 end

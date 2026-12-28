@@ -279,8 +279,7 @@ function energy_meter(s::Union{DispersivePolesDGState,DispersivePolesDG3DState},
 end
 
 "Pole p of component c at node i of dispersive element d, in the array layouts of 2D and 3D."
-@inline pole_value(A, i, d, c, p, ::Val{2}) = @inbounds A[i, c, p, d]
-@inline pole_value(A, i, d, c, p, ::Val{3}) = @inbounds A[i, d, c, p]
+@inline pole_value(A, i, d, c, p, vd::Val) = @inbounds A[pole_place(i, d, c, p, vd)...]
 
 @inline function element_pole_power(q, J, k, d, e, mass, coeff, md, npoles, vd::Val{D}, vn) where {D}
     power = zero(eltype(q))

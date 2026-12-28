@@ -223,17 +223,17 @@ function reaction(m, q, q′; sign = -1)
 end
 
 """
-    reaction_error(build, steps) -> error
+    reaction_error(build, steps; everywhere = false) -> error
 
-`build(1)` and `build(-1)` are workspaces on a mesh with m and with −m. Fields a and b outside the absorbing layers grow into A with m and into B with −m.
+`build(1)` and `build(-1)` are workspaces on a mesh with m and with −m. Fields a and b outside the absorbing layers, or `everywhere`, grow into A with m and into B with −m.
 In a reciprocal scene the reaction of b with A is that of a with B. The error is relative to the energies.
 """
-function reaction_error(build, steps)
+function reaction_error(build, steps; everywhere = false)
     ws = build(1)
     m = ws.mesh
     n, K = MP.nnodes(m), MP.nelements(m)
     middle(k) = Tuple(MP.si(ws.units, sum(view(x, :, k)) / n, MP.Length()) for x in MP.coordinates(m))
-    free = reshape([!MP.inside_layer(ws.model, m, middle(k)) for k in 1:K], 1, 1, K)
+    free = reshape([everywhere || !MP.inside_layer(ws.model, m, middle(k)) for k in 1:K], 1, 1, K)
     a, b = (circshift(scattered(n, size(ws.q, 2), K), shift) .* free for shift in (0, 3))
     function grown(sign, start)
         ws = build(sign)
@@ -410,9 +410,49 @@ end
     @test_throws "needs a FluxSpectrum" refused(grating(monitors = (;)))
     @test_throws "needs a DesignRegion" refused(lit_metal(zeros(1, 1)) |> m -> MaxwellModel(Scene(size = m.scene.size); terms = (LinearMaxwell(),), m.sources, m.boundaries, monitors = (; m.monitors.absorbed)))
     @test_throws "hold different designs" design_gradient((a, b) -> through(a), (tilted_grating(2, pattern), tilted_grating(2, 0.9 .* pattern)), settings; tstop)
+    # A monitor named like the internal recording must not be replaced.
+    named = grating(monitors = (; design_light = grating().monitors.through))
+    options = (; backend = BACKEND, precision = Float64Precision(), units = OpticalUnits(), verbose = false)
+    seen = MP.first_run(named, settings, tstop, options)
+    @test keys(seen.results) == (:design_light,)
+    @test seen.results.design_light.flux == solve!(discretize(named, settings; options...); tstop).design_light.flux
     # A run that stops too early is noticed.
     early = @test_logs (:warn, r"light left at tstop") match_mode = :any design_gradient(through, grating(), settings; backend = BACKEND, tstop = 40e-15)
     @test early.unsettled > 0.01
     moving = (LinearMaxwell(), DispersivePoles(), VoigtGyrotropy(), DynamicLLG(strong_gyrotropy(); saturation = 1e6, damping = 0.1, cell = 25e-9))
     @test_throws "stays the same during the run" refused(grating(terms = moving))
+end
+
+@testset "Large objectives and convergence diagnostics" begin
+    # A single directional probe in the direction (a, b, …) cannot see this nonzero gradient.
+    a, b = 1 + cos(1) / 2, 1 + cos(2) / 2
+    function snapshot(n)
+        fields = NamedTuple{MP.SNAPSHOT_NAMES}(ntuple(_ -> collect(1.0:n), length(MP.SNAPSHOT_NAMES)))
+        return (; monitors = (; final = MP.MagnetSnapshotState(0.0, 1e-15)), results = (; final = fields))
+    end
+    f(r) = b * r.final.Te[1] - a * r.final.Te[2] + r.final.Tl[1]
+    for n in (10, 40)     # either side of the 300-number threshold
+        value, (s,) = MP.objective_slopes(f, (snapshot(n),))
+        @test value == f(snapshot(n).results)
+        @test s.final.Te == [b; -a; zeros(n - 2)]
+        @test s.final.Tl == [1.0; zeros(n - 1)]
+        @test iszero(s.final.lost)
+    end
+    for bad in (Inf, NaN)
+        @test_throws ArgumentError MP.objective_slopes(_ -> bad, (snapshot(40),))
+    end
+    # Complex spectra have separate real and imaginary derivatives.
+    parts = (; E = fill(1.0 + 2.0im, 160), unused = ones(20))
+    @test keys(MP.used_arrays(x -> b * real(x.E[1]) - a * real(x.E[2]), parts)) == (:E,)
+    @test keys(MP.used_arrays(x -> sum(abs2, x.E) + x.unused[3], parts)) == (:E, :unused)
+    @test isempty(MP.used_arrays(x -> 1.0, parts))
+
+    # A vanishing gradient can still be changing at the end of the run.
+    @test MP.unsettled_part(([0.0],), ([0.0],)) == 0.0
+    @test_logs (:warn, r"fell to zero") @test isinf(MP.unsettled_part(([0.0],), ([1.0],)))
+    @test MP.unsettled_part(([1e-200],), ([0.999e-200],)) ≈ 0.001
+    @test_throws ArgumentError MP.unsettled_part(([NaN],), ([1.0],))
+    for bad in (-1.0, NaN, Inf)
+        @test_throws ArgumentError MP.check_spectral_options(1e-15, bad)
+    end
 end

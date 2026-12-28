@@ -100,7 +100,7 @@ end
 Adapt.@adapt_structure SparseRows
 
 "The rows from lists of (column, weight) pairs, in their order."
-function SparseRows(rows::Vector{Vector{Tuple{Int,Float64}}})
+function SparseRows(rows::Vector{Vector{Tuple{Int,W}}}) where {W}
     first = cumsum([1; length.(rows)])
     return SparseRows(first, [c for row in rows for (c, _) in row], [w for row in rows for (_, w) in row])
 end
@@ -112,7 +112,7 @@ nrows(s::SparseRows) = length(s.first) - 1
 
 "The transposed matrix, with `n` rows."
 function transposed(s::SparseRows, n)
-    rows = [Tuple{Int,Float64}[] for _ in 1:n]
+    rows = [Tuple{Int,eltype(s.weight)}[] for _ in 1:n]
     for r in 1:nrows(s), k in s.first[r]:s.first[r + 1]-1
         push!(rows[s.col[k]], (r, s.weight[k]))
     end

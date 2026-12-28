@@ -39,13 +39,19 @@ first step they also sample the initial state. Allocates nothing.
 """
 function step!(ws::YeeWorkspace)
     ws.n == 0 && sample_all!(Tuple(ws.monitors), ws)
+    step_unwatched!(ws)
+    sample_all!(Tuple(ws.monitors), ws)
+    return ws
+end
+
+"A time step without the monitors."
+function step_unwatched!(ws::YeeWorkspace)
     info = StepInfo(ws.n, ws.t, ws.grid.dt)
     run_phase!(ws.schedule.H, ws, HStep(), info)
     run_phase!(ws.schedule.E, ws, EStep(), info)
     run_phase!(ws.schedule.End, ws, EndStep(), info)
     ws.n += 1
     ws.t = ws.n * ws.grid.dt
-    sample_all!(Tuple(ws.monitors), ws)
     return ws
 end
 

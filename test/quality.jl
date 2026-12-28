@@ -157,6 +157,18 @@ end
 "Both runs of a design gradient."
 design_runs() = (design_workspace(D, run) for D in (2, 3), run in (1, 2))
 
+"The second runs of gradients by shapes, with absorbing layers of each kind and in a tilted cell."
+function shape_runs()
+    prism = prism_on_plate(prism_sizes())
+    walled = MaxwellModel(prism.scene; prism.terms, prism.sources, prism.monitors, boundaries = (CPML(thickness = 0.2e-6, reflection = 1e-2, axes = (:x, :y)),))
+    return (returning_light(tilted_rods((at = 0.3e-6, width = 0.2e-6, height = 0.1e-6)), rods_mesh()), returning_light(slotted_guide(slot_sizes(), :left), slotted_mesh()),
+            returning_light(walled, prism_mesh()), returning_light(lit_ball(ball_sizes()), lit_ball_mesh()))
+end
+
+"Runs that change a magnet, whose gradients go back through it: with light of each kind, and with the inverse Faraday effect."
+switching_runs() = (switching_run(:film; behind = gold_cp()), switching_run(:circular; D = 3), switching_run(:oblique), switching_mesh_run(:film), switching_mesh_run(:circular),
+                    switching_mesh_run(:oblique), switching_mesh_run(:dipole), switching_mesh_run(:guide))
+
 "DG meshes that follow the fields."
 changing_models() = (first(build(; stepper = LOCAL_STEPS.stepper, refinement = RefinementPolicy(amplitude = 1.0))) for build in (dg_cell, dg_ball))
 
@@ -168,7 +180,7 @@ changing_models() = (first(build(; stepper = LOCAL_STEPS.stepper, refinement = R
                dg_square(), dg_rod(), dg_box_3d(), dg_sphere_3d(),
                dg_square(; alpha), dg_box_3d(; alpha), dg_sphere_3d(; alpha),
                first(dg_cell()), first(dg_cavity()), first(dg_cell_3d()), first(dg_ball()), first(dg_film(2)), first(dg_film(3)),
-               lit_models()..., hot_magnets()..., turning_magnets()..., design_runs()..., local_models(alpha)...)
+               lit_models()..., hot_magnets()..., turning_magnets()..., design_runs()..., shape_runs()..., local_models(alpha)...)
         for _ in 1:20
             step!(ws)
         end
@@ -179,7 +191,7 @@ changing_models() = (first(build(; stepper = LOCAL_STEPS.stepper, refinement = R
     for ws in (slab_line(4e-6), coupled_line(), spheres_3d(1), smoothed_3d(), yee_rod(), dg_square(), dg_rod(), dg_box_3d(), dg_sphere_3d(),
                dg_square(; alpha), dg_box_3d(; alpha), dg_sphere_3d(; alpha),
                first(dg_cell()), first(dg_cavity()), first(dg_cell_3d()), first(dg_ball()), first(dg_film(2)), first(dg_film(3)),
-               lit_models()..., hot_magnets()..., turning_magnets()..., design_runs()..., local_models(alpha)...)
+               lit_models()..., hot_magnets()..., turning_magnets()..., design_runs()..., shape_runs()..., local_models(alpha)...)
         @test_opt target_modules = (MagnetoPhotonic,) step!(ws)
         @test_call target_modules = (MagnetoPhotonic,) step!(ws)
     end
@@ -187,6 +199,15 @@ changing_models() = (first(build(; stepper = LOCAL_STEPS.stepper, refinement = R
     for ws in changing_models()
         foreach(_ -> step!(ws), 1:20)
         @test step_allocation(ws) == 0
+    end
+    # The same for a window of the way back through a magnet that changed.
+    for run in switching_runs()
+        back, windows = way_back(run)
+        window(w) = MP.take_back!(back, 0, w)
+        foreach(window, windows:-1:windows-5)
+        @test minimum(w -> @allocated(window(w)), windows-6:-1:windows-10) == 0
+        @test_opt target_modules = (MagnetoPhotonic,) MP.take_back!(back, 0, windows - 11)
+        @test_call target_modules = (MagnetoPhotonic,) MP.take_back!(back, 0, windows - 11)
     end
     JET.test_package(MagnetoPhotonic; target_modules = (MagnetoPhotonic,))
 
