@@ -185,18 +185,25 @@ updating the fields; then the terms that wait for the end of the step; then the 
 With [`ADER_LTS`](@ref) it is the longest of the local steps, after which all elements meet again.
 Allocates nothing on the CPU, except where a [`RefinementPolicy`](@ref) looks at the fields before the step.
 """
-function step!(ws::DGWorkspace)
+step!(ws::DGWorkspace) = step_with_stages!(ws, nothing)
+
+# A recorder can observe the inputs of each Runge–Kutta stage. Ordinary solves specialize it away.
+function step_with_stages!(ws::DGWorkspace, before_stage::F) where {F}
     ws.n == 0 && sample_all!(Tuple(ws.monitors), ws)
     refine!(ws, ws.refinement)
-    step_unwatched!(ws)
+    step_unwatched!(ws, before_stage)
     sample_all!(Tuple(ws.monitors), ws)
     return ws
 end
 
 "The step without the monitors, on the mesh as it is."
-function step_unwatched!(ws::DGWorkspace)
+function step_unwatched!(ws::DGWorkspace, before_stage::F = nothing) where {F}
+    before_stage === nothing ? advance!(ws, ws.steps) : advance!(ws, ws.steps, before_stage)
+    return finish_dg_step!(ws)
+end
+
+function finish_dg_step!(ws)
     dt = ws.mesh.dt
-    advance!(ws, ws.steps)
     run_phase!(ws.ends, ws, EndStep(), StepInfo(ws.n, ws.t, dt))
     ws.n += 1
     ws.t = ws.n * dt
@@ -208,11 +215,12 @@ end
 
 The fields and the variables of the terms one time step on, by the Runge–Kutta method or the [`LocalSteps`](@ref).
 """
-function advance!(ws, ::Nothing)
+function advance!(ws, ::Nothing, before_stage::F = nothing) where {F}
     dt = ws.mesh.dt
     (; A, B, C) = rk_method(ws)
     for stage in eachindex(A)
         info = StageInfo(ws.n, ws.t + C[stage] * dt, dt, A[stage], B[stage])
+        before_stage === nothing || before_stage(stage)
         run_stage!(ws.schedule, ws, info)
         finish_rk_stage!(ws, eltype(ws.q)(info.b))
     end

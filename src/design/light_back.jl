@@ -38,12 +38,16 @@ provided(s::PlayedMagnetState) = (; magnetization = s.m)
 magnet_columns(s::PlayedMagnetState) = s.columns
 just_updated(::PlayedMagnetState, info) = false
 
+"Number of magnetic cells in a magnet state."
+magnet_count(s::FourTemperatureLLBState) = length(s.cells)
+magnet_count(s::DynamicLLGState) = length(s.spins.m)
+
 "The model of the light that goes back through the magnet with the state `s`. Without `reverse` it keeps k and other magnetizations as they are, for a test."
-function played_model(model, s::FourTemperatureLLBState; reverse = true)
-    played = PlayedMagnet(magnet_columns(s), length(s.heat.number), magnetization_bound(s.term))
+function played_model(model, s::Union{FourTemperatureLLBState,DynamicLLGState}; reverse = true)
+    played = PlayedMagnet(magnet_columns(s), magnet_count(s), magnetization_bound(s.term))
     turn = reverse ? reversed_term : identity
     terms = map(filter(t -> !(t isa InverseFaradayTorque), model.terms)) do t
-        t isa FourTemperatureLLB ? played : t isa LiveGyrotropy ? t : turn(t)
+        t isa Union{FourTemperatureLLB,DynamicLLG} ? played : t isa LiveGyrotropy ? t : turn(t)
     end
     return MaxwellModel(model.scene; terms, boundaries = map(turn, model.boundaries))
 end
@@ -83,26 +87,48 @@ function spin_light(states)
 end
 
 magnet_entries(ws, medium) = PoleEntries(pole_state(ws), ws.raster, findall(==(medium), ws.raster.media))
+function maybe_pole_state(ws::YeeWorkspace)
+    i = findfirst(s -> s isa DispersivePolesState, ws.states)
+    return i === nothing ? nothing : ws.states[i]
+end
 pole_state(ws) = only(s for s in ws.states if s isa DispersivePolesState)
 
+"Whether a run needs to keep pole currents for the light that goes back."
+needs_currents(ws, ::FourTemperatureLLBState) = true
+needs_currents(ws, ::DynamicLLGState) =
+    any(s -> s isa Union{VoigtGyrotropyYeeState,VoigtGyrotropyDGState} && s.provider !== nothing, ws.states)
+
 "The bytes that a [`LightRecord`](@ref) takes for each level."
-function level_size(ws::YeeWorkspace, medium)
-    J, spin = pole_currents(ws), spin_light(ws.states)
-    return sizeof(eltype(J)) * size(J, 1) * length(magnet_entries(ws, medium).entry) + (spin === nothing ? 0 : sizeof(eltype(ws.E)) * length(spin.meter.site))
+function level_size(ws::YeeWorkspace, medium; need_currents::Bool = true)
+    poles, spin = maybe_pole_state(ws), spin_light(ws.states)
+    cbytes = if need_currents && poles !== nothing
+        J = pole_currents(ws)
+        sizeof(eltype(J)) * size(J, 1) * length(magnet_entries(ws, medium).entry)
+    else
+        0
+    end
+    return cbytes + (spin === nothing ? 0 : sizeof(eltype(ws.E)) * length(spin.meter.site))
 end
 
-function LightRecord(ws::YeeWorkspace, medium, levels)
+function LightRecord(ws::YeeWorkspace, medium, levels; need_currents::Bool = true)
     (; backend) = ws
-    J, spin, entry = pole_currents(ws), spin_light(ws.states), magnet_entries(ws, medium).entry
+    poles, spin = maybe_pole_state(ws), spin_light(ws.states)
+    entry = need_currents && poles !== nothing ? magnet_entries(ws, medium).entry : Int[]
+    currents = if need_currents && poles !== nothing && !isempty(entry)
+        J = pole_currents(ws)
+        device_zeros(backend, eltype(J), size(J, 1), length(entry), levels)
+    else
+        nothing
+    end
     site = spin === nothing ? nothing : spin.meter.site
-    return LightRecord(device_zeros(backend, eltype(J), size(J, 1), length(entry), levels),
+    return LightRecord(currents,
                        site === nothing ? nothing : device_zeros(backend, eltype(ws.E), length(site), levels),
                        to_device(backend, Int32.(entry)), site, keep_currents!(backend), keep_field!(backend))
 end
 
 "Keep the light of a workspace as level l."
 function record!(r::LightRecord, ws::YeeWorkspace, l)
-    r.keep_currents!(r.currents, pole_currents(ws), r.entry, l; ndrange = size(r.currents)[1:2])
+    r.currents === nothing || r.keep_currents!(r.currents, pole_currents(ws), r.entry, l; ndrange = size(r.currents)[1:2])
     r.field === nothing || r.keep_field!(r.field, ws.E, r.site, l; ndrange = length(r.site))
     return nothing
 end
@@ -192,27 +218,46 @@ function YeeLightBack(model, run::YeeWorkspace, settings, options; reverse = tru
     magnet = magnet_of(run.states)
     ws = discretize(played_model(model, magnet; reverse), settings; options.backend, options.precision, options.units, verbose = false)
     ws.grid.dt == run.grid.dt || error("the light that goes back has other time steps than the run")
-    poles, medium = pole_state(ws), magnet.term.medium
+    poles, medium, is_llb = maybe_pole_state(ws), magnet.term.medium, magnet isa FourTemperatureLLBState
+    ncells_m = magnet_count(magnet)
     device(x) = to_device(backend, x)
-    entries, fill = magnet_entries(ws, medium), host64(poles.entry_fill)
-    site_volumes = [V / fill[e] for (V, e) in zip(entries.volume, entries.entry)]
-    # From the heat of the cells to the entries, as the VolumeEnergyMap shares it out.
-    shares = transposed(host_rows(only(magnet.heat.parts).rows), length(fill))
-    from_cells = SparseRows([[(shares.col[k], shares.weight[k] * ws.grid.dt / V) for k in shares.first[e]:shares.first[e + 1]-1] for (e, V) in zip(entries.entry, site_volumes)])
+    F = eltype(ws.E)
+    if poles !== nothing
+        entries, fill = magnet_entries(ws, medium), host64(poles.entry_fill)
+        entry_ids = entries.entry
+        med_id = isempty(entries.medium) ? 0 : entries.medium[1]
+        vol_entries = entries.volume
+        if is_llb
+            site_volumes = [V / fill[e] for (V, e) in zip(entries.volume, entries.entry)]
+            shares = transposed(host_rows(only(magnet.heat.parts).rows), length(fill))
+            from_cells = on_device(SparseRows([[(shares.col[k], shares.weight[k] * ws.grid.dt / V) for k in shares.first[e]:shares.first[e + 1]-1]
+                                               for (e, V) in zip(entries.entry, site_volumes)]), backend, Float64)
+        else
+            from_cells = nothing
+        end
+        currents_buf = device_zeros(backend, F, size(poles.J)...)
+        E_after_buf = device_zeros(backend, F, length(poles.site_index))
+        follows_jumps = any(c -> c.S₁ != 0, Array(poles.coeff))
+    else
+        entry_ids, med_id, vol_entries = Int[], 0, Float64[]
+        from_cells, currents_buf, E_after_buf, follows_jumps = nothing, nothing, nothing, false
+    end
 
     i = findfirst(s -> s isa VoigtGyrotropyYeeState, ws.states)
-    gyrotropy, F = i === nothing ? nothing : ws.states[i], eltype(ws.E)
-    to_m = turns_with_magnet(gyrotropy) ? transposed(host_rows(gyrotropy.weights), length(magnet.m)) : SparseRows([Tuple{Int,Float64}[]])
+    gyrotropy = i === nothing ? nothing : ws.states[i]
+    to_m = turns_with_magnet(gyrotropy) ? transposed(host_rows(gyrotropy.weights), 3 * ncells_m) : SparseRows([Tuple{Int,Float64}[]])
     values = turns_with_magnet(gyrotropy) ? length(gyrotropy.partner) : 0
     light(entry) = !(first(entry) isa Union{DispersivePolesState,VoigtGyrotropyYeeState})
     accurate = F <: Complex ? ComplexF64 : Float64
-    kernels = (; columns! = optical_columns!(backend), load! = load_currents!(backend), slopes! = turn_slopes!(backend), to_m! = magnetization_slopes!(backend), heat! = drive_currents!(backend),
-               between! = middle_field!(backend), put! = put_sites!(backend), from_cells! = collect_energy!(backend), jump! = follow_jumps!(backend))
-    return YeeLightBack(ws, poles, gyrotropy, map(entries -> filter(light, entries), ws.schedule), device(Int32.(entries.entry)), entries.medium[1],
-                        gyrotropy === nothing ? nothing : gyrotropy.rate ./ 2, device_zeros(backend, F, size(poles.J)...), device_zeros(backend, F, length(poles.site_index)),
-                        device(entries.volume), device_zeros(backend, accurate, values), device_zeros(backend, Float64, 3, length(magnet.heat.number)),
+    kernels = (; columns! = optical_columns!(backend), spin_columns! = spin_optical_columns!(backend),
+               load! = load_currents!(backend), slopes! = turn_slopes!(backend), to_m! = magnetization_slopes!(backend),
+               heat! = drive_currents!(backend), between! = middle_field!(backend), put! = put_sites!(backend),
+               from_cells! = collect_energy!(backend), jump! = follow_jumps!(backend))
+    return YeeLightBack(ws, poles, gyrotropy, map(entries -> filter(light, entries), ws.schedule), device(Int32.(entry_ids)), med_id,
+                        gyrotropy === nothing ? nothing : gyrotropy.rate ./ 2, currents_buf, E_after_buf,
+                        device(vol_entries), device_zeros(backend, accurate, values), device_zeros(backend, Float64, 3, ncells_m),
                         SparseRows(device(Int32.(to_m.first)), device(Int32.(to_m.col)), device(accurate.(to_m.weight))),
-                        device_zeros(backend, Float64, length(entries.entry)), on_device(from_cells, backend, Float64), any(c -> c.S₁ != 0, Array(poles.coeff)),
+                        device_zeros(backend, Float64, length(entry_ids)), from_cells, follows_jumps,
                         SpinBack(spin_light(run.states), ws, run), kernels)
 end
 
@@ -327,39 +372,70 @@ function take_light_back!(b::YeeLightBack, record::LightRecord, start, from, to,
     return nothing
 end
 
+function set_spin_step!(b::YeeLightBack, m_next, reverse::Bool)
+    if turns_with_magnet(b.gyrotropy)
+        b.kernels.spin_columns!(b.gyrotropy.provider.m, m_next, reverse ? -1.0 : 1.0; ndrange = length(m_next))
+        set_values!(b.gyrotropy)
+        fill!(b.by_value, 0)
+    end
+    return nothing
+end
+
+function set_spin_field!(b::YeeLightBack, by_field)
+    s = b.spin
+    s === nothing || s.to_octants!(s.by_octant, s.from_cells.first, s.from_cells.col, s.from_cells.weight, by_field, 0; ndrange = size(s.by_octant))
+    return nothing
+end
+
 """
-    step_back!(b, record, l, info, watch)
+    step_back!(b, record, l, info, watch; on_H = nothing)
 
 Take μ back through the step `info` of the run, between the levels l and l + 1 of its record. It calls `watch` with E for the phase `EStep()`, then with H for `HStep()`.
+When `on_H` is given, it runs right after the curl of E (with `ws.H` holding μ_H after `DynamicLLG`) and before `watch(ws, HStep(), info)`.
 """
-function step_back!(b::YeeLightBack, record::LightRecord, l, info, watch::F) where {F}
+function step_back!(b::YeeLightBack, record::LightRecord, l, info, watch::F; on_H::G = nothing) where {F,G}
     (; ws, poles, gyrotropy, kernels) = b
-    J, rows, sites = poles.J, length(b.entry), length(poles.site_index)
-    drive_light!(b.spin, b, record, l, 1.0)
-    kernels.load!(b.currents, record.currents, b.entry, l + 1; ndrange = (size(J, 1), rows))
-    if gyrotropy !== nothing
-        foreach(x -> turn_currents!(gyrotropy, x, b.half), (J, b.currents))
-        g = gyrotropy
-        turns_with_magnet(g) &&
-            kernels.slopes!(b.by_value, J, b.currents, g.entry, g.medium, g.first, g.partner, g.rate, b.volume, poles.coeff; ndrange = rows)
-        foreach(x -> turn_currents!(gyrotropy, x, b.half), (J, b.currents))
+    if b.spin !== nothing
+        drive_light!(b.spin, b, record, l, 1.0)
+        run_phase!(b.curl.End, ws, EndStep(), info)
     end
-    part = eltype(J) <: Complex ? 0.25 : 0.5
-    drive() = kernels.heat!(J, b.currents, record.currents, b.entry, b.heat, poles.coeff, b.medium, l, part; ndrange = rows)
-    drive()
-    b.follows_jumps && kernels.jump!(J, ws.E, poles.E_prev, poles.site_index, poles.entry_first, poles.entry_medium, poles.coeff; ndrange = sites)
-    # The poles without what the curl brings. The curl of E then sees the mean of both ends of their step.
-    foreach(x -> poles.gather!(x, ws.E, poles.site_index; ndrange = sites), (b.E_after, poles.E_prev))
-    poles.update!(ws.E, poles.E_prev, J, poles.P, poles.p_abs, poles.q, poles.site_index, poles.site_eps, poles.entry_first, poles.entry_medium,
-                  poles.entry_fill, poles.npoles, poles.coeff, nothing, info.dt; ndrange = sites)
-    kernels.between!(ws.E, b.E_after, poles.E_prev, poles.site_index; ndrange = sites)
+    has_heat = b.from_cells !== nothing
+    if poles !== nothing
+        J, rows, sites = poles.J, length(b.entry), length(poles.site_index)
+        has_rec = record.currents !== nothing && rows > 0
+        has_rec && kernels.load!(b.currents, record.currents, b.entry, l + 1; ndrange = (size(J, 1), rows))
+        if gyrotropy !== nothing
+            turn_currents!(gyrotropy, J, b.half)
+            has_rec && turn_currents!(gyrotropy, b.currents, b.half)
+            g = gyrotropy
+            turns_with_magnet(g) && has_rec &&
+                kernels.slopes!(b.by_value, J, b.currents, g.entry, g.medium, g.first, g.partner, g.rate, b.volume, poles.coeff; ndrange = rows)
+            turn_currents!(gyrotropy, J, b.half)
+            has_rec && turn_currents!(gyrotropy, b.currents, b.half)
+        end
+        part = eltype(J) <: Complex ? 0.25 : 0.5
+        has_heat && kernels.heat!(J, b.currents, record.currents, b.entry, b.heat, poles.coeff, b.medium, l, part; ndrange = rows)
+        b.follows_jumps && kernels.jump!(J, ws.E, poles.E_prev, poles.site_index, poles.entry_first, poles.entry_medium, poles.coeff; ndrange = sites)
+        # The poles without what the curl brings. The curl of E then sees the mean of both ends of their step.
+        foreach(x -> poles.gather!(x, ws.E, poles.site_index; ndrange = sites), (b.E_after, poles.E_prev))
+        poles.update!(ws.E, poles.E_prev, J, poles.P, poles.p_abs, poles.q, poles.site_index, poles.site_eps, poles.entry_first, poles.entry_medium,
+                      poles.entry_fill, poles.npoles, poles.coeff, nothing, info.dt; ndrange = sites)
+        kernels.between!(ws.E, b.E_after, poles.E_prev, poles.site_index; ndrange = sites)
+    end
     watch(ws, EStep(), info)
     run_phase!(b.curl.H, ws, HStep(), info)
+    on_H === nothing || on_H(ws)
     watch(ws, HStep(), info)
-    kernels.put!(ws.E, poles.E_prev, poles.site_index; ndrange = sites)
+    poles === nothing || kernels.put!(ws.E, poles.E_prev, poles.site_index; ndrange = length(poles.site_index))
     run_phase!(b.curl.E, ws, EStep(), info)
     run_phase!(b.curl.End, ws, EndStep(), info)
-    drive()
-    drive_light!(b.spin, b, record, l + 1, -1.0)
+    if has_heat
+        part = eltype(poles.J) <: Complex ? 0.25 : 0.5
+        kernels.heat!(poles.J, b.currents, record.currents, b.entry, b.heat, poles.coeff, b.medium, l, part; ndrange = length(b.entry))
+    end
+    if b.spin !== nothing
+        drive_light!(b.spin, b, record, l + 1, -1.0)
+        run_phase!(b.curl.End, ws, EndStep(), info)
+    end
     return nothing
 end

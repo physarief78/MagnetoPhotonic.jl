@@ -18,6 +18,7 @@ include(joinpath(@__DIR__, "..", "oblique_models.jl"))
 include(joinpath(@__DIR__, "..", "magnet_models.jl"))
 include(joinpath(@__DIR__, "..", "design_models.jl"))
 include(joinpath(@__DIR__, "..", "switching_models.jl"))
+include(joinpath(@__DIR__, "..", "spin_models.jl"))
 
 "A 30 nm gold slab in a closed 3 µm box, an initial pulse, lagged electron heating and a ledger."
 function heated_line(backend)
@@ -304,6 +305,16 @@ end
             run = merge(base, (; θ = merge(base.θ, (; delay = base.θ.delay + extra_delay)), tstop = base.tstop + extra_delay))
             by_numbers(backend, precision) = collect(switching_check(run; backend, precision, differences = false).gradient)
             # In 3D a mesh takes other steps with fields in Float32, and the magnet with it.
+            double, single = (relative(by_numbers(MP.KernelAbstractions.CPU(), p), by_numbers(CUDABackend(), p)) for p in (Float64Precision(), MixedPrecision()))
+            @printf("%-19s Float64 %.1e   Float32 fields %.1e\n", name, double, single)
+            @test double < 1e-8
+            @test single < 1e-4
+        end
+    end
+    if isempty(ARGS) || "spin_gradient" in ARGS
+        for (name, run) in (("spin_yee_3d", spin_run(:circular; D = 3, after = 1e-14)),
+                            ("spin_mesh_3d", spin_mesh_run(:circular; after = 1e-14)))
+            by_numbers(backend, precision) = collect(switching_check(run; backend, precision, differences = false).gradient)
             double, single = (relative(by_numbers(MP.KernelAbstractions.CPU(), p), by_numbers(CUDABackend(), p)) for p in (Float64Precision(), MixedPrecision()))
             @printf("%-19s Float64 %.1e   Float32 fields %.1e\n", name, double, single)
             @test double < 1e-8

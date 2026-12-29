@@ -13,16 +13,22 @@
 #     by the field of the inverse Faraday effect, B = Σ_n Σ_r w_r E_{n−1}(x_r) × E_n(x_r), with β = w_r ∂f/∂B at the point x_r,
 #         μ_E += (ε∞M)⁻¹ Σ_r φ(x_r) β × [E_{n−1} − E_{n+1}](x_r) .
 #
-# The turn ∂ₜJ = ω_c m × J at the points x_q of a rule with the volumes w_q gives the derivatives by m, −ω_c/S w_q ∫ J(x_q) × μ_J(x_q) dt. This integral and those
-# with the sources are sums over the steps by the trapezoidal rule, so the gradient on a mesh is that for exact steps in time.
+# The turn ∂ₜJ = ω_c m × J at the points x_q of a rule with the volumes w_q gives the derivatives by m, −ω_c/S w_q ∫ J(x_q) × μ_J(x_q) dt.
+# The turn and source products use the transposed Runge–Kutta stages for DynamicLLG and the trapezoidal rule for FourTemperatureLLB.
 
 const MeshPoles = Union{DispersivePolesDGState,DispersivePolesDG3DState}
+function maybe_pole_state(ws::DGWorkspace)
+    i = findfirst(s -> s isa MeshPoles, ws.states)
+    return i === nothing ? nothing : ws.states[i]
+end
 pole_state(ws::DGWorkspace) = only(s for s in ws.states if s isa MeshPoles)
 
 "The elements of a medium among those of the poles."
 function magnet_elements(ws::DGWorkspace, medium)
+    poles = maybe_pole_state(ws)
+    poles === nothing && return Int[]
     (; mesh) = ws
-    return findall(k -> mesh.media[mesh.medium[k]] == medium, Int.(Array(pole_state(ws).elements)))
+    return findall(k -> mesh.media[mesh.medium[k]] == medium, Int.(Array(poles.elements)))
 end
 
 # ---------------------------------------------------------------------------------------
@@ -40,22 +46,45 @@ end
     @inbounds record[n, c, e, l] = q[n, c, Int(elements[e])]
 end
 
-function level_size(ws::DGWorkspace, medium)
-    values = nnodes(ws.mesh) * dimension(ws) * length(magnet_elements(ws, medium))
-    return sizeof(eltype(ws.q)) * values * (length(medium.poles) + (spin_light(ws.states) === nothing ? 0 : 1))
+# DynamicLLG needs J at the input of every stage, only in the elements of a turning magnet.
+# FourTemperatureLLB needs J at the time levels, including the initial one.
+current_samples(ws) = any(s -> s isa DynamicLLGState, ws.states) ? length(rk_method(ws).A) : 1
+
+function level_size(ws::DGWorkspace, medium; need_currents::Bool = true)
+    items, spin = magnet_elements(ws, medium), spin_light(ws.states)
+    N, D = nnodes(ws.mesh), dimension(ws)
+    cbytes = need_currents && !isempty(items) ? sizeof(eltype(ws.q)) * N * D * length(medium.poles) * length(items) * current_samples(ws) : 0
+    fbytes = spin === nothing ? 0 : sizeof(eltype(ws.q)) * N * D * length(spin.meter.elements)
+    return cbytes + fbytes
 end
 
-function LightRecord(ws::DGWorkspace, medium, levels)
+function LightRecord(ws::DGWorkspace, medium, levels; need_currents::Bool = true)
     (; mesh, backend) = ws
     items, spin, N, D = magnet_elements(ws, medium), spin_light(ws.states), nnodes(mesh), dimension(ws)
-    zeros_(size...) = device_zeros(backend, eltype(ws.q), size..., levels)
-    return LightRecord(zeros_(N, D, length(medium.poles), length(items)), spin === nothing ? nothing : zeros_(N, D, length(items)),
-                       to_device(backend, Int32.(items)), spin === nothing ? nothing : spin.meter.elements, keep_element_currents!(backend), keep_element_field!(backend))
+    zeros_(size...) = device_zeros(backend, eltype(ws.q), size...)
+    currents = if need_currents && !isempty(items)
+        stages = current_samples(ws)
+        zeros_(N, D, length(medium.poles), length(items), stages == 1 ? levels : stages * (levels - 1))
+    end
+    field = spin === nothing ? nothing : zeros_(N, D, length(spin.meter.elements), levels)
+    return LightRecord(currents, field,
+                       to_device(backend, Int32.(currents === nothing ? Int[] : items)),
+                       spin === nothing ? nothing : spin.meter.elements, keep_element_currents!(backend), keep_element_field!(backend))
 end
 
 function record!(r::LightRecord, ws::DGWorkspace, l)
+    r.currents === nothing || record_current!(r, ws, l)
+    record_spin_level!(r, ws, l)
+    return nothing
+end
+
+function record_current!(r, ws, l)
     first_copy = length(r.entry) ÷ ncopies(ws.mesh)
-    r.keep_currents!(r.currents, pole_state(ws).J, r.entry, first_copy, l, Val(dimension(ws)); ndrange = size(r.currents)[1:4])
+    r.keep_currents!(r.currents, pole_currents(ws), r.entry, first_copy, l, Val(dimension(ws)); ndrange = size(r.currents)[1:4])
+    return nothing
+end
+
+function record_spin_level!(r, ws::DGWorkspace, l)
     r.field === nothing || r.keep_field!(r.field, ws.q, r.site, l; ndrange = size(r.field)[1:3])
     return nothing
 end
@@ -319,7 +348,7 @@ drive_spin!(s::ElementSpinBack, q, part) =
 # ---------------------------------------------------------------------------------------
 # The derivatives by the magnetization.
 
-struct ElementTurnBack{G,I,R,A,V,B,C,S,Q,KS<:NamedTuple}
+struct ElementTurnBack{G,I,R,A,V,B,C,S,Q,Z<:Tuple,KS<:NamedTuple}
     gyrotropy::G                     # the state that sets the magnetization of the light that goes back
     items::I
     ratio::R                         # ω_c/S of the poles of the magnet
@@ -330,11 +359,13 @@ struct ElementTurnBack{G,I,R,A,V,B,C,S,Q,KS<:NamedTuple}
     by_m::C                          # and by the columns, 3 × cells
     to_m::S                          # SparseRows, cells × coefficients
     quadratic::Q                     # polynomials × points
+    sizes::Z                         # (Val(dimension), Val(nnodes))
     kernels::KS
 end
 
 "What gives the derivatives by the magnetization from the workspace `ws` of the light that goes back, or nothing if the magnetization does not turn the light."
 function ElementTurnBack(ws::DGWorkspace, medium, items, cells)
+    isempty(items) && return nothing
     (; mesh, backend) = ws
     i = findfirst(s -> s isa VoigtGyrotropyDGState && s.provider !== nothing, ws.states)
     i === nothing && return nothing
@@ -349,7 +380,9 @@ function ElementTurnBack(ws::DGWorkspace, medium, items, cells)
     return ElementTurnBack(gyrotropy, to_device(backend, Int32.(items)), device([ω[p, md] / coeff[p, md].S for p in eachindex(medium.poles)]), device(permutedims(φ)),
                            device(volume), zeros_(3, length(w), length(items)), zeros_(size(part.c)...), zeros_(3, cells),
                            on_device(transposed(host_rows(part.shares), cells), backend, Float64), part.quadratic,
-                           (; columns! = optical_columns!(backend), products! = turn_products!(backend), to_polynomials! = points_to_polynomials!(backend),
+                           (Val(dimension(ws)), Val(nnodes(mesh))),
+                           (; columns! = optical_columns!(backend), spin_columns! = spin_optical_columns!(backend),
+                            products! = turn_products!(backend), to_polynomials! = points_to_polynomials!(backend),
                             to_cells! = sparse_product!(backend)))
 end
 
@@ -396,7 +429,7 @@ add_turn_products!(t::ElementTurnBack, J, record, l, weight, sizes) =
 
 The light that goes back on a mesh through the magnet of the workspace `run` of a `model`, which took `nsteps` steps.
 """
-struct MeshLightBack{W,P,H<:ElementHeatBack,T,S}
+struct MeshLightBack{W,P,H,T,S}
     ws::W                            # the light μ, with −m and −k and without sources
     poles::P
     every::Int
@@ -409,13 +442,19 @@ end
 function MeshLightBack(model, run::DGWorkspace, nsteps, settings, options; reverse = true)
     (; backend, precision, units) = run
     magnet = magnet_of(run.states)
-    (; medium, every) = magnet.term
+    medium = magnet.term.medium
+    every = magnet isa FourTemperatureLLBState ? magnet.term.every : 1
     mesh = reverse ? reversed_ghosts(run.mesh) : run.mesh
     ws = _build_dg_workspace(played_model(model, magnet; reverse), mesh, settings, backend, precision, units, false, nothing; report = false, transposed = true)
-    poles, md = pole_state(ws), findfirst(==(medium), mesh.media)
-    coeff = Array(poles.coeff)[1:length(medium.poles), md]
-    return MeshLightBack(ws, poles, every, nsteps, ElementHeatBack(run, magnet, coeff), ElementTurnBack(ws, medium, magnet_elements(run, medium), length(magnet.cells)),
-                         ElementSpinBack(spin_light(run.states), run, medium))
+    poles = maybe_pole_state(ws)
+    heat = if magnet isa FourTemperatureLLBState
+        md = findfirst(==(medium), mesh.media)
+        ElementHeatBack(run, magnet, Array(poles.coeff)[1:length(medium.poles), md])
+    else
+        nothing
+    end
+    turn = poles === nothing ? nothing : ElementTurnBack(ws, medium, magnet_elements(run, medium), magnet_count(magnet))
+    return MeshLightBack(ws, poles, every, nsteps, heat, turn, ElementSpinBack(spin_light(run.states), run, medium))
 end
 
 light_back(model, run::DGWorkspace, nsteps, settings, options; reverse = true) = MeshLightBack(model, run, nsteps, settings, options; reverse)
@@ -471,6 +510,71 @@ function take_light_back!(b::MeshLightBack, record::LightRecord, start, from, to
     step_unwatched!(ws)
     products(from, 0.5)
     prepare_spin!(spin, record, level(from), 0, 1)
+    drive_spin!(spin, ws.q, 1.0)
+    return nothing
+end
+
+"""
+Transpose a two-register Runge–Kutta step without storing its stages. In reverse order the
+adjoints of the residual and field obey
+
+    pᵢ = Bᵢ λᵢ + Aᵢ₊₁ pᵢ₊₁,    λᵢ₋₁ = λᵢ + Δt Lᵀ pᵢ.
+
+Let wᵢ be pᵢ for λ ≡ 1. Store zᵢ = pᵢ/wᵢ in the field and λᵢ₋₁ − zᵢ in the residual.
+The usual stage kernels then advance zᵢ to zᵢ₋₁ with the coefficients below. The source
+product uses Δt wᵢ zᵢ at the original stage time. This preserves a weak sensitivity even
+when most contributions at different times cancel.
+"""
+function adjoint_stages(method)
+    (; A, B, C) = method
+    w = collect(B)
+    for i in length(w)-1:-1:1
+        w[i] += A[i + 1] * w[i + 1]
+    end
+    all(!iszero, w) || throw(ArgumentError("the adjoint Runge–Kutta step requires nonzero stage weights"))
+    return ntuple(length(w)) do j
+        i = length(w) + 1 - j
+        a = 1 - B[i] / w[i]
+        b = i == 1 ? 1.0 : B[i - 1] / w[i - 1]
+        (; a, b, weight = w[i], time = C[i])
+    end
+end
+
+const ADJOINT_LSRK5 = adjoint_stages(LSRK5)
+const ADJOINT_LSRK14 = adjoint_stages(LSRK14)
+
+function spin_rk_step!(b, record, l, n, watch::F) where {F}
+    (; ws, poles, turn) = b
+    dt = ws.mesh.dt
+    stages = rk_method(ws) === LSRK14 ? ADJOINT_LSRK14 : ADJOINT_LSRK5
+    for (i, stage) in enumerate(stages)
+        info = StageInfo(n, n * dt + stage.time * dt, stage.weight * dt, stage.a, stage.b)
+        if turn !== nothing
+            j = l * length(stages) + 1 - i
+            add_turn_products!(turn, poles.J, record, j, info.dt, turn.sizes)
+        end
+        watch(ws, RKStage(), info)
+        run_stage!(ws.schedule, ws, info)
+        finish_rk_stage!(ws, eltype(ws.q)(info.b))
+    end
+    finish_dg_step!(ws)
+    return nothing
+end
+
+"Take μ back through one Runge–Kutta step `n → n + 1` of a `DynamicLLG` run on a 3D mesh."
+function take_spin_light_back!(b::MeshLightBack, record::LightRecord, start, n, m_n, by_field_next, watch::F; reverse::Bool = true) where {F}
+    (; ws, turn, spin) = b
+    level(k) = k - start + 1
+    if turn !== nothing
+        turn.kernels.spin_columns!(turn.gyrotropy.provider.m, m_n, reverse ? -1.0 : 1.0; ndrange = length(m_n))
+        set_values!(turn.gyrotropy)
+        fill!(turn.by_point, 0)
+    end
+    spin === nothing || spin.kernels.to_points!(spin.by_point, spin.from_cells.first, spin.from_cells.col, spin.from_cells.weight, by_field_next, 0; ndrange = size(spin.by_point))
+    prepare_spin!(spin, record, level(n + 1), 1, 0)
+    drive_spin!(spin, ws.q, 1.0)
+    spin_rk_step!(b, record, level(n), n, watch)
+    prepare_spin!(spin, record, level(n), 0, 1)
     drive_spin!(spin, ws.q, 1.0)
     return nothing
 end

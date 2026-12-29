@@ -6,9 +6,10 @@
 # of each stretch. The way back repeats one stretch after the other from these copies, so it costs one more run at most, whatever the number of stretches.
 
 # What an objective can be differentiated by: all numbers of these two monitors.
-spectra(::MagnetTraceState, r) = NamedTuple{TRACE_NAMES}(r)
-spectra(::MagnetSnapshotState, r) = NamedTuple{SNAPSHOT_NAMES}(r)
+spectra(s::MagnetTraceState, r) = NamedTuple{trace_names(s.magnet)}(r)
+spectra(::MagnetSnapshotState, r) = haskey(r, :Te) ? NamedTuple{SNAPSHOT_NAMES}(r) : NamedTuple{SPIN_SNAPSHOT_NAMES}(r)
 const SNAPSHOT_NAMES = (:Te, :Tl, :Ts_TM, :Ts_RE, :m_TM, :m_RE, :m, :absorbed, :lost)
+const SPIN_SNAPSHOT_NAMES = (:m, :energy)
 
 "Whether two parts of a model hold the same numbers."
 same(a, b) = typeof(a) === typeof(b) && (fieldcount(typeof(a)) == 0 ? isequal(a, b) : all(i -> same(getfield(a, i), getfield(b, i)), 1:fieldcount(typeof(a))))
@@ -40,7 +41,7 @@ end
 "Throw an error if a parameter changes something in a model that the way back leaves as it is."
 function check_change(a::MaxwellModel, b::MaxwellModel, p)
     keep(what) = throw(ArgumentError("the parameter number $p of design_gradient changes $what. While the light changes the magnet, only the numbers of the sources, those of the " *
-                                     "Ferrimagnet and the strength of an InverseFaradayTorque can depend on the parameters"))
+                                     "Ferrimagnet or DynamicLLG, and the strength of an InverseFaradayTorque can depend on the parameters"))
     same(a.scene, b.scene) || keep("the scene")
     same(a.boundaries, b.boundaries) || keep("the boundaries")
     same(a.monitors, b.monitors) || keep("a monitor")
@@ -51,10 +52,18 @@ function check_change(a::MaxwellModel, b::MaxwellModel, p)
     end
     for (s, t) in zip(a.terms, b.terms)
         same(fixed_part(s), fixed_part(t)) || keep("a $(term_name(s))")
-        s isa FourTemperatureLLB || continue
-        g, h = s.magnet, t.magnet
-        g.curie_temperature == h.curie_temperature && g.switching == h.switching ||
-            keep("the Curie temperature or the switching rule of the Ferrimagnet, with which the model jumps")
+        if s isa FourTemperatureLLB
+            g, h = s.magnet, t.magnet
+            g.curie_temperature == h.curie_temperature && g.switching == h.switching ||
+                keep("the Curie temperature or the switching rule of the Ferrimagnet, with which the model jumps")
+        elseif s isa DynamicLLG
+            couples_cells.(s.law.energies) == couples_cells.(t.law.energies) || keep("which magnetic energies couple neighbouring cells")
+            s.law.temperature > 0 && s.initial isa SpinState && s.initial.steps != t.initial.steps &&
+                keep("the restart step of the DynamicLLG thermal noise")
+            # Compare each side to the centre. For T = x² at zero, both sides agree but √T has a cusp.
+            iszero(s.law.temperature) && !iszero(t.law.temperature) && throw(ArgumentError(
+                "design_gradient cannot vary the temperature of a DynamicLLG at zero (the thermal field scales as √T)"))
+        end
     end
     return nothing
 end
@@ -68,20 +77,25 @@ source_place(s::HuygensSurfaceSource) = (s.position, s.axis, s.box, s.sphere)
 "What the parameters must not change in a term."
 fixed_part(t) = t
 fixed_part(t::FourTemperatureLLB) = (t.medium, t.easy_axis, t.cell, t.every, t.step, t.initial, t.noise, t.seed, t.smooth)
+fixed_part(t::DynamicLLG) = (t.medium, t.cell, t.seed)
 fixed_part(t::InverseFaradayTorque) = (t.medium, t.wavelength)
 
-changes_magnet(model) = any(t -> t isa FourTemperatureLLB, all_terms(model))
+changes_magnet(model) = any(t -> t isa Union{FourTemperatureLLB,DynamicLLG}, all_terms(model))
 
 function check_switching(model)
+    has_poles = any(t -> t isa DispersivePoles, model.terms)
     for t in all_terms(model)
-        t isa DynamicLLG && throw(ArgumentError("design_gradient does not take a DynamicLLG yet, whose cells act on each other"))
-        t isa FourTemperatureLLB || continue
-        t.smooth || throw(ArgumentError("the FourTemperatureLLB jumps at the thresholds of its model, so its results have no derivatives: give it smooth = true"))
-        any(law -> law isa CriticalPoint, t.medium.poles) &&
-            throw(ArgumentError("design_gradient does not take a magnet with a CriticalPoint yet; use Drude and Lorentz poles for $(t.medium)"))
+        if t isa FourTemperatureLLB
+            t.smooth || throw(ArgumentError("the FourTemperatureLLB jumps at the thresholds of its model, so its results have no derivatives: give it smooth = true"))
+            any(law -> law isa CriticalPoint, t.medium.poles) &&
+                throw(ArgumentError("design_gradient does not take a magnet with a CriticalPoint yet; use Drude and Lorentz poles for $(t.medium)"))
+        elseif t isa DynamicLLG
+            has_poles && any(law -> law isa CriticalPoint, t.medium.poles) &&
+                throw(ArgumentError("design_gradient does not take a magnet with a CriticalPoint yet; use Drude and Lorentz poles for $(t.medium)"))
+        end
     end
-    changes_magnet(model) || throw(ArgumentError("the models of design_gradient need a FourTemperatureLLB each"))
-    foreach(t -> t isa Union{FourTemperatureLLB,LiveGyrotropy,InverseFaradayTorque} || reversed_term(t), (model.terms..., model.boundaries...))
+    changes_magnet(model) || throw(ArgumentError("the models of design_gradient need a FourTemperatureLLB or a DynamicLLG each"))
+    foreach(t -> t isa Union{FourTemperatureLLB,DynamicLLG,LiveGyrotropy,InverseFaradayTorque} || reversed_term(t), (model.terms..., model.boundaries...))
     any(m -> m isa Union{MagnetTrace,MagnetSnapshot}, model.monitors) || throw(ArgumentError("design_gradient needs a MagnetTrace or a MagnetSnapshot in the model"))
     return nothing
 end
@@ -121,16 +135,60 @@ end
 "The steps of a workspace up to the time `tstop` (s)."
 steps_until(ws, tstop) = max(0, ceil(Int, internal(ws.units, to_si(tstop, Time()), Time()) / time_step(ws) - 1e-9))
 
-function SwitchingRun(model, settings, tstop, options, stretch)
+"""
+    SpinRun
+
+A run with a [`DynamicLLG`](@ref), with copies of its state at `starts` and the record of the last
+stretch: the cell magnetizations `m`, the applied fields `applied`, and any `optical` fields.
+"""
+struct SpinRun{M,W,S,R,V,O,KA}
+    model::M
+    ws::W
+    magnet::S
+    nsteps::Int
+    step0::Int
+    starts::Vector{Int}
+    state::RunState
+    copies::Vector{Checkpoint}
+    record::R
+    m::Vector{V}
+    applied::Vector{V}
+    optical::Vector{O}
+    record_app!::KA
+end
+
+SwitchingRun(model, settings, tstop, options, stretch) = magnet_run(model, settings, tstop, options, stretch)
+
+"The adjoint replays the time grid of the base model. Each parameter must preserve that grid."
+check_gradient_step(::YeeWorkspace, settings, sides) = nothing
+function check_gradient_step(ws::DGWorkspace, settings, sides)
+    (; mesh, units) = ws
+    for side in sides, model in side.models
+        # Reuse the measured Maxwell limit. The pulse bandwidth or a material rate can still constrain dt.
+        limits = dg_step_limits(model, mesh, units, mesh.dt_limit, settings.courant, rk_method(ws))
+        limits.dt == mesh.dt || throw(ArgumentError(
+            "parameter $(side.p) of design_gradient changes the DG time step. Refine the mesh so the same step applies to both perturbations, or compare full forward runs."))
+    end
+    return nothing
+end
+
+function magnet_run(model, settings, tstop, options, stretch, sides = ())
     check_switching(model)
     check_solver(settings)
     ws = discretize(model, settings; options...)
+    check_gradient_step(ws, settings, sides)
     collect_memory(options.backend)
     magnet, state = magnet_of(ws.states), RunState(ws)
     check_magnet_place(ws, magnet)
-    (; every) = magnet.term
     nsteps = steps_until(ws, tstop)
     nsteps > 0 || throw(ArgumentError("design_gradient needs a tstop later than 0"))
+    return magnet isa FourTemperatureLLBState ?
+        build_llb_run(model, ws, magnet, state, nsteps, options, stretch) :
+        build_spin_run(model, ws, magnet, state, nsteps, options, stretch)
+end
+
+function build_llb_run(model, ws, magnet::FourTemperatureLLBState, state, nsteps, options, stretch)
+    (; every) = magnet.term
     length_ = min(nsteps, stretch === nothing ? stretch_length(ws, magnet, sizeof(state), options) : cld(stretch, every) * every)
     starts = collect(0:length_:nsteps - 1)
     windows = cld(length_, every)
@@ -144,12 +202,70 @@ function SwitchingRun(model, settings, tstop, options, stretch)
     return run
 end
 
-function watched_step!(ws, n)
-    step!(ws)
+function build_spin_run(model, ws, magnet::DynamicLLGState, state, nsteps, options, stretch)
+    need_c = needs_currents(ws, magnet)
+    length_ = min(nsteps, stretch === nothing ? stretch_length(ws, magnet, sizeof(state), options; need_currents = need_c) : max(1, stretch))
+    starts = collect(0:length_:nsteps - 1)
+    spin() = magnet.optical === nothing ? nothing : similar(magnet.optical)
+    rec = LightRecord(ws, magnet.term.medium, length_ + 1; need_currents = need_c)
+    step0 = magnet.term.initial isa SpinState ? magnet.term.initial.steps : 0
+    run = SpinRun(model, ws, magnet, nsteps, step0, starts, state, Checkpoint[], rec,
+                  [similar(magnet.spins.m) for _ in 0:length_], [similar(magnet.spins.m) for _ in 1:length_],
+                  [spin() for _ in 1:length_], record_applied!(ws.backend))
+    for (i, start) in enumerate(starts)
+        i < length(starts) && push!(run.copies, checkpoint(run.state, isempty(run.copies) ? nothing : last(run.copies)))
+        i < length(starts) ? foreach(n -> watched_step!(ws, n), start+1:starts[i + 1]) : run_stretch!(run, i, watched_step!)
+    end
+    return run
+end
+
+record_spin_level!(r, ws::YeeWorkspace, l) = record!(r, ws, l)
+
+"Record the currents that turn with the spins before each stage, including on checkpoint replay."
+function recorded_spin_step!(advance!::F, ws, n, record, k) where {F}
+    if ws isa DGWorkspace && record.currents !== nothing
+        offset = (k - 1) * length(rk_method(ws).A)
+        keep(stage) = record_current!(record, ws, offset + stage)
+        advance!(ws, n, keep)
+    else
+        advance!(ws, n)
+    end
+    record_spin_level!(record, ws, k + 1)
+    return nothing
+end
+
+function run_stretch!(run::SpinRun, i, advance!::F) where {F}
+    (; ws, magnet, record) = run
+    (; spins, stray) = magnet
+    start, stop = run.starts[i], stretch_end(run, i)
+    has_react = !isempty(stray.reaction.col)
+    is_yee = magnet.last !== nothing
+    record_spin_level!(record, ws, 1)
+    copyto!(run.m[1], spins.m)
+    for n in start+1:stop
+        k = n - start
+        is_yee && run.optical[k] !== nothing && copyto!(run.optical[k], magnet.optical)
+        recorded_spin_step!(advance!, ws, n, record, k)
+        copyto!(run.m[k + 1], spins.m)
+        !is_yee && run.optical[k] !== nothing && copyto!(run.optical[k], magnet.optical)
+        if has_react
+            run.record_app!(run.applied[k], spins.field, run.m[k], spins.middle, stray.reaction, spins.law.saturation; ndrange = length(spins.m))
+        else
+            copyto!(run.applied[k], spins.field)
+        end
+    end
+    KernelAbstractions.synchronize(ws.backend)
+    check_finite(ws)
+    return nothing
+end
+
+function watched_step!(ws, n, before_stage::F = nothing) where {F}
+    before_stage === nothing ? step!(ws) : step_with_stages!(ws, before_stage)
     n % 1024 == 0 && check_finite(ws)
     return nothing
 end
 repeated_step!(ws, n) = (step_unwatched!(ws); nothing)
+repeated_step!(ws, n, before_stage::F) where {F} = (step_unwatched!(ws, before_stage); nothing)
 
 "The last step of stretch i of a run."
 stretch_end(run, i) = i < length(run.starts) ? run.starts[i + 1] : run.nsteps
@@ -189,7 +305,7 @@ const RECORD_SHARE = 0.4
 How many steps the record of a stretch can hold: a multiple of the steps in a window of the magnet. The light that goes back needs about as much memory as the
 `state` of the run.
 """
-function stretch_length(ws, magnet, state, options)
+function stretch_length(ws, magnet::FourTemperatureLLBState, state, options)
     (; every, medium) = magnet.term
     free = something(free_memory(options.backend), 0.5 * Sys.free_memory())
     cells = length(magnet.cells) * (sizeof(eltype(magnet.cells)) + 3 * sizeof(field_type(options.precision)))
@@ -197,14 +313,31 @@ function stretch_length(ws, magnet, state, options)
     return max(1, floor(Int, RECORD_SHARE * max(0.0, free - state) / window)) * every
 end
 
+function stretch_length(ws, magnet::DynamicLLGState, state, options; need_currents::Bool = true)
+    free = something(free_memory(options.backend), 0.5 * Sys.free_memory())
+    n = length(magnet.spins.m)
+    opt = magnet.optical === nothing ? 0 : 3 * sizeof(field_type(options.precision))
+    per_step = level_size(ws, magnet.term.medium; need_currents) + n * (2 * sizeof(NTuple{3,Float64}) + opt)
+    return max(1, floor(Int, RECORD_SHARE * max(0.0, free - state) / max(1, per_step)))
+end
+
 "Warn if the magnet reaches into an absorbing layer of a Yee grid, in which the light that goes back is another one."
-function check_magnet_place(ws::YeeWorkspace{N}, magnet) where {N}
+function check_magnet_place(ws::YeeWorkspace{N}, magnet::FourTemperatureLLBState) where {N}
     (; grid, model) = ws
     places = magnet_entries(ws, magnet.term.medium).place
     for a in 1:N
         x = [(ax = grid.axes[a]; I[4] == a ? (ax.nodes_si[I[a]] + ax.nodes_si[I[a] + 1]) / 2 : ax.nodes_si[I[a]]) for I in places]
         any(x -> inside_cpml(model, grid, a, x), extrema(x)) && @warn "The magnet reaches into the CPML along :$(AXIS_NAMES[a]). " *
             "The derivatives of design_gradient are only approximate for the light that it absorbs there."
+    end
+    return nothing
+end
+function check_magnet_place(ws::YeeWorkspace{N}, magnet::DynamicLLGState) where {N}
+    (; grid, model) = ws
+    for a in 1:N
+        any(c -> inside_cpml(model, grid, a, cell_centre(magnet.grid, c)[a]), magnet.coupling.number) &&
+            @warn "The magnet reaches into the CPML along :$(AXIS_NAMES[a]). " *
+                  "The derivatives of design_gradient are only approximate for the light that it absorbs there."
     end
     return nothing
 end
@@ -217,8 +350,8 @@ check_magnet_place(::DGWorkspace, magnet) = nothing
     design_gradient(f, model, θ, settings::YeeFDTD; tstop, steps = nothing, backend = CPU(), precision = Float64Precision(), verbose = false)
         ->  (; value, gradient, unsettled, results)
 
-The value of an objective and its derivatives by parameters θ of the light and of the magnet, for a run in which a pulse heats and switches the magnet of a
-[`FourTemperatureLLB`](@ref):
+The value of an objective and its derivatives by parameters θ of the light and of the magnet, for a run in which light changes the magnet of a
+[`FourTemperatureLLB`](@ref) or a [`DynamicLLG`](@ref):
 
 ```julia
 model(θ) = MaxwellModel(scene;
@@ -229,23 +362,27 @@ model(θ) = MaxwellModel(scene;
 ```
 
 `model(θ)` returns the [`MaxwellModel`](@ref), or a tuple of models, for parameters θ: a number, an array, or a tuple or named tuple of them. They may set the numbers
-of the sources, those of the [`Ferrimagnet`](@ref) but its Curie temperature, and the strength of an [`InverseFaradayTorque`](@ref). The rest of the model stays the same.
-`gradient` has the form of θ. The objective `f` takes the results of the monitors, and may use all numbers of a [`MagnetTrace`](@ref) and of a [`MagnetSnapshot`](@ref).
+of the sources, the strength of an [`InverseFaradayTorque`](@ref), and the parameters of the magnet: for a [`FourTemperatureLLB`](@ref), the constants of its
+[`Ferrimagnet`](@ref) other than its Curie temperature (with `smooth = true` and a fixed initial configuration); for a [`DynamicLLG`](@ref), its saturation, damping,
+gyromagnetic ratio, demagnetization factors, positive temperature, initial magnetization direction, and the parameters of any [`MagneticEnergy`](@ref) (built-in or custom).
+For a thermal gradient keep the seed and the step counter of an initial [`SpinState`](@ref) fixed. This differentiates a single realization of the noise.
+The rest of the model stays the same. `gradient` has the form of θ. The objective `f` takes the results of the monitors, and may use all numbers of a [`MagnetTrace`](@ref)
+and of a [`MagnetSnapshot`](@ref).
 
-The derivatives go back through all steps of the run. The Maxwell equations do it by reciprocity: light with the magnetization reversed, which the magnet drives in the places and at the
-times at which it took heat. For the equations of the magnet, each cell takes its steps again with numbers that carry their derivatives. So the gradient is that of
-the numbers which the run returns, to about nine digits, and there is no light `unsettled` at `tstop`. The magnet needs `smooth = true`.
+The derivatives go back through all steps of the run. The Maxwell equations do it by reciprocity: light with the magnetization reversed, driven by the heat or magnetization
+change taken by the magnet. For a [`FourTemperatureLLB`](@ref), each cell replays its steps with forward-mode duals; for a [`DynamicLLG`](@ref), the coupled cells run
+through the analytic transpose of the implicit-midpoint LLG step and nested derivatives of the magnetic energies. These are finite-time objectives.
+`unsettled` is always zero here and does not measure convergence with respect to `tstop` or the time step.
 
-A gradient takes the time of two to three runs with any number of parameters of the light, and a little more for each constant of the magnet. A magnet of many cells costs more: on a
-graphics card that is slow in `Float64` (RTX 3050), four runs with 1,800 cells and seven with 14,400, and 0.4 and 0.8 runs for each constant. The light that goes back takes the memory
-of a second run, and the record of the run up to 40 % of what is free then.
+The cost depends on the number of magnetic parameters and on how much history fits in memory. The reverse light solve needs a second workspace.
+The default record length targets 40 % of the remaining memory. Longer runs replay the intervening steps from checkpoints.
 
-Some picoseconds after a pulse a cell has either switched or not. So the late mean of m over many cells is nearly a staircase: its derivative comes from the few cells that are close to
-their threshold just then, and says little about larger changes of the pulse. Temperatures, or m soon after the pulse, change more evenly.
+Some picoseconds after a pulse a [`FourTemperatureLLB`](@ref) cell has either switched or not. So the late mean of m over many cells is nearly a staircase: its derivative
+comes from the few cells that are close to their threshold just then, and says little about larger changes of the pulse. Temperatures, or m soon after the pulse, change more
+evenly.
 
 The models for θ ± 10⁻⁶|θ| give the changes in the sources and magnetic constants. Supply `steps` for other increments or when a parameter is zero.
 Match the structure of θ, including field names and array sizes. The two perturbed values must be finite and distinct in Float64.
-Keep the initial magnetic configuration fixed, including any function that selects the initial orientation.
 """
 function design_gradient(f, model, θ, settings::YeeFDTD; tstop, steps = nothing, backend = CPU(), precision::PrecisionPolicy = Float64Precision(),
                          units::OpticalUnits = OpticalUnits(), verbose::Bool = false)
@@ -263,24 +400,34 @@ function switching_gradient(f, model, θ, settings; tstop, steps, options, stret
     models = design_models(model, θ)
     here = models(x)
     any(changes_magnet, here) || throw(ArgumentError(
-        "the derivatives by shapes need a mesh that follows them: use NodalDGTD, or a DesignRegion on the Yee grid. Those by the light need a magnet that it changes, a FourTemperatureLLB"))
+        "the derivatives by shapes need a mesh that follows them: use NodalDGTD, or a DesignRegion on the Yee grid. Those by the light need a magnet that it changes, a FourTemperatureLLB or a DynamicLLG"))
     widths = steps === nothing ? nothing : matching_parameters(θ, steps, "the steps of design_gradient")
     sides = parameter_sides(models, x, widths)
-    runs = map(m -> SwitchingRun(m, settings, tstop, options, stretch), here)
-    seen = map(objective_view, runs)
-    value, slopes = objective_slopes(f, seen)
-    gradient = zeros(length(x))
-    for i in eachindex(runs)
-        beside_ = [(; s.p, s.width, models = map(m -> m[i], s.models)) for s in sides]
-        go_back!(gradient, runs[i], seen[i], slopes[i], beside_, settings, options; reverse)
-        give_back!(runs[i])
+    neighbours = ntuple(i -> [(; s.p, s.width, models = map(m -> m[i], s.models)) for s in sides], length(here))
+    pending = Union{SwitchingRun,SpinRun}[]
+    try
+        runs = map(here, neighbours) do model, two
+            run = magnet_run(model, settings, tstop, options, stretch, two)
+            push!(pending, run)
+            run
+        end
+        seen = map(objective_view, runs)
+        value, slopes = objective_slopes(f, seen)
+        gradient = zeros(length(x))
+        for i in eachindex(runs)
+            go_back!(gradient, runs[i], seen[i], slopes[i], neighbours[i], settings, options; reverse)
+            give_back!(popfirst!(pending))
+        end
+        all(isfinite, gradient) || throw(ArgumentError("design_gradient produced a nonfinite switching gradient"))
+        return (; value, gradient = with_parameters(θ, gradient), unsettled = 0.0, results = map(r -> r.results, seen))
+    finally
+        # An invalid objective or a failure in a later model must also release earlier device records.
+        foreach(give_back!, pending)
     end
-    all(isfinite, gradient) || throw(ArgumentError("design_gradient produced a nonfinite switching gradient"))
-    return (; value, gradient = with_parameters(θ, gradient), unsettled = 0.0, results = map(r -> r.results, seen))
 end
 
 "What the objective needs of a run. It can use the monitors of the magnet only."
-function objective_view(run::SwitchingRun)
+function objective_view(run::Union{SwitchingRun,SpinRun})
     (; ws) = run
     monitors = map(s -> s isa Union{MagnetTraceState,MagnetSnapshotState} ? s : nothing, ws.monitors)
     return (; ws.model, monitors, results = results(ws), ws.units, grid = grid_of(ws), others = "a MagnetTrace or a MagnetSnapshot while the light changes the magnet")
@@ -311,9 +458,9 @@ struct WayBack{R,M,L,S,T}
 end
 
 "The way back of a run, at its end. `gradient` gets what the parameters change after the run."
-function WayBack(run::SwitchingRun, seen, slopes, sides, gradient, settings, options; reverse)
+function WayBack(run::Union{SwitchingRun,SpinRun}, seen, slopes, sides, gradient, settings, options; reverse)
     (; ws, magnet, nsteps) = run
-    way = MagnetBack(ws, magnet, sides)
+    way = magnet isa FourTemperatureLLBState ? MagnetBack(ws, magnet, sides) : LLGBack(ws, magnet, sides)
     of(kind) = [(seen.monitors[k], slopes[monitor_name(k)]) for k in keys(seen.monitors) if seen.monitors[k] isa kind]
     final = magnetic_state(ws)
     foreach(((s, d),) -> add_snapshot!(way, gradient, final, s, d, ws.backend), of(MagnetSnapshotState))
@@ -321,7 +468,7 @@ function WayBack(run::SwitchingRun, seen, slopes, sides, gradient, settings, opt
 end
 
 "Take the way back through window w of a stretch that starts with the step `start` and whose record the run holds."
-function take_back!(back::WayBack, start, w; reverse = true)
+function take_back!(back::WayBack{<:SwitchingRun}, start, w; reverse = true)
     (; run, magnet, light, sources, traces) = back
     (; ws, nsteps) = run
     every, dt = run.magnet.term.every, time_step(ws)
@@ -335,10 +482,51 @@ function take_back!(back::WayBack, start, w; reverse = true)
     return nothing
 end
 
+"Take the way back through step n of a SpinRun stretch starting at `start`."
+function take_spin_step_back!(back::WayBack{<:SpinRun,<:LLGBack,<:YeeLightBack}, start, n; reverse = true)
+    (; run, magnet, light, sources, traces) = back
+    (; ws, nsteps, step0) = run
+    dt = time_step(ws)
+    dt_si = si(ws.units, dt, Time())
+    k = n - start + 1
+    set_spin_step!(light, run.m[k], reverse)
+    watch(w, phase, info) = foreach(c -> add_products!(c, w, phase, info), sources)
+    on_H(w) = begin
+        add_traces!(magnet, traces, n + 1, nsteps)
+        spin_step_back!(magnet, w.H, run.m[k], run.applied[k], run.optical[k], step0 + n + 1, dt_si)
+        add_turn!(magnet, magnetization_slopes(light), run.m[k])
+    end
+    step_back!(light, run.record, k, StepInfo(n, n * dt, dt), watch; on_H)
+    set_spin_field!(light, magnet.by_field)
+    return nothing
+end
+
+function take_spin_step_back!(back::WayBack{<:SpinRun,<:LLGBack,<:MeshLightBack}, start, n; reverse = true)
+    (; run, magnet, light, sources, traces) = back
+    (; ws, nsteps, step0) = run
+    dt = time_step(ws)
+    dt_si = si(ws.units, dt, Time())
+    k = n - start + 1
+    add_traces!(magnet, traces, n + 1, nsteps)
+    spin_step_back!(magnet, light.ws.q, run.m[k], run.applied[k], run.optical[k], step0 + n + 1, dt_si)
+    watch(w, phase, info) = foreach(c -> add_products!(c, w, phase, info), sources)
+    take_spin_light_back!(light, run.record, start, n, run.m[k], magnet.by_field, watch; reverse)
+    add_turn!(magnet, magnetization_slopes(light), run.m[k])
+    return nothing
+end
+
 "Give back the memory of the record, a large part of the device's. The run cannot be used for a way back after that."
-function give_back!(run::SwitchingRun)
-    (; currents, field) = run.record
-    foreach(x -> x === nothing || KernelAbstractions.unsafe_free!(x), (currents, field, run.cells..., run.optical...))
+function give_back!(run::Union{SwitchingRun,SpinRun})
+    release(x) = x === nothing || KernelAbstractions.unsafe_free!(x)
+    release(run.record.currents)
+    release(run.record.field)
+    foreach(release, run.optical)
+    if run isa SpinRun
+        foreach(release, run.m)
+        foreach(release, run.applied)
+    else
+        foreach(release, run.cells)
+    end
     return nothing
 end
 
@@ -354,6 +542,27 @@ function go_back!(gradient, run::SwitchingRun, seen, slopes, sides, settings, op
         foreach(w -> take_back!(back, starts[i], w; reverse), cld(stretch_end(run, i) - starts[i], run.magnet.term.every):-1:1)
     end
     add_traces!(back.magnet, back.traces, 0, nsteps)
+    add_magnet_changes!(gradient, back.magnet, ws)
+    foreach(c -> gradient[c.p] += total_change(c), back.sources)
+    return nothing
+end
+
+function go_back!(gradient, run::SpinRun, seen, slopes, sides, settings, options; reverse)
+    (; ws, starts, nsteps) = run
+    back = WayBack(run, seen, slopes, sides, gradient, settings, options; reverse)
+    for i in length(starts):-1:1
+        if i < length(starts)
+            restore!(run.state, run.copies[i])
+            run_stretch!(run, i, repeated_step!)
+        end
+        for n in stretch_end(run, i)-1:-1:starts[i]
+            take_spin_step_back!(back, starts[i], n; reverse)
+        end
+    end
+    add_traces!(back.magnet, back.traces, 0, nsteps)
+    if back.magnet.μ_last !== nothing
+        back.magnet.kernels.flush_last!(back.light.ws.H, back.magnet.μ_last, back.magnet.state.coupling.site; ndrange = length(back.magnet.μ_last))
+    end
     add_magnet_changes!(gradient, back.magnet, ws)
     foreach(c -> gradient[c.p] += total_change(c), back.sources)
     return nothing

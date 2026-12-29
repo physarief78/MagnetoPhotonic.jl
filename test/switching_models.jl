@@ -127,7 +127,7 @@ function switching_check(run; backend = BACKEND, precision = Float64Precision(),
     value(θ) = run.objective(solve!(discretize(run.model(θ), run.settings; options...); run.tstop))
     back = MP.switching_gradient(run.objective, run.model, run.θ, run.settings; run.tstop, steps = nothing, options, kw...)
     n = length(run.θ)
-    ways = together ? ((1.0, -0.7, 0.4, 0.9, -0.5, 0.6)[1:n],) : ntuple(i -> ntuple(j -> Float64(i == j), n), n)
+    ways = together ? ((1.0, -0.7, 0.4, 0.9, -0.5, 0.6, -0.35, 0.8)[1:n],) : ntuple(i -> ntuple(j -> Float64(i == j), n), n)
     gradient = map(d -> sum(d .* values(back.gradient) .* values(run.θ)), ways)
     differences || return (; back.value, gradient)
     slopes = map(ways) do d

@@ -116,12 +116,21 @@ end
     return here + joint_energy(Base.tail(energies), m, m′, r, M_s)
 end
 
+"Tag for the inner dual numbers that turn a MagneticEnergy into an effective field."
+struct EnergyTag end
+
+# Keep EnergyTag outside any outer ForwardDiff.Tag when differentiating energy fields.
+ForwardDiff.:≺(::Type{<:ForwardDiff.Tag}, ::Type{EnergyTag}) = true
+ForwardDiff.:≺(::Type{EnergyTag}, ::Type{<:ForwardDiff.Tag}) = false
+
 "The gradient of f at the three numbers m, by forward differentiation."
 @inline function gradient(f::F, m::NTuple{3,T}) where {F,T}
-    y = f((Dual(m[1], one(T), zero(T), zero(T)), Dual(m[2], zero(T), one(T), zero(T)), Dual(m[3], zero(T), zero(T), one(T))))
+    y = f((Dual{EnergyTag}(m[1], one(T), zero(T), zero(T)),
+           Dual{EnergyTag}(m[2], zero(T), one(T), zero(T)),
+           Dual{EnergyTag}(m[3], zero(T), zero(T), one(T))))
     return slopes(y, T)
 end
-@inline slopes(y::Dual, ::Type{T}) where {T} = (partials(y, 1), partials(y, 2), partials(y, 3))
+@inline slopes(y::Dual{EnergyTag}, ::Type{T}) where {T} = (partials(y, 1), partials(y, 2), partials(y, 3))
 @inline slopes(y, ::Type{T}) where {T} = (zero(T), zero(T), zero(T))              # no energy depends on m
 
 "The field (T) of the energies of a cell by itself on its magnetization m."

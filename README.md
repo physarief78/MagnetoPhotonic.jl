@@ -1,6 +1,6 @@
 # MagnetoPhotonic.jl
 
-> **Branch `v1-dev` through Stop 6.1.** Use one `MaxwellModel` with `YeeFDTD` on
+> **Branch `v1-dev` through Stop 6.3.** Use one `MaxwellModel` with `YeeFDTD` on
 > Cartesian grids in 1D–3D or `NodalDGTD` on supplied or generated triangles and tetrahedra.
 > Load Gmsh for [automatic DG meshing](test/gmsh/README.md). The
 > [disk example](examples/automatic_mesh.jl) builds both solvers from the same scene.
@@ -172,7 +172,7 @@
 > too. Surfaces that move must keep away from sources, ports, absorbing layers, films and the surfaces of monitors, by at least two elements. `moved_mesh` moves a mesh in the
 > same way for other uses. See [a gold rod beside a magnet](examples/dimer_design.jl), whose search makes one side dark.
 >
-> If light heats and switches the magnet of a `FourTemperatureLLB`, the numbers of the pulse and of the magnet are the parameters, in both solvers:
+> If light changes the magnet of a `FourTemperatureLLB` or a `DynamicLLG`, the numbers of the pulse and of the magnet are the parameters, in both solvers:
 >
 > ```julia
 > magnet = FourTemperatureLLB(gdfeco; easy_axis = :x, smooth = true)
@@ -180,10 +180,15 @@
 > (; value, gradient) = design_gradient(r -> r.final.m_TM[1, 1], model, (amplitude = 2.6e8, duration = 50e-15), YeeFDTD(dx = 2e-9); tstop = 300e-15)
 > ```
 >
-> Use `smooth = true` for the switching gradient and keep the initial magnetic configuration fixed. With a zero parameter, supply
-> `steps` with the same field names and array sizes as the parameters. Each step must yield two distinct finite perturbations.
-> The gradient goes back through all steps of the light and of the magnet. See [how much light it takes to switch a film](examples/switching_threshold.jl), and which numbers of the
-> magnet decide it.
+> Use `smooth = true` for `FourTemperatureLLB` and keep its initial configuration fixed. For `DynamicLLG`, vary the `SpinLaw` parameters, initial directions,
+> built-in or custom `MagneticEnergy` parameters and nonzero `InverseFaradayTorque.strength` on 1D–3D Yee grids or 3D `NodalDGTD` meshes.
+> The gradient includes dark evolution in `MagnetSnapshot(after = …)`. A thermal gradient follows one noise realization. Keep the seed and restart step
+> fixed and vary temperature only above zero. See [how much light it takes to switch a film](examples/switching_threshold.jl)
+> and [coherent optical excitation of a standing magnon](examples/magnon_design.jl).
+>
+> For a zero parameter, supply `steps` with the same field names and array sizes as the parameters. Each step must yield two distinct finite perturbations.
+> Both must preserve the DG time step. If a pulse sets that step on a coarse mesh, refine the mesh or compare full forward runs.
+> For magnetic objectives `unsettled` is always zero. Check the observation time and time-step convergence separately.
 >
 > For density and shape gradients, check `unsettled` before using a result. It compares the gradient at the end of the run
 > with the gradient a tenth of the run earlier. If a nonzero gradient falls to zero, the relative change is `Inf`.

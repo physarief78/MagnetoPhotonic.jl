@@ -170,17 +170,20 @@ Base.getindex(x::NoGradient, i...) = no_gradient(x)
 no_gradient(x::NoGradient) = throw(ArgumentError(
     "the objective uses the $(getfield(x, :monitor)) :$(getfield(x, :name)), which design_gradient cannot differentiate by. It can use $(getfield(x, :others))"))
 
-"How many real numbers the arrays in x hold."
+"How many real numbers the arrays and scalars in x hold."
+count_numbers(::Real) = 1
 count_numbers(x::AbstractArray{<:Real}) = length(x)
 count_numbers(x::AbstractArray{<:Complex}) = 2length(x)
 count_numbers(x::NamedTuple) = sum(count_numbers, x; init = 0)
 
 "These numbers one after the other: of a complex array first the real and then the imaginary parts."
+numbers(x::Real) = [Float64(x)]
 numbers(x::AbstractArray{<:Real}) = vec(x)
 numbers(x::AbstractArray{<:Complex}) = [real.(vec(x)); imag.(vec(x))]
 numbers(x::NamedTuple) = reduce(vcat, map(numbers, values(x)); init = Float64[])
 
 "The structure x with other numbers."
+with_numbers(::Real, v) = only(v)
 with_numbers(x::AbstractArray{<:Real}, v) = reshape(v[eachindex(v)], size(x))
 with_numbers(x::AbstractArray{<:Complex}, v) = (n = length(x); reshape(complex.(v[1:n], v[n+1:2n]), size(x)))
 function with_numbers(x::NamedTuple{names}, v) where {names}
@@ -313,17 +316,20 @@ function mark_tangent(x, seed::ForwardDiff.Dual{Tag,V,N}) where {Tag,V,N}
     return ForwardDiff.Dual{Tag}(x, markers)
 end
 
+array_lengths(::Real) = [1]
 array_lengths(x::AbstractArray) = [count_numbers(x)]
 array_lengths(x::NamedTuple) = reduce(vcat, map(array_lengths, values(x)); init = Int[])
 
-"The arrays in x for which those in the same places of `hits` hold more than zeros, or nothing."
+"The arrays and scalars in x for which those in the same places of `hits` hold more than zeros, or nothing."
+picked(x::Real, hits) = iszero(hits) ? nothing : x
 picked(x::AbstractArray, hits) = all(iszero, hits) ? nothing : x
 function picked(x::NamedTuple, hits)
     found = filter(p -> last(p) !== nothing, [name => picked(x[name], hits[name]) for name in keys(x)])
     return isempty(found) ? nothing : NamedTuple(found)
 end
 
-"The structure x with the arrays that `new` holds in the same places."
+"The structure x with the arrays and scalars that `new` holds in the same places."
+with_arrays(::Real, new) = new
 with_arrays(x::AbstractArray, new) = new
 with_arrays(x::NamedTuple, new) = merge(x, NamedTuple{keys(new)}(map(name -> with_arrays(x[name], new[name]), keys(new))))
 

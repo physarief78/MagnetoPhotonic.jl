@@ -212,9 +212,12 @@ Surfaces that move must keep away from sources, monitors on surfaces, ports, fil
 it is there. A magnet may move if its magnetization is uniform. The first run may use [`ADER_LTS`](@ref), with a gradient that is right to about 10⁻⁴. The
 second one takes Runge–Kutta steps.
 
-If the light changes the magnet of a [`FourTemperatureLLB`](@ref), the parameters are the numbers of the sources and of the magnet in place of the shapes, and the objective
-takes the results of a [`MagnetTrace`](@ref) or a [`MagnetSnapshot`](@ref). The method for [`YeeFDTD`](@ref) explains it, with its keyword `steps`. On a mesh this gradient too
-is that for exact steps in time. In tests it agreed with differences of whole runs to between 10⁻⁹ and 4 · 10⁻⁶.
+If the light changes the magnet of a [`FourTemperatureLLB`](@ref) or a [`DynamicLLG`](@ref), the parameters are the numbers of the sources and of the magnet in place of the shapes,
+and the objective takes the results of a [`MagnetTrace`](@ref) or a [`MagnetSnapshot`](@ref). The method for [`YeeFDTD`](@ref) explains the keyword `steps`.
+On a mesh the `DynamicLLG` source and gyrotropy products use transposed Runge–Kutta stages. When the magnet turns the pole currents,
+the record keeps those currents in the magnetic elements at each stage. The checkpoint spacing accounts for this storage.
+The `FourTemperatureLLB` products use trapezoidal time integration. Check convergence under refinement.
+Both parameter perturbations must preserve the DG time step. A pulse can set this step on a coarse 3D mesh.
 """
 function design_gradient(f, model, θ, settings::NodalDGTD; tstop, steps = nothing, backend = CPU(), precision::PrecisionPolicy = Float64Precision(),
                          units::OpticalUnits = OpticalUnits(), tolerance = 1e-6, verbose::Bool = false)

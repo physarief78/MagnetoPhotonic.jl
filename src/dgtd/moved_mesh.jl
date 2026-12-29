@@ -74,10 +74,12 @@ part_shift(::SurfacePart, s::Cylinder, t, x, size) = ntuple(3) do a
     a == s.axis ? stretch(x[a], s, t, a, size) : t.center[a] - s.center[a] + (x[a] - s.center[a]) * (t.radius / s.radius - 1)
 end
 function part_shift(p::SurfacePart, s::Polygon, t, x::NTuple{N}, size) where {N}
-    (b, c), flat = across(s.axis), (NaN, NaN)
-    if p.kind === :edge
+    b, c = across(s.axis)
+    flat = if p.kind === :edge
         u, (from, to), (from′, to′) = clamp(along_edge(p, s, x), 0.0, 1.0), edge(s, p.number), edge(t, p.number)
-        flat = (1 - u) .* (from′ .- from) .+ u .* (to′ .- to)
+        (1 - u) .* (from′ .- from) .+ u .* (to′ .- to)
+    else
+        (NaN, NaN)
     end
     return ntuple(a -> a == b ? flat[1] : a == c ? flat[2] : stretch(x[a], s, t, a, size), Val(N))
 end
@@ -296,7 +298,8 @@ function moved_points(g::MeshMotion{N}, shapes) where {N}
     after = reduce(vcat, groups; init = Shape[])
     length(after) == length(g.shapes) || throw(ArgumentError("a shape reaches the end of a periodic axis in one of the two models only: make a new mesh"))
     u = zeros(N, length(points))
-    for (v, place) in g.still
+    for v in sort!(collect(keys(g.still)); by = v -> (g.still[v] != "in an absorbing layer", v))
+        place = g.still[v]
         for (i, part) in get(g.parts, v, ())
             g.changing[i] || continue
             shift = part_shift(part, g.shapes[i], after[i], points[v], g.size)

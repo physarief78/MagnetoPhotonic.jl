@@ -169,6 +169,9 @@ end
 switching_runs() = (switching_run(:film; behind = gold_cp()), switching_run(:circular; D = 3), switching_run(:oblique), switching_mesh_run(:film), switching_mesh_run(:circular),
                     switching_mesh_run(:oblique), switching_mesh_run(:dipole), switching_mesh_run(:guide))
 
+"Coupled Maxwell-DynamicLLG runs whose reverse steps go back through the magnet on Yee grids and 3D meshes."
+spin_runs() = (spin_run(:film), spin_run(:circular; D = 3), spin_run(:sphere), spin_mesh_run(:circular), spin_mesh_run(:sphere))
+
 "DG meshes that follow the fields."
 changing_models() = (first(build(; stepper = LOCAL_STEPS.stepper, refinement = RefinementPolicy(amplitude = 1.0))) for build in (dg_cell, dg_ball))
 
@@ -208,6 +211,21 @@ changing_models() = (first(build(; stepper = LOCAL_STEPS.stepper, refinement = R
         @test minimum(w -> @allocated(window(w)), windows-6:-1:windows-10) == 0
         @test_opt target_modules = (MagnetoPhotonic,) MP.take_back!(back, 0, windows - 11)
         @test_call target_modules = (MagnetoPhotonic,) MP.take_back!(back, 0, windows - 11)
+    end
+    # The same for a step of the way back through a DynamicLLG ferromagnet.
+    for run in spin_runs()
+        back, n = spin_way_back(run)
+        back_step(k) = MP.take_spin_step_back!(back, 0, k)
+        foreach(back_step, n-1:-1:n-5)
+        @test minimum(k -> @allocated(back_step(k)), n-6:-1:n-10) == 0
+        @test_opt target_modules = (MagnetoPhotonic,) MP.take_spin_step_back!(back, 0, n - 11)
+        @test_call target_modules = (MagnetoPhotonic,) MP.take_spin_step_back!(back, 0, n - 11)
+        # After the reverse checks the first slot can be reused to test stage recording.
+        if back.run.ws isa MP.DGWorkspace && back.run.record.currents !== nothing
+            replay() = MP.recorded_spin_step!(MP.repeated_step!, back.run.ws, 1, back.run.record, 1)
+            replay()
+            @test minimum(_ -> @allocated(replay()), 1:5) == 0
+        end
     end
     JET.test_package(MagnetoPhotonic; target_modules = (MagnetoPhotonic,))
 

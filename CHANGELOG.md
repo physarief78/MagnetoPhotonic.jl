@@ -343,6 +343,34 @@ Stop 6.2, second part (gradients of runs in which light changes a magnet, on Yee
 - Gradient calculations reject nonfinite objectives and invalid perturbations, check model counts and preserve named parameter ordering.
   Shape probing advances even for subnormal parameters. A gradient that falls to zero late in a spectral run now reports `unsettled = Inf` and warns.
 
+Stop 6.3 (gradients of coupled Maxwell–`DynamicLLG` ferromagnet runs, on Yee grids and 3D DG meshes, on the CPU and on CUDA):
+
+- With a `DynamicLLG` in the models, `design_gradient(f, model, θ, settings; tstop)` returns the value of a function of a `MagnetTrace` or a
+  `MagnetSnapshot` (`m` and `energy`, including dark evolution `after > 0`) and its derivatives by the numbers θ of the light and of the magnet:
+  source pulse parameters at fixed placement, `SpinLaw` parameters (`saturation`, `damping`, `gyromagnetic_ratio`, `demagnetization`, positive `temperature`), built-in
+  (`Zeeman`, `UniaxialAnisotropy`, `Exchange`) and custom local or asymmetric pairwise `MagneticEnergy` parameters, `initial` magnetization
+  (constant tuple, spatial function or saved directions), and nonzero `InverseFaradayTorque.strength`. Works on 1D–3D `YeeFDTD` (including `AnisotropicSubpixel`) and
+  3D `NodalDGTD` (`RungeKutta`), with or without `DispersivePoles`, `VoigtGyrotropy`, `InverseFaradayTorque`, `Periodic`, `CPML`/`SphericalPML`,
+  and thermal noise (`temperature > 0`), in `Float64Precision()` and `MixedPrecision()`.
+- The way back uses an exact analytic reverse-mode transpose of the implicit-midpoint LLG step (`llg_step_vjp`), nested-dual differentiation
+  for arbitrary local and pairwise `MagneticEnergy` terms (`SpinTag ≺ EnergyTag`), exact transposes of the stray-field reaction and Maxwell–LLG
+  coupling operators, and light reciprocity with −**m** and −**k**, with chunked checkpointing in both the coupled stage and dark evolution.
+  On a DG mesh, source and gyrotropy derivatives use the transpose of the five or fourteen Runge–Kutta stages. The record keeps stage currents
+  only in the magnetic elements with active gyrotropic feedback. The memory estimate includes these currents.
+  Tests compare individual and directional derivatives with centred differences at fixed time steps and check CPU–CUDA agreement in both precisions.
+- Magnetic energy and effective-field sensitivities now difference individual energy terms before summing them to preserve weak contributions.
+  Both parameter perturbations must preserve the DG time step, the coupling between cells and the thermal noise sequence. Temperature can stay fixed at zero.
+  The gradient releases completed forward records even if evaluating the objective or a subsequent model fails.
+- The original 3D DG timings predate the Runge–Kutta stage products. On the 504,000-cell 3D Yee film on an RTX 3050 a gradient took
+  4.1–5.6 runs with 1,800 magnetic cells and 5.4–7.4 runs with 14,400 cells.
+- `MagnetSnapshot(; after, step)` now also supports `DynamicLLG`, recording `m`, `energy`, and cell coordinates after optional dark precession.
+- Fixed (stop 6.2): in `YeeLightBack`, the adjoint inverse Faraday drive on `AnisotropicSubpixel` sites now applies the subpixel tensor
+  end-step, reducing the gradient error on a 3D smoothed dielectric sphere from 5e-4 to 8.6e-11 (fixing both `DynamicLLG` and `FourTemperatureLLB`).
+- Fixed (stop 6.2, Julia 1.12 compatibility): removed a captured-variable box in `part_shift(::SurfacePart, ::Polygon, …)` and made
+  the static-vertex check in `moved_points` independent of `Dict` hash order.
+- In `magnon_design.jl`, 15 iterations tune a fixed-fluence circular pulse on a 400 nm garnet film (20 exchange-coupled cells) on a gold mirror.
+  The absolute n = 1 projection of m_y after 20 ps rises 3.2× (10.2× for its square). A separate run ranks ten independent sensitivities at 0.02 rad initial tilt.
+
 ## v0.3.0 - 2026-12-07
 
 - Fixed (changes results): the magneto-optic probe update. In v0.2.0 the diagonal pole state

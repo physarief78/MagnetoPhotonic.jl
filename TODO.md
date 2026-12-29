@@ -137,7 +137,10 @@ and `test/dg_safety.jl` for the package regressions.
 
 # Stop 6.2 follow-up — gradients of runs that change a magnet
 
-- [ ] `DynamicLLG`. The cells of a ferromagnet act on each other, so the way back needs the transposed stages of its Runge–Kutta step, with the second derivatives of the energies.
+- [x] `DynamicLLG`: stop 6.3 (exact analytic implicit-midpoint transpose and nested energy derivatives on Yee grids and 3D DG meshes, CPU and CUDA).
+- [ ] Support gradients when changing a pulse also changes the DG Runge–Kutta time step. The current derivative holds the step fixed and rejects this case.
+  Include the change of the observation time and distinguish changes of step size from jumps in the number of steps.
+- [ ] Further reduction of DG adjoint memory and computational costs: gyrotropic `DynamicLLG` on 3D DG records pole currents at every Runge–Kutta stage (14 in Float64, 5 in Float32). Explore stage compression, finer local checkpointing, or fused stage kernels before scaling to large magnetic meshes.
 - [ ] Shapes, densities of a `DesignRegion` and the constants of media as parameters of such a run.
 - [ ] Monitors of the light in the objective. Today a probe needs a run of its own, with the magnet as a `MagneticState` that stands still.
 - [ ] A `CriticalPoint` in the medium of the magnet itself. Beside the magnet it works.

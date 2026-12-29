@@ -180,8 +180,8 @@ end
     refuses("MagnetTrace or a MagnetSnapshot in the model", θ -> changed(monitors = (; light = FluxSpectrum(position = 0.4e-6, wavelengths = [800e-9]))))
     light = (; final = MagnetSnapshot(), light = FluxSpectrum(position = 0.4e-6, wavelengths = [800e-9]))
     refuses("cannot differentiate by. It can use a MagnetTrace or a MagnetSnapshot", x -> changed(monitors = light, sources = pulse(amplitude = x)); f = r -> sum(r.light.flux), θ = 1e10)
-    ferromagnet = (LinearMaxwell(), DispersivePoles(), VoigtGyrotropy(), DynamicLLG(turning(); saturation = 8e5, damping = 0.1, cell = 20e-9, initial = (0, 0, 1)))
-    refuses("need a magnet that it changes", θ -> changed(terms = ferromagnet))
+    still_yee = (LinearMaxwell(), DispersivePoles(), VoigtGyrotropy(magnetization = (0, 0, 1)))
+    refuses("need a magnet that it changes", θ -> changed(terms = still_yee, monitors = (; light = FluxSpectrum(position = 0.4e-6, wavelengths = [800e-9]))))
     refuses("a tstop later than 0", model; tstop = 0.0)
 
     mesh = switching_mesh_run(:film)

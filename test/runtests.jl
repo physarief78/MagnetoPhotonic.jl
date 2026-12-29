@@ -19,6 +19,7 @@ include("oblique_models.jl")
 include("magnet_models.jl")
 include("design_models.jl")
 include("switching_models.jl")
+include("spin_models.jl")
 
 # The suite in parts. Without arguments all of them run, with `Pkg.test("MagnetoPhotonic"; test_args = ["steps", "quality"])` these two. On GitHub
 # each part has a job of its own.
@@ -83,6 +84,9 @@ const PARTS = (
     ),
     switching = (
         "switching_design.jl",  # checks 6.2-I to 6.2-O: gradients of runs in which light changes a magnet
+    ),
+    spins = (
+        "spin_design.jl",       # checks 6.3-A to 6.3-H: gradients of coupled Maxwell-DynamicLLG runs
     ),
     quality = ON_CUDA ? () : ("quality.jl",),   # check 7: allocations, JET, Aqua (CPU only)
 )
