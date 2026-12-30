@@ -1,6 +1,6 @@
 # MagnetoPhotonic.jl
 
-> **Branch `v1-dev` through Stop 7.1.** Use one `MaxwellModel` with `YeeFDTD` on
+> **Branch `v1-dev` through Stop 7.2.** Use one `MaxwellModel` with `YeeFDTD` on
 > Cartesian grids in 1D–3D, `NodalDGTD` on supplied or generated triangles and tetrahedra,
 > or `HybridFDTD_DGTD` uniting an outer Yee grid with an embedded DG box in 2D and 3D.
 > Load Gmsh for [automatic DG meshing](test/gmsh/README.md). The
@@ -220,6 +220,37 @@
 > (`17.2 s` vs. `45.0 s`). Keep dispersive and magnetic media, sources and `EnergyLedger` boxes clear of the `padding`-cell coupling collar (`padding ≥ 2`, default `3`).
 > With `SheetFilmGSTC()`, the DG box must span periodic axes along the sheet. For a closed patch use `VolumetricFilm()` or mesh the film thickness.
 > In 2D, `HybridFDTD_DGTD` holds TE fields (`Eˣ, Eʸ, Hᶻ`) only.
+>
+> Any `YeeWorkspace`, `DGWorkspace` (including `ADER_LTS` and adaptive `RefinementPolicy`),
+> `HybridWorkspace`, `MagneticState` or `SpinState` can be saved to an atomic, schema-versioned
+> HDF5 checkpoint file via the optional `HDF5` weak extension (`using HDF5`, zero new core
+> dependencies):
+>
+> ```julia
+> using MagnetoPhotonic, HDF5
+> solve!(ws; tstop = 35e-15, checkpoint_path = "run.h5", checkpoint_every = 500)
+> info = checkpoint_info("run.h5")
+> ws2 = resume_from("run.h5", model, settings)  # or pass backend = CUDABackend() after using CUDA
+> res = solve!(ws2; tstop = 70e-15)
+> ```
+>
+> Save at a completed step. The writer closes a sibling temporary file and renames it
+> over the previous checkpoint. Use a filesystem with atomic replacement. This protects
+> the previous file on a failed write and does not guarantee durability after power loss.
+>
+> `checkpoint_info(path)` reports the Julia manifest hash, the grid or root-mesh hash,
+> and a solver fingerprint covering the model and precision. A different environment is
+> allowed. Keep the original model and settings, including source parameters, monitor
+> locations, noise seeds and mesh ordering. For custom functions, also preserve their
+> implementation and any external data they read. The fingerprint checks configuration,
+> and cannot detect changes to code or external files.
+>
+> Single-rank files include unpadded fields, Philox counters, monitor history and any
+> adaptive mesh changes. The checkpoint tests compare same-backend restarts with continuous
+> runs exactly. The CPU ↔ CUDA tests use a relative tolerance of `1e-11`. Standalone
+> `MagneticState` and `SpinState` files with built-in energies reload via `load_checkpoint(path)`.
+> For a custom magnetic energy, construct the matching state and use `load_checkpoint!`.
+> See [checkpoint and resume](examples/checkpoint_and_resume.jl).
 >
 > `DispersivePoles(damping_scale = …)` requires Yee.
 > DG absorbing layers require nondispersive material and unit κ. Both `CPML` and

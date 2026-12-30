@@ -333,19 +333,28 @@ function advance_hybrid!(ws::HybridWorkspace, ::Val{Watch}) where {Watch}
     return nothing
 end
 
-function solve!(ws::HybridWorkspace; tstop)
-    run_to!(ws, tstop)
+function solve!(ws::HybridWorkspace; tstop, checkpoint_path = nothing, checkpoint_every::Integer = 0)
+    run_to!(ws, tstop; checkpoint_path, checkpoint_every)
     return results(ws)
 end
 
-function run_to!(ws::HybridWorkspace, tstop)
+function run_to!(ws::HybridWorkspace, tstop; checkpoint_path = nothing, checkpoint_every::Integer = 0)
+    every = check_checkpoint_args(checkpoint_path, checkpoint_every)
     t_end = internal(ws.yee.units, to_si(tstop, Time()), Time())
     nsteps = max(0, ceil(Int, (t_end - ws.t) / ws.yee.grid.dt - 1e-9))
+    last_saved = -1
     for s in 1:nsteps
         step!(ws)
         (s % 1024 == 0 || s == nsteps) && check_finite(ws)
+        if checkpoint_path !== nothing && every > 0 && ws.n % every == 0
+            save_checkpoint(checkpoint_path, ws)
+            last_saved = ws.n
+        end
     end
     KernelAbstractions.synchronize(ws.yee.backend)
+    if checkpoint_path !== nothing && last_saved != ws.n
+        save_checkpoint(checkpoint_path, ws)
+    end
     return ws
 end
 

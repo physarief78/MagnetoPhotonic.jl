@@ -397,6 +397,31 @@ Stop 7.1 (two-way hybrid Yee FDTD – Nodal DGTD coupling, in 2D and 3D, on the 
   tangential-slope inertia contribution in the reciprocity bilinear form $W_{\mathrm{eff}}$ (and volume $W_q$ for off-film excitations) in `test/shape_design.jl`.
 - New example `hybrid_gold_cylinder.jl`.
 
+Stop 7.2 (persistent HDF5 checkpointing and restart files, schema v1, on CPU and CUDA):
+
+- Added optional `HDF5` (`0.17`) weak dependency and `MagnetoPhotonicHDF5Ext` extension (`Project.toml` core `[deps]` unchanged at 7 packages).
+- Exported `save_checkpoint(path, state; metadata = nothing)`, `load_checkpoint!(target, path; check_model = true)`, `load_checkpoint(path)`,
+  `resume_from(path, model, settings; backend = CPU(), precision = nothing, units = nothing, verbose = false, check_model = true)`, and
+  `checkpoint_info(path)`, plus optional `checkpoint_path = nothing` and `checkpoint_every = 0` keywords on `solve!` and `run_to!` for
+  `YeeWorkspace`, `DGWorkspace` and `HybridWorkspace`. Added `public` protocol hooks `checkpoint_state` and `restore_checkpoint_state!`
+  (with an automatic fallback for supported numeric arrays, mutable scalars and references).
+- Protect the previous file on a failed write or rename. Reject unsupported rank counts, inconsistent clocks,
+  invalid field data and incompatible model parameters before loading. Rebuild an adaptive tree separately
+  and install it after its fields and monitor data have been restored. Preserve normalized spin axes exactly.
+- Schema-versioned (`format = "MagnetoPhotonic.Checkpoint"`, `schema_version = 1`), atomic sibling-temp-file HDF5 layout with `/provenance`
+  (package version, pure-Julia `.git/HEAD` SHA, Julia version, pure-Julia UTC ISO-8601 timestamp, backend, precision, `OpticalUnits`,
+  SHA-256 `manifest_hash`, `mesh_hash` and backend-independent `solver_fingerprint`, `mpi_ranks = 1`), `/clock`, `/geometry`, `/fields`,
+  `/refinement`, `/terms`, `/monitors`, and optional `/metadata`.
+- Canonical unpadded DG storage (`1:Np`, excluding Bloch ghosts and `ADER_LTS` neighbour columns), explicit `(re, im)` complex array encoding,
+  and zeroed Runge–Kutta stage registers enable compact files and direct CPU ↔ CUDA migration without relaxing `check_model`.
+- Full monitor serialization (`FieldTrace`, `PointTraceState`, `FluxSpectrum` Yee/DG incl. `SheetFilmGSTC` edges, `FieldSpectrum`, `NearToFarMonitor`,
+  `SParameterMonitor` Yee/DG, `EnergyLedger` Yee/DG incl. all six `PowerIntegral` meters, `MagnetTrace`, `MagnetSnapshot`), adaptive `ElementTree` /
+  `RefinementPolicy` split replay with exact curved-element metric restoration, and exact Philox thermal-noise continuation for `FourTemperatureLLB`,
+  `DynamicLLG`, and standalone `MagneticState` / `SpinState`.
+- Test same-backend restarts against uninterrupted runs, and compare mid-pulse restarts across CPU and CUDA
+  for 3D Yee, 3D DG with CPML, dispersive and magnetic terms, adaptive DG and 3D hybrid runs.
+- New example `checkpoint_and_resume.jl` and test part `checkpoint` (`test/checkpoint.jl`).
+
 ## v0.3.0 - 2026-12-07
 
 - Fixed (changes results): the magneto-optic probe update. In v0.2.0 the diagonal pole state

@@ -70,26 +70,38 @@ end
 end
 
 """
-    solve!(ws; tstop) -> results
+    solve!(ws; tstop, checkpoint_path = nothing, checkpoint_every = 0) -> results
 
 Step until the time reaches `tstop` (s), then return the monitor results in SI units.
 Every 1024 steps, and at the end, the fields are checked for values that are not finite;
 the first one found stops the run with its step, time and place.
+
+If `checkpoint_path` is given (requires `using HDF5`), an atomic HDF5 checkpoint is saved
+every `checkpoint_every` steps (when `checkpoint_every > 0`) and at the end of the run.
 """
-function solve!(ws::YeeWorkspace; tstop)
-    run_to!(ws, tstop)
+function solve!(ws::YeeWorkspace; tstop, checkpoint_path = nothing, checkpoint_every::Integer = 0)
+    run_to!(ws, tstop; checkpoint_path, checkpoint_every)
     return results(ws)
 end
 
-"Step until the time reaches `tstop` (s)."
-function run_to!(ws::YeeWorkspace, tstop)
+"Step until the time reaches `tstop` (s), optionally saving periodic and final HDF5 checkpoints."
+function run_to!(ws::YeeWorkspace, tstop; checkpoint_path = nothing, checkpoint_every::Integer = 0)
+    every = check_checkpoint_args(checkpoint_path, checkpoint_every)
     t_end = internal(ws.units, to_si(tstop, Time()), Time())
     nsteps = max(0, ceil(Int, (t_end - ws.t) / ws.grid.dt - 1e-9))
+    last_saved = -1
     for s in 1:nsteps
         step!(ws)
         (s % 1024 == 0 || s == nsteps) && check_finite(ws)
+        if checkpoint_path !== nothing && every > 0 && ws.n % every == 0
+            save_checkpoint(checkpoint_path, ws)
+            last_saved = ws.n
+        end
     end
     KernelAbstractions.synchronize(ws.backend)
+    if checkpoint_path !== nothing && last_saved != ws.n
+        save_checkpoint(checkpoint_path, ws)
+    end
     return ws
 end
 

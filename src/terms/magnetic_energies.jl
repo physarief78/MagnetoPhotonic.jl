@@ -68,6 +68,12 @@ axis, for K < 0 the hard one.
 struct UniaxialAnisotropy <: MagneticEnergy
     K::Float64
     axis::NTuple{3,Float64}
+    # Re-normalizing an already normalized axis can change the last bit on restart.
+    function UniaxialAnisotropy(::Val{:normalized}, K::Float64, axis::NTuple{3,Float64})
+        isfinite(K) && isapprox(norm(axis), 1.0; rtol = 8eps(Float64)) ||
+            throw(ArgumentError("invalid normalized anisotropy axis or energy"))
+        new(K, axis)
+    end
     UniaxialAnisotropy(K; axis) = new(finite(to_si(K, EnergyDensity()), "K of UniaxialAnisotropy"), direction(axis, "the axis of UniaxialAnisotropy"))
 end
 @inline energy_density(e::UniaxialAnisotropy, m, M_s) = e.K * (1 - dot3(m, e.axis)^2)

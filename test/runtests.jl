@@ -92,6 +92,9 @@ const PARTS = (
     hybrid = (
         "hybrid.jl",            # checks 7.1-A to 7.1-G: two-way hybrid Yee FDTD – Nodal DGTD coupling
     ),
+    checkpoint = (
+        "checkpoint.jl",        # checks 7.2-A to 7.2-F: persistent HDF5 checkpointing and restart
+    ),
     quality = ON_CUDA ? () : ("quality.jl",),   # check 7: allocations, JET, Aqua (CPU only)
 )
 issubset(ARGS, string.(keys(PARTS))) || error("the tests have the parts ", join(keys(PARTS), ", "), "; got ", join(ARGS, " "))
@@ -113,7 +116,7 @@ without_tests(ex) = Meta.isexpr(ex, :macrocall) && ex.args[1] === Symbol("@tests
                 println("Finished $file (process peak RSS $(cld(Sys.maxrss(), 2^20)) MiB)")
                 flush(stdout)
             end
-        else
+        elseif part !== :checkpoint  # Other suites need no HDF5 or checkpoint test helpers.
             include(without_tests, file)
         end
     end

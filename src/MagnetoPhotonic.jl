@@ -34,6 +34,7 @@ export NodalDGTD, TriangleMesh, TetrahedronMesh, GmshMesher, generate_mesh, read
 export HybridFDTD_DGTD
 export SheetFilmGSTC, VolumetricFilm, RungeKutta, ADER_LTS, RefinementPolicy
 export discretize, step!, solve!, results, fields, set_initial_field!, design_gradient, moved_mesh
+export save_checkpoint, load_checkpoint!, load_checkpoint, resume_from, checkpoint_info
 
 # The protocol for writing new terms and monitors.
 public AbstractTerm, validate_term, instantiate_term, apply_term!, term_energetics
@@ -42,6 +43,7 @@ public refresh_term!, reports_energy, changes_inside, check_time_step, box_weigh
 public MagneticEnergy, energy_density, couples_cells
 public HStep, EStep, EndStep, StepInfo, RKStage, StageInfo
 public AbstractMonitor, validate_monitor, instantiate_monitor, sample!, result
+public checkpoint_state, restore_checkpoint_state!
 public internal, si, to_si, unit_scale
 
 include("core/physical_constants.jl")
@@ -145,6 +147,7 @@ include("design/light_back.jl")
 include("design/source_slopes.jl")
 include("design/mesh_light_back.jl")
 include("design/switching_gradient.jl")
+include("core/checkpoint_io.jl")
 include("preflight.jl")
 
 end

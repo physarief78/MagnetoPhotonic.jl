@@ -155,6 +155,14 @@ and `test/dg_safety.jl` for the package regressions.
 - [ ] `design_gradient` across a `HybridFDTD_DGTD` workspace (coupled Yee–DG reverse-mode adjoint).
 - [ ] Whole-scene `EnergyLedger` spanning the Yee–DG interface without splitting into separate Yee and DG ledger boxes.
 
+# Stop 7.2 follow-up — persistent HDF5 checkpointing
+
+- [ ] Parallel collective HDF5 I/O and rank-count re-partitioning (`mpi_ranks > 1`) when Stop 7.4 MPI domain decomposition is implemented.
+- [ ] Optional lossless compression filters (`blosc` / `zstd` / `deflate`) and chunking presets for multi-gigabyte 3D checkpoints once large-scale HPC runs warrant trading write speed for disk footprint.
+- [ ] Measure peak host memory for large 3D restarts in Stop 7.3. The reader stages canonical fields and component data before replacement. Evaluate a bounded-memory reader and optional checksums for individual datasets.
+- [ ] Streaming field-frame writers (`FieldMovie` / time-slice HDF5 datasets) separate from restart checkpoints.
+- [ ] Restartable `design_gradient` outer optimization checkpoints (persisting forward-solve records or optimizer state across wall-time limits).
+
 # Speed — after the release of 1.0
 
 Ideas that wait until the features are complete. Try each at most three times.

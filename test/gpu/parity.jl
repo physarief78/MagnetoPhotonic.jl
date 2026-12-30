@@ -1,13 +1,16 @@
 # The CPU and CUDA backends give the same results in Float64, on problems in 1D, 2D and
 # 3D that use every term and monitor, with YeeFDTD and with NodalDGTD (whose CPU and GPU
 # kernels share out the work differently); and a CUDA step allocates little on the host.
-# Not part of Pkg.test. Run it with an environment that has MagnetoPhotonic and CUDA:
+# Not part of Pkg.test. Run it with MagnetoPhotonic and CUDA, plus HDF5 for checkpoint parity:
 #
 #     julia --project=<environment with CUDA> test/gpu/parity.jl
 #
 # The whole test suite also runs on CUDA with MP_TEST_BACKEND=cuda (quality checks skipped).
 
 using MagnetoPhotonic, CUDA, Test, Printf
+if isempty(ARGS) || "checkpoint_parity" in ARGS
+    using HDF5
+end
 const MP = MagnetoPhotonic
 include(joinpath(@__DIR__, "..", "setup.jl"))
 include(joinpath(@__DIR__, "..", "toy_electron_heat.jl"))
@@ -331,6 +334,55 @@ end
             @printf("%-19s Float64 %.1e   Float32 fields %.1e\n", name, double, single)
             @test double < 1e-8
             @test single < 1e-4
+        end
+    end
+end
+
+@testset "Cross-backend CPU <-> CUDA HDF5 checkpoint restart parity" begin
+    if isempty(ARGS) || "checkpoint_parity" in ARGS
+        mktempdir() do dir
+            cases = (
+                ("ckpt_yee_3d",      backend -> sphere_cell(backend), 20e-15, 40e-15),
+                ("ckpt_dg3d_box",    backend -> dg3d_box(backend), 8e-15, 16.5e-15),
+                ("ckpt_dg3d_spins",  backend -> (first(lit_ferromagnet(3, :dg, backend; every = 50)), 25e-15), 14e-15, 25e-15),
+                ("ckpt_dg_adaptive", backend -> (first(dg_cell(backend; every = 7, following(3e-2, 3)...)), 27e-15), 18e-15, 27e-15),
+                ("ckpt_hybrid_3d",   backend -> hybrid_3d_llg(backend; every = 10), 12e-15, 24e-15),
+            )
+            advance_case!(ws, x::Int) = (for _ in 1:x; step!(ws); end; ws)
+            advance_case!(ws, t::Float64) = (solve!(ws; tstop = t); ws)
+            for (name, build, a1, a2) in cases
+                ws_ref, _ = build(MP.KernelAbstractions.CPU())
+                a1 isa Int ? advance_case!(ws_ref, a1 + a2) : advance_case!(ws_ref, a2)
+                (E_ref, H_ref), r_ref = state(ws_ref), results(ws_ref)
+
+                # CPU -> save -> load on CUDA -> finish on CUDA.
+                ws_c, _ = build(MP.KernelAbstractions.CPU())
+                advance_case!(ws_c, a1)
+                name == "ckpt_dg_adaptive" && @test length(ws_c.refinement.history) ≥ 1
+                p_c2g = joinpath(dir, "$(name)_c2g.h5")
+                save_checkpoint(p_c2g, ws_c)
+                ws_g, _ = build(CUDABackend())
+                load_checkpoint!(ws_g, p_c2g)
+                advance_case!(ws_g, a2)
+                (E_g, H_g), r_g = state(ws_g), results(ws_g)
+                dE_cg, dH_cg, dR_cg = relative(E_ref, E_g), relative(H_ref, H_g), result_difference(r_ref, r_g)
+
+                # CUDA -> save -> load on CPU -> finish on CPU.
+                ws_g2, _ = build(CUDABackend())
+                advance_case!(ws_g2, a1)
+                p_g2c = joinpath(dir, "$(name)_g2c.h5")
+                save_checkpoint(p_g2c, ws_g2)
+                ws_c2, _ = build(MP.KernelAbstractions.CPU())
+                load_checkpoint!(ws_c2, p_g2c)
+                advance_case!(ws_c2, a2)
+                (E_c2, H_c2), r_c2 = state(ws_c2), results(ws_c2)
+                dE_gc, dH_gc, dR_gc = relative(E_ref, E_c2), relative(H_ref, H_c2), result_difference(r_ref, r_c2)
+
+                @printf("%-19s CPU->GPU E %.1e H %.1e M %.1e | GPU->CPU E %.1e H %.1e M %.1e\n",
+                        name, dE_cg, dH_cg, dR_cg, dE_gc, dH_gc, dR_gc)
+                @test dE_cg < 1e-11 && dH_cg < 1e-11 && dR_cg < 1e-11
+                @test dE_gc < 1e-11 && dH_gc < 1e-11 && dR_gc < 1e-11
+            end
         end
     end
 end
