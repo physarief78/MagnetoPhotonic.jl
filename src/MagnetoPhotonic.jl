@@ -31,6 +31,7 @@ export FluxSpectrum, NearToFarMonitor, FieldTrace, FieldSpectrum, EnergyLedger, 
 export ModePort, ModeSource, SParameterMonitor, guided_modes
 export YeeFDTD, VolumeAverage, AnisotropicSubpixel
 export NodalDGTD, TriangleMesh, TetrahedronMesh, GmshMesher, generate_mesh, read_msh
+export HybridFDTD_DGTD
 export SheetFilmGSTC, VolumetricFilm, RungeKutta, ADER_LTS, RefinementPolicy
 export discretize, step!, solve!, results, fields, set_initial_field!, design_gradient, moved_mesh
 
@@ -133,6 +134,10 @@ include("design/design_gradient.jl")
 include("design/mesh_slopes.jl")
 include("design/transposed_layers.jl")
 include("dgtd/discretize.jl")
+include("hybrid/settings.jl")
+include("hybrid/scene_split.jl")
+include("hybrid/coupler.jl")
+include("hybrid/workspace.jl")
 include("design/shape_gradient.jl")
 include("design/magnet_back.jl")
 include("design/spin_back.jl")

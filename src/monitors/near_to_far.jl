@@ -202,11 +202,15 @@ function far_amplitudes(waves, currents, ω, index)
     return E
 end
 
-function result(s::NearToFarState, ws)
+function result(s::NearToFarState, ws, offset = ())
     (; near, index, monitor) = s
     u, ω, model = ws.units, Array(near.ω), ws.model
     (; wavelength, flux) = result(near, ws)
     currents, waves = [surface_currents(near, ws, w) for w in eachindex(ω)], far_waves(s, model, u)
+    # DG patch coordinates are local. The radiation phase uses the scene origin.
+    for surface in currents, a in eachindex(offset)
+        surface.r[a, :] .+= offset[a]
+    end
     if monitor.directions !== nothing
         E = reshape(far_amplitudes(waves.far, currents, ω, index), 3, size(monitor.directions)..., length(ω))
         return (; wavelength, monitor.directions, E, intensity = far_intensity(s, model, u, E), flux)

@@ -427,8 +427,17 @@ function predict!(ws, s::LocalSteps, p::StepPhase)
     fill_halo!(ws)
     exchange_rates!(ws.res, ws.q, s.now, ws, s, l, Val(:start), one(T), Val(false), t, 1.0, ((0.0,), (1.0,)))
     run_series!(s.series, ws, s, l, p.second, T(dt))
-    foreach(d -> d.level == p.level && add_dipole!(d, ws, t, dt, p.second), s.dipoles)
+    add_dipoles!(s.dipoles, ws, t, dt, p)
     return nothing
+end
+
+# Walk the tuple as in run_series! so the predictor needs no closure
+# capturing the workspace, even on levels with no active dipole.
+@inline add_dipoles!(::Tuple{}, ws, t, dt, p) = nothing
+@inline function add_dipoles!(dipoles::Tuple, ws, t, dt, p)
+    d = first(dipoles)
+    d.level == p.level && add_dipole!(d, ws, t, dt, p.second)
+    return add_dipoles!(Base.tail(dipoles), ws, t, dt, p)
 end
 
 @inline run_series!(::Tuple{}, ws, s, l, second, dt) = nothing

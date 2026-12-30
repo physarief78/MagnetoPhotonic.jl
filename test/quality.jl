@@ -175,26 +175,31 @@ spin_runs() = (spin_run(:film), spin_run(:circular; D = 3), spin_run(:sphere), s
 "DG meshes that follow the fields."
 changing_models() = (first(build(; stepper = LOCAL_STEPS.stepper, refinement = RefinementPolicy(amplitude = 1.0))) for build in (dg_cell, dg_ball))
 
+"Hybrid Yee FDTD – Nodal DGTD models in 2D, Bloch-periodic 2D, with a thin film, and in 3D."
+hybrid_models() = (first(hybrid_2d_gold()), first(hybrid_2d_bloch()), first(hybrid_2d_film()), first(hybrid_3d_gold()), first(hybrid_3d_llg()))
+
 @testset "7. no allocations, type stability, package quality" begin
     alpha = 0.1 * MP.c₀ / 1e-6
     # step! allocates nothing, on small and large grids, in 1D and 3D, with smoothing too,
     # and on triangles.
-    for ws in (slab_line(4e-6), slab_line(400e-6), coupled_line(), spheres_3d(1), spheres_3d(3), smoothed_3d(), yee_rod(),
+    for (i, ws) in enumerate((slab_line(4e-6), slab_line(400e-6), coupled_line(), spheres_3d(1), spheres_3d(3), smoothed_3d(), yee_rod(),
                dg_square(), dg_rod(), dg_box_3d(), dg_sphere_3d(),
                dg_square(; alpha), dg_box_3d(; alpha), dg_sphere_3d(; alpha),
                first(dg_cell()), first(dg_cavity()), first(dg_cell_3d()), first(dg_ball()), first(dg_film(2)), first(dg_film(3)),
-               lit_models()..., hot_magnets()..., turning_magnets()..., design_runs()..., shape_runs()..., local_models(alpha)...)
+               lit_models()..., hot_magnets()..., turning_magnets()..., design_runs()..., shape_runs()..., local_models(alpha)..., hybrid_models()...))
         for _ in 1:20
             step!(ws)
         end
-        @test step_allocation(ws) == 0
+        bytes = step_allocation(ws)
+        iszero(bytes) || @info "Allocating step!" case = i workspace = nameof(typeof(ws)) bytes
+        @test bytes == 0
     end
 
     # No runtime dispatch and no possible method errors inside step!.
     for ws in (slab_line(4e-6), coupled_line(), spheres_3d(1), smoothed_3d(), yee_rod(), dg_square(), dg_rod(), dg_box_3d(), dg_sphere_3d(),
                dg_square(; alpha), dg_box_3d(; alpha), dg_sphere_3d(; alpha),
                first(dg_cell()), first(dg_cavity()), first(dg_cell_3d()), first(dg_ball()), first(dg_film(2)), first(dg_film(3)),
-               lit_models()..., hot_magnets()..., turning_magnets()..., design_runs()..., shape_runs()..., local_models(alpha)...)
+               lit_models()..., hot_magnets()..., turning_magnets()..., design_runs()..., shape_runs()..., local_models(alpha)..., hybrid_models()...)
         @test_opt target_modules = (MagnetoPhotonic,) step!(ws)
         @test_call target_modules = (MagnetoPhotonic,) step!(ws)
     end

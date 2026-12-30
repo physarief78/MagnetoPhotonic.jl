@@ -19,6 +19,7 @@ include(joinpath(@__DIR__, "..", "magnet_models.jl"))
 include(joinpath(@__DIR__, "..", "design_models.jl"))
 include(joinpath(@__DIR__, "..", "switching_models.jl"))
 include(joinpath(@__DIR__, "..", "spin_models.jl"))
+include(joinpath(@__DIR__, "..", "hybrid_models.jl"))
 
 "A 30 nm gold slab in a closed 3 µm box, an initial pulse, lagged electron heating and a ledger."
 function heated_line(backend)
@@ -210,10 +211,21 @@ designs = [[Symbol(:design_, D, :d_run_, run) => backend -> (design_workspace(D,
            [:shape_2d_run_2 => backend -> (returning_light(tilted_rods((at = 0.3e-6, width = 0.2e-6, height = 0.1e-6)), rods_mesh(); backend), 40e-15),
             :shape_3d_run_2 => backend -> (returning_light(lit_ball(ball_sizes()), lit_ball_mesh(); backend), 20e-15)]]
 
+hybrids = [:hybrid_2d_gold => backend -> hybrid_2d_gold(backend),
+           :hybrid_2d_bloch => backend -> hybrid_2d_bloch(backend),
+           :hybrid_2d_film => backend -> hybrid_2d_film(backend; every = 20),
+           :hybrid_3d_gold => backend -> hybrid_3d_gold(backend),
+           :hybrid_3d_llg => backend -> hybrid_3d_llg(backend; every = 10)]
+
 "The fields of either kind of workspace, as one array."
 state(ws::MP.YeeWorkspace) = (Array(ws.E), Array(ws.H))
 state(ws::MP.DGWorkspace{MP.DGMesh}) = (f = MP.fields(ws); (cat(f.E.x, f.E.y; dims = 3), f.H.z))
 state(ws::MP.DGWorkspace{MP.DGMesh3D}) = (f = MP.fields(ws); (cat(f.E.x, f.E.y, f.E.z; dims = 3), cat(f.H.x, f.H.y, f.H.z; dims = 3)))
+function state(ws::MP.HybridWorkspace)
+    Ey, Hy = state(ws.yee)
+    Ed, Hd = state(ws.dg)
+    return (vcat(vec(Ey), vec(Ed)), vcat(vec(Hy), vec(Hd)))
+end
 
 "Largest difference of two arrays relative to the largest entry of the first."
 relative(a, b) = maximum(abs.(a .- b)) / maximum(abs, a)
@@ -246,7 +258,7 @@ end
 @testset "CPU and CUDA agree in Float64" begin
     builds = (heated_line, dipole_plane, sphere_cell, smoothed_cell, yee_rod, dg_square, dg_rod, dg3d_box, dg3d_sphere,
               cell, cavity, cell_3d, ball, film, film_3d)
-    for (name, build) in [(nameof.(builds) .=> builds)...; lit; guides; magnets; ferromagnets; stepped; changing; designs]
+    for (name, build) in [(nameof.(builds) .=> builds)...; lit; guides; magnets; ferromagnets; stepped; changing; designs; hybrids]
         isempty(ARGS) || string(name) in ARGS || continue
         cpu, tstop = build(MP.KernelAbstractions.CPU())
         gpu, _ = build(CUDABackend())

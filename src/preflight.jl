@@ -29,7 +29,7 @@ function array_bytes(state)
         x = getfield(state, f)
         x isa Union{AbstractArray,Tuple,NamedTuple,FaceSet,FluxSurface,FluxSpectrumState,FluxSpectrumDGState,PortJumps,PortModes,ElementMass,PowerIntegral,
                     FaceSites,IncidentLine,SurfaceSites,WaveLocal,SparseRows,ElementGyration,TurnedCurrents,GyrationMatrices,
-                    TurningMatrices,VolumeEnergyMap,SiteSpectra} &&
+                    TurningMatrices,VolumeEnergyMap,SiteSpectra,TransposedFilmLayer,YeeSyncMap,HybridBoundaryState} &&
             (total += array_bytes(x))
     end
     return total

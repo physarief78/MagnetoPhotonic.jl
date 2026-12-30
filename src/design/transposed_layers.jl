@@ -26,6 +26,14 @@ end
 "The state of a term as the second run on a mesh needs it: a layer transposed, any other state as it is."
 transposed_state(state, m, T, backend) = state
 
+function transposed_state(s::SheetFilmState, m::AbstractDGMesh, T, backend)
+    s.film.layer === nothing && return s
+    mass = to_device(backend, T.(m.film.ref.mass))
+    inverse = to_device(backend, T.(inv(m.film.ref.mass)))
+    film = merge(s.film, (; layer = TransposedFilmLayer(s.film.layer, mass, inverse)))
+    return SheetFilmState(s.mesh, s.fields, film, s.gyration, s.sources, s.sizes, s.slopes!, s.stage!, s.update!, s.fused)
+end
+
 function transposed_state(s::Union{CPMLDGState,CPMLDG3DState,SphericalPMLDGState}, m::AbstractDGMesh, T, backend)
     elements, memory, kind, matrices = Int32.(Array(s.elements)), series_memory(s), Int32[], [m.ref.mass]
     for k in elements

@@ -141,6 +141,72 @@ end
     there, _ = absorbing(plate, squares, (CPML(thickness = 0.2e-6),), (0.0, 0.0, 0.9); degree = 3)
     _, other = absorbing(plate, squares, (CPML(thickness = 0.2e-6),), (0.0, 0.0, -0.9); degree = 3)
     @test reaction_error(sign -> sign == 1 ? there : other, 30; everywhere = true) > 1e-4          # with m kept
+
+    # SheetFilmGSTC: exact reciprocity holds to machine precision in W_eff (including the d/12 tangential-slope inertia
+    # block) and in volume W_q for off-film excitations, including when a dielectric sheet film enters a CPML.
+    function film_reaction_error(there, back, steps; off_film = false)
+        m = there.mesh; f = m.film; N, K, C, D = MP.nnodes(m), MP.nelements(m), MP.ncomponents(m), MP.dimension(m)
+        a0, b0 = (circshift(scattered(N, C, K), shift) for shift in (0, 3))
+        if off_film
+            for k in unique(vec(f.element)); a0[:, :, k] .= 0; b0[:, :, k] .= 0; end
+        end
+        function run(ws, start)
+            q = zeros(size(ws.q)); q[1:N, :, 1:K] .= start; copyto!(ws.q, q)
+            foreach(s -> MP.refresh_term!(s, ws), ws.states)
+            foreach(_ -> step!(ws), 1:steps)
+            return Array(ws.q)[1:N, :, 1:K]
+        end
+        function react(x, y; sgn = -1)
+            val = reaction(m, x, y; sign = sgn)
+            off_film && return val
+            Mf, tcols = f.ref.mass, D == 2 ? ((2, true), (3, false)) : ((2, true), (3, true), (5, false), (6, false))
+            for e in 1:length(f)
+                k1, k2, f1, f2 = f.element[1, e], f.element[2, e], f.face[1, e], f.face[2, e]
+                n1, n2 = m.ref.face_nodes[f.node[:, 1, e], f1], m.ref.face_nodes[f.node[:, 2, e], f2]
+                εf, df, Af = f.media[f.medium[e]].eps_inf, f.thickness[e], f.area[e]
+                for (c, isE) in tcols
+                    val += (df / 12) * Af * (isE ? εf : sgn) * MP.dot(x[n2, c, k2] .- x[n1, c, k1], Mf, y[n2, c, k2] .- y[n1, c, k1])
+                end
+            end
+            return val
+        end
+        A, B = run(there, a0), run(back, b0)
+        return abs(react(b0, A) - react(a0, B)) / sqrt(react(b0, b0; sgn = 1) * react(A, A; sgn = 1))
+    end
+    d_film, Lf, af = 8e-9, 0.6e-6, 0.4e-6
+    film_mesh2 = cut_mesh(rectangle_mesh(size = (Lf, af), n = (6, 4)), 1, Lf / 2, d_film)
+    film_sc2 = Scene(s -> add!(s, Box(glass(); from = (Lf / 2, 0.0), to = (Lf / 2 + d_film, af))); size = (Lf + d_film, af))
+    for alpha in (0.0, 2e14)
+        bdy_f = (CPML(; thickness = 0.1e-6, axes = (:y,), alpha),)
+        m_f = MaxwellModel(film_sc2; terms = (LinearMaxwell(),), boundaries = bdy_f)
+        set_f = NodalDGTD(mesh = film_mesh2, degree = 3, film = SheetFilmGSTC())
+        f_there = discretize(m_f, set_f; backend = BACKEND, verbose = false)
+        f_back = returning(m_f, set_f)
+        @test film_reaction_error(f_there, f_back, 10) < 1e-13
+    end
+    film_mesh3 = cut_mesh(box_mesh_3d(size = (Lf, af, af), n = (6, 2, 2)), 1, Lf / 2, d_film)
+    # Place the layer along the film so the triangular face mass and the
+    # spatially varying damping both contribute to the transpose.
+    dielectric = Scene(size = (Lf + d_film, af, af)) do scene
+        add!(scene, Box(glass(); from = (Lf / 2, 0.0, 0.0), to = (Lf / 2 + d_film, af, af)))
+    end
+    for alpha in (0.0, 2e14)
+        boundaries = (CPML(; thickness = 0.1e-6, axes = (:y,), alpha), Periodic(:z))
+        model = MaxwellModel(dielectric; terms = (LinearMaxwell(),), boundaries)
+        settings = NodalDGTD(mesh = film_mesh3, degree = 2, film = SheetFilmGSTC())
+        there3 = discretize(model, settings; backend = BACKEND, verbose = false)
+        back3 = returning(model, settings)
+        sheet = only(s for s in back3.states if s isa MP.SheetFilmState)
+        @test sheet.film.layer isa MP.TransposedFilmLayer
+        @test film_reaction_error(there3, back3, 10) < 1e-13
+    end
+    film_sc3 = Scene(s -> add!(s, Box(gdfeco(); from = (Lf / 2, 0.0, 0.0), to = (Lf / 2 + d_film, af, af))); size = (Lf + d_film, af, af))
+    f3_there, f3_back = absorbing(film_sc3, film_mesh3, (CPML(thickness = 0.1e-6, axes = (:x,)), Periodic(:y, :z)), (0.3, -0.4, 0.8);
+                                  degree = 2, film = SheetFilmGSTC())
+    @test film_reaction_error(f3_there, f3_back, 10) < 1e-13
+    f3_there_off, f3_back_off = absorbing(film_sc3, film_mesh3, (CPML(thickness = 0.1e-6, axes = (:x,)), Periodic(:y, :z)), (0.3, -0.4, 0.8);
+                                          degree = 2, film = SheetFilmGSTC())
+    @test film_reaction_error(f3_there_off, f3_back_off, 10; off_film = true) < 1e-13
 end
 
 """

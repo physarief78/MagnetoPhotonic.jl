@@ -132,6 +132,16 @@ function film_layer(m::AbstractDGMesh{D}, ctx) where {D}
             σ = to_device(ctx.backend, T.(σ[:, :, inside])), memory = memory(), register = memory())
 end
 
+# Transposed film-layer wrapper for the second run of `design_gradient`: nodewise damping
+# D does not commute with the face mass matrix M_f where σ varies along the film, so its
+# W_eff-transpose applies M_f⁻¹ D M_f to all 12 film columns (means and slopes).
+struct TransposedFilmLayer{L,M}
+    layer::L
+    mass::M
+    inverse::M
+end
+Adapt.@adapt_structure TransposedFilmLayer
+
 # The damping of film element e inside a layer adds to the rates f of its 12 columns.
 @inline damp_film!(f, u, ::Nothing, args...) = nothing
 @inline function damp_film!(f, u, layer::NamedTuple, e, F, ε, a, b, dt, ::Val{NF}) where {NF}
@@ -149,6 +159,42 @@ end
                 r_Q = a * register[i, 2, column, l] + dt * ∂Q
                 register[i, 1, column, l], register[i, 2, column, l] = r_P, r_Q
                 memory[i, 1, column, l], memory[i, 2, column, l] = P + b * r_P, Q + b * r_Q
+            end
+        end
+    end
+    return nothing
+end
+
+@inline function damp_film!(f, u, tlayer::TransposedFilmLayer, e, F, ε, a, b, dt, ::Val{NF}) where {NF}
+    @inbounds begin
+        layer = tlayer.layer
+        l = Int(layer.slot[e])
+        l == 0 && return nothing
+        (; α, σ, memory, register) = layer
+        (; mass, inverse) = tlayer
+        T = eltype(f)
+        dv = WorkVector{NF,T}(undef)
+        for part in 0:1, c in 1:6
+            column, s, weight = 6part + c, mod1(c, 3), c ≤ 3 ? ε : one(ε)
+            for i in 1:NF
+                v = zero(T)
+                for j in 1:NF
+                    v = muladd(mass[i, j], u[j, c, e + part * F], v)
+                end
+                P, Q = memory[i, 1, column, l], memory[i, 2, column, l]
+                ∂V, ∂P, ∂Q = cfs_rates(σ[i, mod1(s + 1, 3), l], σ[i, mod1(s + 2, 3), l], σ[i, s, l], α, v, P, Q)
+                dv[i] = ∂V
+                r_P = a * register[i, 1, column, l] + dt * ∂P
+                r_Q = a * register[i, 2, column, l] + dt * ∂Q
+                register[i, 1, column, l], register[i, 2, column, l] = r_P, r_Q
+                memory[i, 1, column, l], memory[i, 2, column, l] = P + b * r_P, Q + b * r_Q
+            end
+            for i in 1:NF
+                du = zero(T)
+                for j in 1:NF
+                    du = muladd(inverse[i, j], dv[j], du)
+                end
+                f[i, column] += weight * du
             end
         end
     end

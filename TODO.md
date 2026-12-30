@@ -129,7 +129,7 @@ and `test/dg_safety.jl` for the package regressions.
 # Stop 6.2 follow-up — gradients by shapes
 
 - [ ] The thickness of a film as a parameter, for `SheetFilmGSTC` and `VolumetricFilm`, and surfaces that move at a film.
-- [ ] The step of a `SheetFilmGSTC` is reciprocal to 1e-4 only, and so are gradients with such a film in the scene. The reason is not known yet.
+- [x] The step of a `SheetFilmGSTC` is now reciprocal to machine precision (`~10⁻¹⁵`–`10⁻¹⁶`): the exact reciprocity form $W_{\mathrm{eff}}$ includes the `(d/12) Kᵀ M_face K` tangential-slope inertia (off-film excitations match under volume $W_q$), and `TransposedFilmLayer` transposes `film.layer` when a film crosses a CPML.
 - [ ] Derivatives by ε∞ and the poles of a medium in the same run, by the angle and the wavelength of a wave.
 - [ ] Local time steps in the second run. `SpectralCurrents` would need the integrals of its pulses over the steps of each element. The first run can use `ADER_LTS` today, and the
   gradient is then right to about 1e-4.
@@ -146,6 +146,14 @@ and `test/dg_safety.jl` for the package regressions.
 - [ ] A `CriticalPoint` in the medium of the magnet itself. Beside the magnet it works.
 - [ ] `ADER_LTS`, `RefinementPolicy` and `SheetFilmGSTC`.
 - [ ] The Curie temperature and the rule that switches GdFeCo as parameters.
+
+# Stop 7.1 follow-up — hybrid Yee FDTD – Nodal DGTD
+
+- [ ] Transfer Yee traces to the edges of a `SheetFilmGSTC` layer that ends at a hybrid interface and reconstruct Yee samples within the gap.
+  Test a finite 8 nm film in a waveguide with the gap both on and between Yee samples. Until then, span the transverse periodic axes or resolve the thickness.
+- [ ] `ADER_LTS` and `RefinementPolicy` inside the embedded DG box of a `HybridFDTD_DGTD` run (`RungeKutta` is used today).
+- [ ] `design_gradient` across a `HybridFDTD_DGTD` workspace (coupled Yee–DG reverse-mode adjoint).
+- [ ] Whole-scene `EnergyLedger` spanning the Yee–DG interface without splitting into separate Yee and DG ledger boxes.
 
 # Speed — after the release of 1.0
 

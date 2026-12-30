@@ -1,7 +1,8 @@
 # MagnetoPhotonic.jl
 
-> **Branch `v1-dev` through Stop 6.3.** Use one `MaxwellModel` with `YeeFDTD` on
-> Cartesian grids in 1D–3D or `NodalDGTD` on supplied or generated triangles and tetrahedra.
+> **Branch `v1-dev` through Stop 7.1.** Use one `MaxwellModel` with `YeeFDTD` on
+> Cartesian grids in 1D–3D, `NodalDGTD` on supplied or generated triangles and tetrahedra,
+> or `HybridFDTD_DGTD` uniting an outer Yee grid with an embedded DG box in 2D and 3D.
 > Load Gmsh for [automatic DG meshing](test/gmsh/README.md). The
 > [disk example](examples/automatic_mesh.jl) builds both solvers from the same scene.
 > See the [open absorbing-layer checks](TODO.md) before planning a reflection study.
@@ -193,6 +194,32 @@
 > For density and shape gradients, check `unsettled` before using a result. It compares the gradient at the end of the run
 > with the gradient a tenth of the run earlier. If a nonzero gradient falls to zero, the relative change is `Inf`.
 > Increase `tstop` and verify the observable before continuing an optimization.
+>
+> Large scenes with small curved metals, thin sheets or magnets can combine both solvers in one run with `HybridFDTD_DGTD`:
+>
+> ```julia
+> settings = HybridFDTD_DGTD(
+>     yee = YeeFDTD(dx = 12.5e-9, courant = 0.95),
+>     dg  = NodalDGTD(mesh = GmshMesher(h_max = 60e-9, curvature_grading = 36), degree = 4),
+>     box = ((1.5e-6, 1.5e-6), (2.1e-6, 2.1e-6)),
+> )
+> ws = discretize(model, settings)
+> ```
+>
+> The outer `YeeFDTD` grid carries propagation, `CPML`, `Periodic`/`BlochPeriodic` boundaries, `HuygensSurfaceSource`, `ModeSource` and outer monitors,
+> while the embedded `NodalDGTD` box resolves curved shapes, `SheetFilmGSTC` films and magnets (`FourTemperatureLLB`, `DynamicLLG`, `VoigtGyrotropy`, `InverseFaradayTorque`)
+> on CPU and CUDA in both `Float64Precision()` and `MixedPrecision()`. In six 2D and 3D pulse tests, the maximum difference from the standalone Yee
+> trace divided by its peak amplitude was `4.1×10⁻⁶` to `5.1×10⁻⁵`. A separate Si₃N₄ waveguide test measured reflected power `|S₁₁|² = 2.2×10⁻⁸` (`−76.5 dB`).
+> The coupling can dissipate energy. The sampled field norm remained bounded in the 10,000-step cavity tests and sometimes rose between samples.
+> Check convergence with the patch size and resolution when measuring long-lived resonances.
+>
+> In the [gold cylinder example](examples/hybrid_gold_cylinder.jl), a `0.6 × 0.6 µm` DG box covers `2.8%` of a `3.6 × 3.6 µm` scene.
+> Against Mie theory the relative L² errors over nine wavelengths were `0.45%` in scattering and `0.33%` in absorption. The maximum errors at individual
+> wavelengths were `0.54%` and `0.82%`. The hybrid solve was `2.16×` faster on CPU and `2.13×` faster on an RTX 3050 in Float64 than full-domain DG.
+> For a 3D curved gold sphere on an RTX 3050, `HybridFDTD_DGTD` ran `6.04×` faster in Float64 (`95.2 s` vs. `574.8 s`, `75.3` vs. `100.2 MiB`) and `2.62×` faster in Float32
+> (`17.2 s` vs. `45.0 s`). Keep dispersive and magnetic media, sources and `EnergyLedger` boxes clear of the `padding`-cell coupling collar (`padding ≥ 2`, default `3`).
+> With `SheetFilmGSTC()`, the DG box must span periodic axes along the sheet. For a closed patch use `VolumetricFilm()` or mesh the film thickness.
+> In 2D, `HybridFDTD_DGTD` holds TE fields (`Eˣ, Eʸ, Hᶻ`) only.
 >
 > `DispersivePoles(damping_scale = …)` requires Yee.
 > DG absorbing layers require nondispersive material and unit κ. Both `CPML` and

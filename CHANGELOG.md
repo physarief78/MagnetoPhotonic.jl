@@ -313,7 +313,7 @@ Stop 6.2, first part (gradients by shapes on DG meshes, in 2D and 3D, on the CPU
   the derivatives are those of the discrete equations. They agree with centred differences to 3e-7 in 2D and to 4e-5 in 3D when hardly any light is left at `tstop`.
   For a gold cylinder they agree with Mie theory to 1e-7 for scattering and 3e-5 for absorption.
 - The second run sends the light back with −**m** and −**k**. Its absorbing layers are the exact transposes of those of the first run, so the reciprocity of a step on a
-  mesh now holds to 1e-13 with layers too. Films (`SheetFilmGSTC`) keep it to 1e-4.
+  mesh now holds to 1e-13 with layers too. The film discrepancy observed here is addressed in Stop 7.1.
 - `moved_mesh(mesh, from, to)` moves the mesh of one model to another with the same shapes at other places and in other sizes. `moved_mesh(mesh, model, θ, θ′)` moves it as
   `design_gradient` does, for a check by finite differences. An error says when an element would collapse.
 - Fixed (stop 6.1): a `FieldSpectrum` on a 3D mesh with `RungeKutta()` stopped with an `InexactError` before the run, because it chose the time between its
@@ -370,6 +370,32 @@ Stop 6.3 (gradients of coupled Maxwell–`DynamicLLG` ferromagnet runs, on Yee g
   the static-vertex check in `moved_points` independent of `Dict` hash order.
 - In `magnon_design.jl`, 15 iterations tune a fixed-fluence circular pulse on a 400 nm garnet film (20 exchange-coupled cells) on a gold mirror.
   The absolute n = 1 projection of m_y after 20 ps rises 3.2× (10.2× for its square). A separate run ranks ten independent sensitivities at 0.02 rad initial tilt.
+
+Stop 7.1 (two-way hybrid Yee FDTD – Nodal DGTD coupling, in 2D and 3D, on the CPU and on CUDA):
+
+- `HybridFDTD_DGTD(; yee, dg = NodalDGTD(), box, padding = 3)` compiles one `MaxwellModel` onto a `HybridWorkspace` uniting an outer `YeeFDTD` grid with an
+  embedded `NodalDGTD` box (supplied mesh in local or global coordinates, or automatic `GmshMesher`), in 2D (TE) and 3D, on CPU and CUDA, in `Float64Precision()`
+  and `MixedPrecision()`.
+- Two-way subcycled coupling snaps `box` to exact Yee nodes, matches the outer step with `m_sub = 2 m_half` inner DG Runge–Kutta substeps, computes exterior
+  DG traces via compact collar-only unstretched Yee lookahead (`collar_lookahead_E!`/`H!`, zero full-grid copy, zero CPML mutation, exact `BlochPeriodic` phase
+  wraps across upper periodic boundaries), and injects DG fields back into the Yee interior with smooth Hermite collar blending (`3t² − 2t³`).
+- In 10,000-step runs without sources, sampled field norms stayed bounded for the tested PEC cavities and CPML cases. The field norm counts the
+  overlap twice and can increase between samples. Peak trace differences relative to the standalone Yee peak amplitude were `4.08×10⁻⁶`
+  (2D x-slab), `2.90×10⁻⁵` (2D closed box), `1.27×10⁻⁵` (2D oblique dipole), `5.12×10⁻⁵` (2D `BlochPeriodic` 25°), `3.07×10⁻⁵` (2D glass ε = 2.25),
+  `3.21×10⁻⁵` (3D closed box). Reflected power was `|S₁₁|² = 2.24×10⁻⁸` (`−76.5 dB`, `|S₂₁|² = 0.9998`) for a TE mode in a Si₃N₄/SiO₂ waveguide crossing the box.
+- Supports dispersive curved scatterers, `SheetFilmGSTC`, `VoigtGyrotropy`, `FourTemperatureLLB`, `DynamicLLG`, and `InverseFaradayTorque` inside the DG box
+  (local `EnergyLedger` drift `2.5×10⁻⁸` on an 8 nm GdFeCo sheet film, agreeing with standalone DG to `0.11–0.39%` in electron temperature and fluxes; `7.1×10⁻⁸`
+  on a 3D `DynamicLLG` ferromagnet). `results`, `fields`, and `magnetic_state` return coordinates in global SI units.
+- On a 3.6 × 3.6 µm scene around a curved 80 nm gold cylinder, a 0.6 × 0.6 µm DG box (`2.8%` of the scene area, `706` vs. `3,642` triangles) matches exact
+  Bessel–Hankel Mie widths with relative L² errors of `0.45%` in scattering and `0.33%` in absorption over nine wavelengths (`2.16×` faster on CPU and `2.13×` faster on an RTX 3050 in Float64 than full-domain
+  `NodalDGTD`). On a 3D curved gold sphere (`4,664` vs. `18,379` tetrahedra), `HybridFDTD_DGTD` runs `6.04×` faster on an RTX 3050 in Float64 (`95.2 s` vs.
+  `574.8 s`, `75.3` vs. `100.2 MiB`) and `2.62×` faster in Float32 (`17.2 s` vs. `45.0 s`).
+- `step!(ws::HybridWorkspace)` allocates `0` bytes on CPU; `RunState` checkpoint/restore is bit-exact on CPU and CUDA; CPU/CUDA Float64 parity holds to `< 10⁻¹¹`;
+  3D CUDA integrates into the fused DG ping-pong stage schedule (`supports_starts_stage = true`).
+- Fixed (stop 6.2 technical debt): resolved the `~10⁻⁴` `SheetFilmGSTC` reciprocity discrepancy down to machine precision (`1.2×10⁻¹⁶`–`5.0×10⁻¹⁶`). Added
+  `TransposedFilmLayer` (`M_face⁻¹ D M_face`) in `src/terms/sheet_film.jl` for films crossing CPMLs, and verified the exact `(d/12) Kᵀ M_face K`
+  tangential-slope inertia contribution in the reciprocity bilinear form $W_{\mathrm{eff}}$ (and volume $W_q$ for off-film excitations) in `test/shape_design.jl`.
+- New example `hybrid_gold_cylinder.jl`.
 
 ## v0.3.0 - 2026-12-07
 

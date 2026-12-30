@@ -20,6 +20,7 @@ include("magnet_models.jl")
 include("design_models.jl")
 include("switching_models.jl")
 include("spin_models.jl")
+include("hybrid_models.jl")
 
 # The suite in parts. Without arguments all of them run, with `Pkg.test("MagnetoPhotonic"; test_args = ["steps", "quality"])` these two. On GitHub
 # each part has a job of its own.
@@ -87,6 +88,9 @@ const PARTS = (
     ),
     spins = (
         "spin_design.jl",       # checks 6.3-A to 6.3-H: gradients of coupled Maxwell-DynamicLLG runs
+    ),
+    hybrid = (
+        "hybrid.jl",            # checks 7.1-A to 7.1-G: two-way hybrid Yee FDTD – Nodal DGTD coupling
     ),
     quality = ON_CUDA ? () : ("quality.jl",),   # check 7: allocations, JET, Aqua (CPU only)
 )

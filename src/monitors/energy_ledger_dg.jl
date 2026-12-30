@@ -606,14 +606,16 @@ changes_inside(s::Union{CPMLDGState,CPMLDG3DState,SphericalPMLDGState}, region::
     any(k -> region.inside[k], Array(s.elements))
 box_hint(::Union{CPMLDGState,CPMLDG3DState,SphericalPMLDGState}, ::AbstractDGMesh, units) = "; keep it clear of the layer"
 
-struct EnergyLedgerDGState{M<:Tuple}
-    every::Int
-    reporting::Vector{Int}
-    meters::M                        # one for each term in `reporting`
-    t::Vector{Float64}
-    stored::Vector{Vector{Float64}}
-    dissipated::Vector{Vector{Float64}}
-    outflow::Vector{Float64}
+# Store the ledger once by reference. With a large tuple of meters, passing
+# an inline ledger from the monitor tuple to sample! can box it on every step.
+mutable struct EnergyLedgerDGState{M<:Tuple}
+    const every::Int
+    const reporting::Vector{Int}
+    const meters::M                  # one for each term in `reporting`
+    const t::Vector{Float64}
+    const stored::Vector{Vector{Float64}}
+    const dissipated::Vector{Vector{Float64}}
+    const outflow::Vector{Float64}
 end
 
 function instantiate_monitor(m::EnergyLedger, mesh::AbstractDGMesh, ctx)
