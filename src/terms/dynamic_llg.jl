@@ -160,9 +160,10 @@ end
 """
     CellLinks
 
-The neighbours of the cells of a magnet: `cell[j, c]` lies along axis (j + 1) ÷ 2, below the cell c for odd j and above it for even
-j, or is 0 where there is none. `share[j, c]` is the volume that the pair stands for, the area of the face between them times the distance of
+The neighbours of the cells of a magnet: `cell[c, j]` lies along axis (j + 1) ÷ 2, below the cell c for odd j and above it for even
+j, or is 0 where there is none. `share[c, j]` is the volume that the pair stands for, the area of the face between them times the distance of
 their centres, over that of the magnet in c; `width` is that distance along each axis (m).
+Stored `(ncells, 6)` so adjacent GPU threads read stride-1 coalesced neighbour links.
 """
 struct CellLinks{I,W}
     cell::I
@@ -185,8 +186,8 @@ end
         here = m[c]
         B = local_field(law.energies, here, law.saturation)
         for j in 1:6
-            n = Int(links.cell[j, c])
-            n > 0 && (B = B .+ links.share[j, c] .* joint_field(law.energies, here, m[n], link(links, j), law.saturation))
+            n = Int(links.cell[c, j])
+            n > 0 && (B = B .+ links.share[c, j] .* joint_field(law.energies, here, m[n], link(links, j), law.saturation))
         end
         return B
     end
@@ -197,8 +198,8 @@ function cell_energy(law, links, m, c)
     F = local_energy(law.energies, m[c], law.saturation)
     links === nothing && return F
     for j in 1:6
-        n = Int(links.cell[j, c])
-        n > 0 && (F += links.share[j, c] * joint_energy(law.energies, m[c], m[n], link(links, j), law.saturation) / 2)
+        n = Int(links.cell[c, j])
+        n > 0 && (F += links.share[c, j] * joint_energy(law.energies, m[c], m[n], link(links, j), law.saturation) / 2)
     end
     return F
 end
@@ -509,6 +510,204 @@ end
     @inbounds last[s] = H[site[s]]
 end
 
+# Uniform rectilinear 3D Yee fast path for DynamicLLG: avoids CSR gather/spread indirection
+# when the magnet fills an exact contiguous block of uniform Yee cells with normal == 1.
+struct UniformYeeMagnet
+    origin::NTuple{3,Int}                  # first Yee cell (i0, j0, k0)
+    ratio::NTuple{3,Int}                   # Yee cells per magnetic cell (rx, ry, rz)
+    count::NTuple{3,Int}                   # magnetic cells (nx, ny, nz)
+    ngrid::NTuple{3,Int}                   # Yee grid ncells
+    periodic::NTuple{3,Bool}
+    lo_h::NTuple{3,NTuple{3,Int}}          # start (i, j, k) of H sites for components 1, 2, 3
+    dims_h::NTuple{3,NTuple{3,Int}}        # counts (ni, nj, nk) of H sites for components 1, 2, 3
+    off_h::NTuple{3,Int}                   # 1-based starting offsets in coupling.site / carried / last
+    inv_ratio_vol::Float64                 # 1 / (rx * ry * rz)
+end
+
+struct UniformLightField{H,C,L}
+    H::H
+    carried::C
+    last::L
+    box::UniformYeeMagnet
+    tesla::Float64
+end
+Adapt.@adapt_structure UniformLightField
+
+@inline function _uniform_h_slot(box::UniformYeeMagnet, a::Int, i::Int, j::Int, k::Int)
+    lo = box.lo_h[a]
+    dm = box.dims_h[a]
+    return box.off_h[a] + (i - lo[1]) + dm[1] * ((j - lo[2]) + dm[2] * (k - lo[3]))
+end
+
+@inline mean_field_of(f::UniformLightField, c) = (mean_field_of(f, c, 1), mean_field_of(f, c, 2), mean_field_of(f, c, 3))
+@inline function mean_field_of(f::UniformLightField, c, a::Int)
+    box = f.box
+    nx, ny = box.count[1], box.count[2]
+    t = c - 1
+    mx = t % nx
+    t = t ÷ nx
+    my = t % ny
+    mz = t ÷ ny
+    rx, ry, rz = box.ratio
+    i0 = box.origin[1] + mx * rx
+    j0 = box.origin[2] + my * ry
+    k0 = box.origin[3] + mz * rz
+    ng = box.ngrid
+    per = box.periodic
+    nx_u = a == 1 ? rx : rx - 1
+    ny_u = a == 2 ? ry : ry - 1
+    nz_u = a == 3 ? rz : rz - 1
+    B = 0.0
+    @inbounds for dk in 0:nz_u
+        k = k0 + dk
+        (a == 3 && per[3] && k > ng[3]) && (k = 1)
+        wk = (a == 3 && (dk == 0 || dk == rz)) ? 0.5 : 1.0
+        for dj in 0:ny_u
+            j = j0 + dj
+            (a == 2 && per[2] && j > ng[2]) && (j = 1)
+            wj = wk * ((a == 2 && (dj == 0 || dj == ry)) ? 0.5 : 1.0)
+            for di in 0:nx_u
+                i = i0 + di
+                (a == 1 && per[1] && i > ng[1]) && (i = 1)
+                w = wj * ((a == 1 && (di == 0 || di == rx)) ? 0.5 : 1.0)
+                s = _uniform_h_slot(box, a, i, j, k)
+                B += w * (0.5 * (Float64(f.H[i, j, k, a]) + Float64(f.last[s])) + f.carried[s])
+            end
+        end
+    end
+    return B * box.inv_ratio_vol * f.tesla
+end
+
+@kernel function follow_magnetization_uniform!(H, carried, last, @Const(m), box::UniformYeeMagnet, M_s)
+    s = @index(Global)
+    @inbounds begin
+        a = s < box.off_h[2] ? 1 : (s < box.off_h[3] ? 2 : 3)
+        t = s - box.off_h[a]
+        dm = box.dims_h[a]
+        lo = box.lo_h[a]
+        i = lo[1] + t % dm[1]
+        t = t ÷ dm[1]
+        j = lo[2] + t % dm[2]
+        k = lo[3] + t ÷ dm[2]
+        o1, o2, o3 = box.origin
+        r1, r2, r3 = box.ratio
+        n1, n2, n3 = box.count
+        ng = box.ngrid
+        per = box.periodic
+        M = 0.0
+        if a == 1
+            my = (j - o2) ÷ r2
+            mz = (k - o3) ÷ r3
+            base = n1 * (my + n2 * mz) + 1
+            wh = (i ≤ ng[1] && (i > 1 || per[1])) ? 0.5 : 1.0
+            ihi = i
+            if o1 ≤ ihi && ihi < o1 + r1 * n1
+                M += wh * m[base + (ihi - o1) ÷ r1][1]
+            end
+            ilo = i == 1 ? (per[1] ? ng[1] : 0) : i - 1
+            if o1 ≤ ilo && ilo < o1 + r1 * n1
+                M += wh * m[base + (ilo - o1) ÷ r1][1]
+            end
+        elseif a == 2
+            mx = (i - o1) ÷ r1
+            mz = (k - o3) ÷ r3
+            base = mx + 1 + n1 * n2 * mz
+            wh = (j ≤ ng[2] && (j > 1 || per[2])) ? 0.5 : 1.0
+            jhi = j
+            if o2 ≤ jhi && jhi < o2 + r2 * n2
+                M += wh * m[base + n1 * ((jhi - o2) ÷ r2)][2]
+            end
+            jlo = j == 1 ? (per[2] ? ng[2] : 0) : j - 1
+            if o2 ≤ jlo && jlo < o2 + r2 * n2
+                M += wh * m[base + n1 * ((jlo - o2) ÷ r2)][2]
+            end
+        else
+            mx = (i - o1) ÷ r1
+            my = (j - o2) ÷ r2
+            base = mx + 1 + n1 * my
+            wh = (k ≤ ng[3] && (k > 1 || per[3])) ? 0.5 : 1.0
+            khi = k
+            if o3 ≤ khi && khi < o3 + r3 * n3
+                M += wh * m[base + n1 * n2 * ((khi - o3) ÷ r3)][3]
+            end
+            klo = k == 1 ? (per[3] ? ng[3] : 0) : k - 1
+            if o3 ≤ klo && klo < o3 + r3 * n3
+                M += wh * m[base + n1 * n2 * ((klo - o3) ÷ r3)][3]
+            end
+        end
+        h = H[i, j, k, a]
+        h⁺ = eltype(H)(h - (M_s * M - carried[s]))
+        H[i, j, k, a] = h⁺
+        carried[s] += Float64(h) - Float64(h⁺)
+        last[s] = h⁺
+    end
+end
+
+function detect_uniform_yee_magnet(grid, cells::MagneticCells, coupling::MagnetCoupling)
+    grid isa YeeGrid{3} || return nothing
+    isempty(coupling.reaction.col) || return nothing
+    normal_host = Array(coupling.normal)
+    all(==(1.0), normal_host) || return nothing
+    nc = prod(cells.count)
+    length(coupling.number) == nc || return nothing
+    for i in 1:nc
+        coupling.number[i] == i || return nothing
+    end
+    ng = ncells(grid)
+    per = periodic_axes(grid)
+    # Check uniform grid spacing and integer cell alignment along every axis.
+    dx_si = ntuple(3) do a
+        x = grid.axes[a].nodes_si
+        d = x[2] - x[1]
+        for i in 1:ng[a]
+            abs((x[i + 1] - x[i]) - d) ≤ 1e-9 * d || return NaN
+        end
+        return d
+    end
+    all(isfinite, dx_si) || return nothing
+    ratio = ntuple(a -> round(Int, cells.width[a] / dx_si[a]), 3)
+    all(a -> ratio[a] ≥ 1 && abs(cells.width[a] - ratio[a] * dx_si[a]) ≤ 1e-9 * dx_si[a], 1:3) || return nothing
+    origin = ntuple(a -> round(Int, (cells.lo[a] - grid.axes[a].nodes_si[1]) / dx_si[a]) + 1, 3)
+    span = ntuple(a -> ratio[a] * cells.count[a], 3)
+    all(a -> 1 ≤ origin[a] && origin[a] + span[a] - 1 ≤ ng[a] &&
+             abs(cells.lo[a] - grid.axes[a].nodes_si[origin[a]]) ≤ 1e-9 * dx_si[a], 1:3) || return nothing
+    # Every cell must have exact full box volume (pure medium, no curved cuts).
+    exp_vol = prod(a -> ratio[a] * grid.axes[a].widths[origin[a]], 1:3)
+    all(v -> abs(v - exp_vol) ≤ 1e-9 * exp_vol, coupling.volume) || return nothing
+    # Build contiguous H-site boxes and verify 1-to-1 match against coupling.site.
+    lo_h = ntuple(3) do a
+        ntuple(3) do b
+            (b == a && per[a] && span[a] == ng[a]) ? 1 : origin[b]
+        end
+    end
+    hi_h = ntuple(3) do a
+        ntuple(3) do b
+            if b != a
+                return origin[b] + span[b] - 1
+            elseif per[a] && span[a] == ng[a]
+                return ng[a]
+            elseif per[a] && origin[a] + span[a] > ng[a]
+                return -1 # wrapped non-contiguous range -> use general path
+            else
+                return origin[a] + span[a]
+            end
+        end
+    end
+    any(a -> hi_h[a][a] < 0, 1:3) && return nothing
+    dims_h = ntuple(a -> ntuple(b -> hi_h[a][b] - lo_h[a][b] + 1, 3), 3)
+    n1, n2, n3 = prod(dims_h[1]), prod(dims_h[2]), prod(dims_h[3])
+    site_host = Int.(Array(coupling.site))
+    length(site_host) == n1 + n2 + n3 || return nothing
+    off_h = (1, 1 + n1, 1 + n1 + n2)
+    linear = LinearIndices((array_size(grid)..., 3))
+    s = 1
+    for a in 1:3, k in lo_h[a][3]:hi_h[a][3], j in lo_h[a][2]:hi_h[a][2], i in lo_h[a][1]:hi_h[a][1]
+        site_host[s] == linear[i, j, k, a] || return nothing
+        s += 1
+    end
+    return UniformYeeMagnet(origin, ratio, cells.count, ng, per, lo_h, dims_h, off_h, 1.0 / prod(ratio))
+end
+
 # ---------------------------------------------------------------------------------------
 # The term, the same on a grid and on a mesh.
 
@@ -518,7 +717,7 @@ end
 The cells of a ferromagnet on a device: the unit vectors `m`, their estimate for the `middle` of a step, the applied `field` (T), the energy
 `lost` to the damping (J/m³), and `shown`, m as a matrix for other terms. `advance!(cells, …)` moves them by one step.
 """
-struct SpinCells{L,V,F,M,I,K,Z,KM,KR,KT}
+struct SpinCells{L,V,F,M,I,K,Z,O,KM,KR,KT}
     law::L
     m::V
     middle::V
@@ -530,6 +729,7 @@ struct SpinCells{L,V,F,M,I,K,Z,KM,KR,KT}
     links::K                         # CellLinks, or nothing without an energy that joins cells
     noise::Z                         # Val(true) at a temperature above zero
     seed::UInt64
+    dev_ops::O                       # KernelOps: pre-adapted SpinCells views
     estimate!::KM
     react!::KR
     turn!::KT
@@ -539,14 +739,22 @@ function SpinCells(law::SpinLaw, m::Vector{NTuple{3,Float64}}, grid::MagneticCel
     n, device = length(number), x -> to_device(backend, x)
     links = any(couples_cells, law.energies) ? cell_links(grid, number, volume, backend) : nothing
     empty() = device(fill((0.0, 0.0, 0.0), n))
-    return SpinCells(law, device(m), empty(), empty(), device_zeros(backend, Float64, n), device(T[v[a] for a in 1:3, v in m]), device(volume),
-                     device(Int32.(number)), links, Val(law.temperature > 0), seed, estimate_middle!(backend), react_to_turn!(backend), turn_cells!(backend))
+    m_d, mid_d, fld_d = device(m), empty(), empty()
+    lost_d = device_zeros(backend, Float64, n)
+    shown_d = device(T[v[a] for a in 1:3, v in m])
+    vol_d, num_d = device(volume), device(Int32.(number))
+    dev_ops = KernelOps(device_view(backend, (; m = m_d, middle = mid_d, field = fld_d, lost = lost_d,
+                                              shown = shown_d, volume = vol_d, number = num_d, links)))
+    wg = gpu_linear_group(backend)
+    return SpinCells(law, m_d, mid_d, fld_d, lost_d, shown_d, vol_d, num_d, links, Val(law.temperature > 0), seed,
+                     dev_ops, make_kernel(estimate_middle!, backend, wg), make_kernel(react_to_turn!, backend, wg),
+                     make_kernel(turn_cells!, backend, wg))
 end
 
 "The neighbours of the cells `number`, which hold the volumes `volume` (m³) of the magnet."
 function cell_links(grid::MagneticCells, number, volume, backend)
     at, n = Dict(c => i for (i, c) in enumerate(number)), length(number)
-    cell, share = zeros(Int32, 6, n), zeros(6, n)
+    cell, share = zeros(Int32, n, 6), zeros(n, 6)
     for (i, c) in enumerate(number), a in 1:3, side in 0:1
         I = Tuple(CartesianIndices(grid.count)[c])
         next = I[a] + (side == 0 ? -1 : 1)
@@ -557,8 +765,8 @@ function cell_links(grid::MagneticCells, number, volume, backend)
         end
         j = get(at, cell_number(grid, Base.setindex(I, next, a)), 0)
         j == 0 && continue
-        cell[2a - 1 + side, i] = j
-        share[2a - 1 + side, i] = min(volume[i], volume[j]) / volume[i]
+        cell[i, 2a - 1 + side] = j
+        share[i, 2a - 1 + side] = min(volume[i], volume[j]) / volume[i]
     end
     return CellLinks(to_device(backend, cell), to_device(backend, share), grid.width)
 end
@@ -566,14 +774,21 @@ end
 "Advance the cells by the step `step` of length dt (s) in the field of the light, the stray field and the `optical` field."
 function advance!(s::SpinCells, light, stray, optical, dt, step)
     n = length(s.m)
-    s.estimate!(s.middle, s.field, s.m, light, s.law, s.links, stray, optical, s.volume, s.number, dt, step, s.seed, s.noise; ndrange = n)
-    react!(s, stray)
-    s.turn!(s.m, s.lost, s.shown, s.middle, s.field, s.law, s.links, stray, optical, s.volume, s.number, dt, step, s.seed, s.noise; ndrange = n)
+    d = s.dev_ops.data
+    GC.@preserve s light stray optical begin
+        s.estimate!(d.middle, d.field, d.m, light, s.law, d.links, stray, optical, d.volume, d.number, dt, step, s.seed, s.noise; ndrange = n)
+        react!(s, stray)
+        s.turn!(d.m, d.lost, d.shown, d.middle, d.field, s.law, d.links, stray, optical, d.volume, d.number, dt, step, s.seed, s.noise; ndrange = n)
+    end
     return nothing
 end
 react!(::SpinCells, ::WholeStrayField) = nothing
 function react!(s::SpinCells, stray::StaticStrayField)
-    isempty(stray.reaction.col) || s.react!(s.field, s.m, s.middle, stray.reaction, s.law.saturation; ndrange = length(s.m))
+    isempty(stray.reaction.col) && return nothing
+    d = s.dev_ops.data
+    GC.@preserve s stray begin
+        s.react!(d.field, d.m, d.middle, stray.reaction, s.law.saturation; ndrange = length(s.m))
+    end
     return nothing
 end
 
@@ -598,7 +813,7 @@ function check_turn(law::SpinLaw, grid::MagneticCells, joined, dt)
     return nothing
 end
 
-mutable struct DynamicLLGState{L<:DynamicLLG,S<:SpinCells,C,F,A,B,O,KF,KR}
+mutable struct DynamicLLGState{L<:DynamicLLG,S<:SpinCells,C,F,A,B,O,U,DO,KF,KFU,KR}
     const term::L
     const grid::MagneticCells
     const spins::S
@@ -607,9 +822,12 @@ mutable struct DynamicLLGState{L<:DynamicLLG,S<:SpinCells,C,F,A,B,O,KF,KR}
     const last::A                    # H there after the previous step, or nothing on a mesh
     const stray::B                   # the StaticStrayField of the initial magnetization
     const optical::O                 # of an InverseFaradayTorque, or nothing
+    const uniform::U                 # UniformYeeMagnet fast path, or nothing
+    const dev_ops::DO                # KernelOps: pre-adapted device views
     const volume::Vector{Float64}    # of the magnet in each cell (m³)
     const M_s::Float64               # internal units
     const follow!::KF
+    const follow_uniform!::KFU
     const remember!::KR
     steps::Int                       # so far, with those of an earlier run
 end
@@ -625,14 +843,24 @@ function instantiate_term(t::DynamicLLG, grid, ctx)
     start = first_directions(t, cells, number, N)
     spins = SpinCells(t.law, start, cells, number, volume, t.seed, T, backend)
     n = length(coupling.site)
-    carried, M_s, carry! = device_zeros(backend, Float64, n), internal(units, t.law.saturation, MagneticField()), carried_magnetization!(backend)
+    wg = gpu_linear_group(backend)
+    carried, M_s, carry! = device_zeros(backend, Float64, n), internal(units, t.law.saturation, MagneticField()), make_kernel(carried_magnetization!, backend, wg)
     carry!(carried, spins.m, coupling.axis, coupling.spread, M_s; ndrange = n)
     # The field of the simulation starts at zero. So at the start B lacks (1 − N) M₀, less what the sum above already finds there.
     seen, tesla = seen_magnetization(coupling, Array(carried)), unit_scale(units, FluxDensity())
     static = [stray_field(t.law, m) .+ (μ₀ * t.law.saturation) .* (1 .- own) .* m .- tesla .* B for (m, own, B) in zip(start, coupling.own, seen)]
     stray = StaticStrayField(to_device(backend, static), to_device(backend, coupling.own), coupling.reaction)
-    return DynamicLLGState(t, cells, spins, coupling, carried, grid isa YeeGrid ? device_zeros(backend, T, n) : nothing, stray,
-                           optical_field_for(number, ctx), volume, M_s, follow_magnetization!(backend), remember_values!(backend),
+    last_d = grid isa YeeGrid ? device_zeros(backend, T, n) : nothing
+    opt_d = optical_field_for(number, ctx)
+    uniform = detect_uniform_yee_magnet(grid, cells, coupling)
+    dev_ops = KernelOps(device_view(backend, (; carried, last = last_d, normal = coupling.normal, site = coupling.site,
+                                              axis = coupling.axis, gather = coupling.gather, spread = coupling.spread,
+                                              stray, optical = opt_d)))
+    return DynamicLLGState(t, cells, spins, coupling, carried, last_d, stray,
+                           opt_d, uniform, dev_ops, volume, M_s,
+                           make_kernel(follow_magnetization!, backend, wg),
+                           make_kernel(follow_magnetization_uniform!, backend, wg),
+                           make_kernel(remember_values!, backend, wg),
                            t.initial isa SpinState ? t.initial.steps : 0)
 end
 
@@ -670,11 +898,20 @@ end
 
 "A step of m in the field `seen`, and the new m into the `H` of the simulation."
 function turn_with_field!(s::DynamicLLGState, ws, seen, H, dt)
-    c = s.coupling
-    light = LightField(seen, s.carried, c.normal, s.last, c.site, c.gather, unit_scale(ws.units, FluxDensity()))
+    d = s.dev_ops.data
+    tesla = unit_scale(ws.units, FluxDensity())
     s.steps += 1
-    advance!(s.spins, light, s.stray, s.optical, si(ws.units, dt, Time()), s.steps)
-    s.follow!(H, s.carried, s.last, s.spins.m, c.site, c.axis, c.spread, s.M_s; ndrange = length(c.site))
+    GC.@preserve s ws seen H begin
+        if s.uniform !== nothing
+            light = UniformLightField(device_view(ws.backend, seen), d.carried, d.last, s.uniform, tesla)
+            advance!(s.spins, light, d.stray, d.optical, si(ws.units, dt, Time()), s.steps)
+            s.follow_uniform!(H, d.carried, d.last, s.spins.dev_ops.data.m, s.uniform, s.M_s; ndrange = length(s.coupling.site))
+        else
+            light = LightField(device_view(ws.backend, seen), d.carried, d.normal, d.last, d.site, d.gather, tesla)
+            advance!(s.spins, light, d.stray, d.optical, si(ws.units, dt, Time()), s.steps)
+            s.follow!(H, d.carried, d.last, s.spins.dev_ops.data.m, d.site, d.axis, d.spread, s.M_s; ndrange = length(s.coupling.site))
+        end
+    end
     return nothing
 end
 

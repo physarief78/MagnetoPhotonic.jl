@@ -381,6 +381,21 @@ film_drives(sources::Tuple, t, T) = map(v -> (; v.slot, v.rates, g = signals(v.s
     return add_film_rates!(f, Base.tail(drives), e, F, vf)
 end
 
+@inline film_drive_at(::Tuple{}, i, e, F, part, c, ::Type{T}) where {T} = zero(T)
+@inline function film_drive_at(drives::Tuple, i, e, F, part, c, ::Type{T}) where {T}
+    (; slot, rates, g) = first(drives)
+    acc = zero(T)
+    @inbounds begin
+        l = Int(slot[e + part * F])
+        if l != 0
+            for j in eachindex(g)
+                acc = muladd(rates[i, c, j, l], g[j], acc)
+            end
+        end
+    end
+    return acc + film_drive_at(Base.tail(drives), i, e, F, part, c, T)
+end
+
 "The jump U_inc at node l of face f of element k (or at an edge of a film element), as six components."
 @inline function incident_jump(v::PortJumps, k, f, l, t)
     T = eltype(v.jump)

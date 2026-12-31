@@ -68,17 +68,27 @@ the mean across film element e, and item e + F the slope.
 - `gyration`: how the poles turn ([`gyration_of`](@ref));
 - `sources`: the [`film_sources`](@ref).
 """
-struct SheetFilmState{F<:NamedTuple,G<:NamedTuple,Y,P<:Tuple,S<:Tuple,K0,K1,K2}
+struct SheetFilmState{L,F<:NamedTuple,G<:NamedTuple,Y,P<:Tuple,S<:Tuple,OF,OD,K0,K1,K2}
+    layout::L
     mesh::FilmMesh
     fields::F
     film::G
     gyration::Y
     sources::P
-    sizes::S                         # Val(D), Val(npad), Val(Nfp), Val(edge nodes)
+    sizes::S                         # Val(D), Val(npad), Val(Nfp), Val(edge nodes), Val(NBf), Val(NM)
+    dev_fields::OF                   # KernelOps: pre-adapted fields
+    dev_film::OD                     # KernelOps: pre-adapted film operators
     slopes!::K0
     stage!::K1
     update!::K2
     fused::Base.RefValue{Bool}       # whether q_next already holds the stage of the elements
+end
+
+function film_batch_size(NP::Int, NF::Int, NM::Int, ::Type{T}) where {T}
+    per_face = 12 * (2 * NF + NM) * sizeof(T)
+    max_by_shm = max(1, 24576 ÷ per_face)
+    max_by_thr = max(1, 256 ÷ NP)
+    return min(max_by_shm, max_by_thr, 8)
 end
 
 "The column in q of the frame component c (1–6: E₁, E₂, E₃, H₁, H₂, H₃) for a film normal to `axis`; 0 if a 2D mesh lacks it."
@@ -234,8 +244,18 @@ function instantiate_term(::SheetFilmGSTC, m::AbstractDGMesh{D}, ctx) where {D}
     zero_array(dims...) = device_zeros(backend, T, Nfp, dims..., 2F)
     poles() = zero_array(3, size(coeff, 1))
     fields = (; u = zero_array(6), r = zero_array(6), P = poles(), J = poles(), rP = poles(), rJ = poles())
-    return SheetFilmState(f, fields, film, gyration, film_sources(ctx), (Val(D), Val(m.npad), Val(Nfp), Val(Ne)), film_slopes!(backend),
-                          film_stage!(backend, element_group(backend)), rk_update!(backend), Ref(false))
+    layout = dg_layout(backend)
+    NM = max(D * Ne, Nfp)
+    NBf = film_batch_size(m.npad, Nfp, NM, T)
+    node_k = layout isa NodeKernels
+    dev_fields = KernelOps(node_k ? device_view(backend, fields) : nothing)
+    dev_film = KernelOps(node_k ? device_view(backend, film) : nothing)
+    slopes_k = node_k ? film_slopes_gpu!(backend, 256) : film_slopes!(backend)
+    stage_k = node_k ? film_stage_gpu!(backend, m.npad * NBf) : film_stage!(backend, element_group(backend))
+    update_k = make_kernel(rk_update!, backend, gpu_linear_group(backend))
+    return SheetFilmState(layout, f, fields, film, gyration, film_sources(ctx),
+                          (Val(D), Val(m.npad), Val(Nfp), Val(Ne), Val(NBf), Val(NM)),
+                          dev_fields, dev_film, slopes_k, stage_k, update_k, Ref(false))
 end
 
 # The jumps of the fields q of the elements, into the tangential slopes.
@@ -245,6 +265,22 @@ end
         shift = (film.columns[c] - 1) * NP
         if shift ≥ 0                                                            # a 2D mesh lacks two of them
             u[i, TANGENTIAL[c], e + size(u, 3) ÷ 2] = q[Int(film.node[i, 2, e]) + shift] - q[Int(film.node[i, 1, e]) + shift]
+        end
+    end
+end
+
+@kernel unsafe_indices = true function film_slopes_gpu!(u, @Const(q), columns, @Const(node), Ntot, ::Val{NP}, ::Val{NF}) where {NP,NF}
+    idx = @index(Global, Linear)
+    @inbounds if idx ≤ Ntot
+        F = size(u, 3) ÷ 2
+        t = idx - 1
+        i = t % NF + 1
+        t = t ÷ NF
+        c = t % 4 + 1
+        e = t ÷ 4 + 1
+        shift = (columns[c] - 1) * NP
+        if shift ≥ 0
+            u[i, TANGENTIAL[c], e + F] = q[Int(node[i, 2, e]) + shift] - q[Int(node[i, 1, e]) + shift]
         end
     end
 end
@@ -403,6 +439,380 @@ end
     end
 end
 
+# Node-parallel shared-memory GPU kernel for SheetFilmGSTC: batches NBf film elements per
+# workgroup with NP threads per film element (NF <= NP), avoiding local-memory register spills
+# and coalescing node reads/writes across face nodes and adjacent volume elements.
+@inline damp_film_node!(Floc, Ebuf, Uloc, ::Nothing, args...) = nothing
+@inline function damp_film_node!(Floc, Ebuf, Uloc, layer::NamedTuple, i, el, e, F, ε, a, b, dt, ::Val{NF}) where {NF}
+    @inbounds begin
+        l = Int(layer.slot[e])
+        l == 0 && return nothing
+        (; α, σ, memory, register) = layer
+        z = zero(a)
+        for part in 0:1, c in 1:6
+            column, s, weight = 6part + c, mod1(c, 3), c ≤ 3 ? ε : one(ε)
+            P, Q = memory[i, 1, column, l], memory[i, 2, column, l]
+            ∂U, ∂P, ∂Q = cfs_rates(σ[i, mod1(s + 1, 3), l], σ[i, mod1(s + 2, 3), l], σ[i, s, l], α, Uloc[column, i, el], P, Q)
+            Floc[column, i, el] += weight * ∂U
+            r_P = a == z ? dt * ∂P : muladd(a, register[i, 1, column, l], dt * ∂P)
+            r_Q = a == z ? dt * ∂Q : muladd(a, register[i, 2, column, l], dt * ∂Q)
+            register[i, 1, column, l], register[i, 2, column, l] = r_P, r_Q
+            memory[i, 1, column, l], memory[i, 2, column, l] = muladd(b, r_P, P), muladd(b, r_Q, Q)
+        end
+    end
+    return nothing
+end
+
+@inline function damp_film_node_transposed_stage1!(Ebuf, Uloc, tlayer::TransposedFilmLayer, i, el, e, F, a, b, dt, ::Val{NF}) where {NF}
+    @inbounds begin
+        layer = tlayer.layer
+        l = Int(layer.slot[e])
+        l == 0 && return nothing
+        (; α, σ, memory, register) = layer
+        mass = tlayer.mass
+        T = eltype(Ebuf)
+        z = zero(a)
+        for part in 0:1, c in 1:6
+            column, s = 6part + c, mod1(c, 3)
+            v = zero(T)
+            for j in 1:NF
+                v = muladd(mass[i, j], Uloc[column, j, el], v)
+            end
+            P, Q = memory[i, 1, column, l], memory[i, 2, column, l]
+            ∂V, ∂P, ∂Q = cfs_rates(σ[i, mod1(s + 1, 3), l], σ[i, mod1(s + 2, 3), l], σ[i, s, l], α, v, P, Q)
+            Ebuf[column, i, el] = ∂V
+            r_P = a == z ? dt * ∂P : muladd(a, register[i, 1, column, l], dt * ∂P)
+            r_Q = a == z ? dt * ∂Q : muladd(a, register[i, 2, column, l], dt * ∂Q)
+            register[i, 1, column, l], register[i, 2, column, l] = r_P, r_Q
+            memory[i, 1, column, l], memory[i, 2, column, l] = muladd(b, r_P, P), muladd(b, r_Q, Q)
+        end
+    end
+    return nothing
+end
+
+@inline function damp_film_node_transposed_stage2!(Floc, Ebuf, tlayer::TransposedFilmLayer, i, el, e, ε, ::Val{NF}) where {NF}
+    @inbounds begin
+        l = Int(tlayer.layer.slot[e])
+        l == 0 && return nothing
+        inverse = tlayer.inverse
+        T = eltype(Floc)
+        for part in 0:1, c in 1:6
+            column, weight = 6part + c, c ≤ 3 ? ε : one(ε)
+            du = zero(T)
+            for j in 1:NF
+                du = muladd(inverse[i, j], Ebuf[column, j, el], du)
+            end
+            Floc[column, i, el] += weight * du
+        end
+    end
+    return nothing
+end
+
+@kernel unsafe_indices = true function film_stage_gpu!(res, q_next, fields, @Const(q), film, drives, a, b, dt, F,
+                                                       ::Val{D}, ::Val{NP}, ::Val{NF}, ::Val{NE},
+                                                       ::Val{NB}, ::Val{NM}) where {D,NP,NF,NE,NB,NM}
+    T = eltype(q)
+    Uloc = @localmem T (12, NF, NB)
+    Floc = @localmem T (12, NF, NB)
+    Ebuf = @localmem T (12, NM, NB)
+    g, l = @index(Group, Linear), @index(Local, Linear)
+    (; u, r, P, J, rP, rJ) = fields
+    z = zero(T)
+
+    # 1. Load film mean & slope fields into Uloc and evaluate edge upwind fluxes into Ebuf.
+    @inbounds begin
+        i, el = (l - 1) % NP + 1, (l - 1) ÷ NP + 1
+        e = (g - 1) * NB + el
+        if e ≤ F && i ≤ NF
+            Base.Cartesian.@nexprs 6 c -> begin
+                Uloc[c, i, el] = u[i, c, e]
+                Uloc[6 + c, i, el] = u[i, c, e + F]
+            end
+        end
+        for mm in l:(NP * NB):(D * NE * NB)
+            p = (mm - 1) % (D * NE) + 1
+            bf = (mm - 1) ÷ (D * NE) + 1
+            ef = (g - 1) * NB + bf
+            if ef ≤ F
+                s = (p - 1) ÷ NE + 1
+                ν₂, ν₃, sz, α, Z⁻, Z⁺ = film.edge[1, s, ef], film.edge[2, s, ef], film.edge[3, s, ef],
+                                         film.edge[4, s, ef], film.edge[5, s, ef], film.edge[6, s, ef]
+                enode = Int(film.edge_nodes[p])
+                ext0 = Int(film.exterior[p, ef])
+                # Mean (part = 0)
+                Δ0 = face_jump_3d(u, enode, ef, ext0, NF)
+                c0 = upwind_3d(z, ν₂, ν₃, α, Z⁻, Z⁺, Δ0...)
+                Base.Cartesian.@nexprs 6 m -> (Ebuf[m, p, bf] = sz * c0[m])
+                # Slope (part = 1)
+                Δ1 = face_jump_3d(u, enode, ef + F, part_index(ext0, 6 * NF * F), NF)
+                c1 = upwind_3d(z, ν₂, ν₃, α, Z⁻, Z⁺, Δ1...)
+                Base.Cartesian.@nexprs 6 m -> (Ebuf[6 + m, p, bf] = sz * c1[m])
+            end
+        end
+    end
+    @synchronize()
+
+    # 2. Per-face-node along-film curl, edge lift, across-film coupling, drives, CPML, and poles.
+    @inbounds begin
+        i, el = (l - 1) % NP + 1, (l - 1) ÷ NP + 1
+        e = (g - 1) * NB + el
+        if e ≤ F && i ≤ NF
+            inv_d, ε = film.slab[1, e], film.slab[3, e]
+            Base.Cartesian.@nexprs 12 m -> (f_m = z)
+            for α in 1:D-1
+                g₂, g₃ = film.gradient[1, α, e], film.gradient[2, α, e]
+                for j in 1:NF
+                    dval = film.D[i, j, α]
+                    ∂₂, ∂₃ = g₂ * dval, g₃ * dval
+                    # Mean
+                    E₁, E₂, E₃ = Uloc[1, j, el], Uloc[2, j, el], Uloc[3, j, el]
+                    H₁, H₂, H₃ = Uloc[4, j, el], Uloc[5, j, el], Uloc[6, j, el]
+                    f_1 = muladd(∂₂, H₃, muladd(-∂₃, H₂, f_1))
+                    f_2 = muladd(∂₃, H₁, f_2)
+                    f_3 = muladd(-∂₂, H₁, f_3)
+                    f_4 = muladd(∂₃, E₂, muladd(-∂₂, E₃, f_4))
+                    f_5 = muladd(-∂₃, E₁, f_5)
+                    f_6 = muladd(∂₂, E₁, f_6)
+                    # Slope
+                    sE₁, sE₂, sE₃ = Uloc[7, j, el], Uloc[8, j, el], Uloc[9, j, el]
+                    sH₁, sH₂, sH₃ = Uloc[10, j, el], Uloc[11, j, el], Uloc[12, j, el]
+                    f_7 = muladd(∂₂, sH₃, muladd(-∂₃, sH₂, f_7))
+                    f_8 = muladd(∂₃, sH₁, f_8)
+                    f_9 = muladd(-∂₂, sH₁, f_9)
+                    f_10 = muladd(∂₃, sE₂, muladd(-∂₂, sE₃, f_10))
+                    f_11 = muladd(-∂₃, sE₁, f_11)
+                    f_12 = muladd(∂₂, sE₁, f_12)
+                end
+            end
+            for p in 1:(D * NE)
+                lv = film.edge_lift[i, p]
+                Base.Cartesian.@nexprs 12 m -> (f_m = muladd(lv, Ebuf[m, p, el], f_m))
+            end
+            # Across-film coupling
+            f_2 -= inv_d * Uloc[12, i, el]
+            f_3 += inv_d * Uloc[11, i, el]
+            f_5 += inv_d * Uloc[9, i, el]
+            f_6 -= inv_d * Uloc[8, i, el]
+            # Mode source drives
+            if !isempty(drives)
+                Base.Cartesian.@nexprs 6 c -> (f_c += film_drive_at(drives, i, e, F, 0, c, T))
+                Base.Cartesian.@nexprs 6 c -> (f_{6 + c} += film_drive_at(drives, i, e, F, 1, c, T))
+            end
+            # Poles (node-local on GPU)
+            md = Int(film.medium[e])
+            np = Int(film.npoles[md])
+            for p in 1:np
+                pole = film.coeff[p, md]
+                # Mean poles (k = e)
+                Base.Cartesian.@nexprs 3 c -> (P_c = P[i, c, p, e]; J_c = J[i, c, p, e];
+                                               rP_c = a == z ? z : rP[i, c, p, e]; rJ_c = a == z ? z : rJ[i, c, p, e])
+                G0 = turning_at_node(film.gyration, p, md, e, (J_1, J_2, J_3))
+                Base.Cartesian.@nexprs 3 c -> begin
+                    ∂P, ∂J = pole_rates(pole, P_c, J_c, Uloc[c, i, el])
+                    rP_c = muladd(a, rP_c, dt * ∂P)
+                    rJ_c = muladd(a, rJ_c, dt * turned(∂J, G0, i, c))
+                    f_c -= ∂P
+                end
+                Base.Cartesian.@nexprs 3 c -> begin
+                    rP[i, c, p, e] = rP_c; rJ[i, c, p, e] = rJ_c
+                    P[i, c, p, e] = muladd(b, rP_c, P_c); J[i, c, p, e] = muladd(b, rJ_c, J_c)
+                end
+                # Slope poles (k = e + F)
+                ks = e + F
+                Base.Cartesian.@nexprs 3 c -> (P_c = P[i, c, p, ks]; J_c = J[i, c, p, ks];
+                                               rP_c = a == z ? z : rP[i, c, p, ks]; rJ_c = a == z ? z : rJ[i, c, p, ks])
+                G1 = turning_at_node(film.gyration, p, md, ks, (J_1, J_2, J_3))
+                Base.Cartesian.@nexprs 3 c -> begin
+                    ∂P, ∂J = pole_rates(pole, P_c, J_c, Uloc[6 + c, i, el])
+                    rP_c = muladd(a, rP_c, dt * ∂P)
+                    rJ_c = muladd(a, rJ_c, dt * turned(∂J, G1, i, c))
+                    f_{6 + c} -= ∂P
+                end
+                Base.Cartesian.@nexprs 3 c -> begin
+                    rP[i, c, p, ks] = rP_c; rJ[i, c, p, ks] = rJ_c
+                    P[i, c, p, ks] = muladd(b, rP_c, P_c); J[i, c, p, ks] = muladd(b, rJ_c, J_c)
+                end
+            end
+            Base.Cartesian.@nexprs 12 m -> (Floc[m, i, el] = f_m)
+            # Standard CPML film layer (node-local)
+            if film.layer isa NamedTuple
+                damp_film_node!(Floc, Ebuf, Uloc, film.layer, i, el, e, F, ε, a, b, dt, Val(NF))
+            end
+        end
+    end
+
+    # Optional transposed CPML film layer (only instantiated for shape adjoints with CPML films)
+    if film.layer isa TransposedFilmLayer
+        @synchronize()
+        @inbounds begin
+            i, el = (l - 1) % NP + 1, (l - 1) ÷ NP + 1
+            e = (g - 1) * NB + el
+            if e ≤ F && i ≤ NF
+                damp_film_node_transposed_stage1!(Ebuf, Uloc, film.layer, i, el, e, F, a, b, dt, Val(NF))
+            end
+        end
+        @synchronize()
+        @inbounds begin
+            i, el = (l - 1) % NP + 1, (l - 1) ÷ NP + 1
+            e = (g - 1) * NB + el
+            if e ≤ F && i ≤ NF
+                damp_film_node_transposed_stage2!(Floc, Ebuf, film.layer, i, el, e, film.slab[3, e], Val(NF))
+            end
+        end
+    end
+
+    # Synchronize before reusing Ebuf to hold free (1:4) and w (5:8) across nodes.
+    @synchronize()
+
+    # 3. Write non-tangential film registers and assemble free[1:4] and w[1:4] into Ebuf[1:8].
+    @inbounds begin
+        i, el = (l - 1) % NP + 1, (l - 1) ÷ NP + 1
+        e = (g - 1) * NB + el
+        if e ≤ F && i ≤ NF
+            moment, ε = film.slab[2, e], film.slab[3, e]
+            dt_ie = dt / ε
+            if a == z
+                r[i, 1, e] = dt_ie * Floc[1, i, el]
+                r[i, 2, e] = dt_ie * Floc[2, i, el]
+                r[i, 3, e] = dt_ie * Floc[3, i, el]
+                r[i, 4, e] = dt * Floc[4, i, el]
+                r[i, 5, e] = dt * Floc[5, i, el]
+                r[i, 6, e] = dt * Floc[6, i, el]
+                r[i, 1, e + F] = dt_ie * Floc[7, i, el]
+                r[i, 4, e + F] = dt * Floc[10, i, el]
+            else
+                r[i, 1, e] = muladd(a, r[i, 1, e], dt_ie * Floc[1, i, el])
+                r[i, 2, e] = muladd(a, r[i, 2, e], dt_ie * Floc[2, i, el])
+                r[i, 3, e] = muladd(a, r[i, 3, e], dt_ie * Floc[3, i, el])
+                r[i, 4, e] = muladd(a, r[i, 4, e], dt * Floc[4, i, el])
+                r[i, 5, e] = muladd(a, r[i, 5, e], dt * Floc[5, i, el])
+                r[i, 6, e] = muladd(a, r[i, 6, e], dt * Floc[6, i, el])
+                r[i, 1, e + F] = muladd(a, r[i, 1, e + F], dt_ie * Floc[7, i, el])
+                r[i, 4, e + F] = muladd(a, r[i, 4, e + F], dt * Floc[10, i, el])
+            end
+            Base.Cartesian.@nexprs 4 c -> begin
+                shift = (film.columns[c] - 1) * NP
+                if shift < 0
+                    m_c = z
+                    fr_c = z
+                else
+                    n⁻, n⁺ = Int(film.node[i, 1, e]) + shift, Int(film.node[i, 2, e]) + shift
+                    m_c = (q[n⁺] + q[n⁻]) / 2
+                    fr_c = (res[n⁺] - res[n⁻]) - (a == z ? z : a * r[i, TANGENTIAL[c], e + F])
+                end
+                Ebuf[c, i, el] = fr_c
+            end
+            Ebuf[5, i, el] = -dt * (Uloc[6, i, el] - m_4 + moment * Floc[8, i, el])
+            Ebuf[6, i, el] = dt * (Uloc[5, i, el] - m_3 - moment * Floc[9, i, el])
+            Ebuf[7, i, el] = dt * (Uloc[3, i, el] - m_2 - moment * Floc[11, i, el])
+            Ebuf[8, i, el] = -dt * (Uloc[2, i, el] - m_1 + moment * Floc[12, i, el])
+        end
+    end
+    @synchronize()
+
+    # 4. Parallel modal solve: Floc[1:4, m, el] = mode[m, c].
+    @inbounds begin
+        m, el = (l - 1) % NP + 1, (l - 1) ÷ NP + 1
+        e = (g - 1) * NB + el
+        if e ≤ F && m ≤ NF
+            moment, ε = film.slab[2, e], film.slab[3, e]
+            λm = film.λ[m]
+            sE = (film.scale[1, e] + film.scale[2, e]) * λm
+            sH = (film.scale[3, e] + film.scale[4, e]) * λm
+            invE = one(T) / (one(T) + moment * ε * sE)
+            invH = one(T) / (one(T) + moment * sH)
+            x1 = x2 = x3 = x4 = z
+            for j in 1:NF
+                Lmj = film.L[m, j]
+                x1 = muladd(Lmj, Ebuf[1, j, el] - sE * Ebuf[5, j, el], x1)
+                x2 = muladd(Lmj, Ebuf[2, j, el] - sE * Ebuf[6, j, el], x2)
+                x3 = muladd(Lmj, Ebuf[3, j, el] - sH * Ebuf[7, j, el], x3)
+                x4 = muladd(Lmj, Ebuf[4, j, el] - sH * Ebuf[8, j, el], x4)
+            end
+            Floc[1, m, el] = x1 * invE
+            Floc[2, m, el] = x2 * invE
+            Floc[3, m, el] = x3 * invH
+            Floc[4, m, el] = x4 * invH
+        end
+    end
+    @synchronize()
+
+    # 5. Parallel back-projection into tangential slope registers and updated w in Ebuf[5:8].
+    @inbounds begin
+        i, el = (l - 1) % NP + 1, (l - 1) ÷ NP + 1
+        e = (g - 1) * NB + el
+        if e ≤ F && i ≤ NF
+            moment, ε = film.slab[2, e], film.slab[3, e]
+            inE, inH = moment * ε, moment
+            y1 = y2 = y3 = y4 = z
+            for m in 1:NF
+                Rim = film.R[i, m]
+                y1 = muladd(Rim, Floc[1, m, el], y1)
+                y2 = muladd(Rim, Floc[2, m, el], y2)
+                y3 = muladd(Rim, Floc[3, m, el], y3)
+                y4 = muladd(Rim, Floc[4, m, el], y4)
+            end
+            if a == z
+                r[i, 2, e + F] = y1; r[i, 3, e + F] = y2
+                r[i, 5, e + F] = y3; r[i, 6, e + F] = y4
+            else
+                r[i, 2, e + F] = muladd(a, r[i, 2, e + F], y1)
+                r[i, 3, e + F] = muladd(a, r[i, 3, e + F], y2)
+                r[i, 5, e + F] = muladd(a, r[i, 5, e + F], y3)
+                r[i, 6, e + F] = muladd(a, r[i, 6, e + F], y4)
+            end
+            Ebuf[5, i, el] = muladd(inE, y1, Ebuf[5, i, el])
+            Ebuf[6, i, el] = muladd(inE, y2, Ebuf[6, i, el])
+            Ebuf[7, i, el] = muladd(inH, y3, Ebuf[7, i, el])
+            Ebuf[8, i, el] = muladd(inH, y4, Ebuf[8, i, el])
+        end
+    end
+    @synchronize()
+
+    # 6. Parallel lift into both adjacent volume elements (all NP threads active).
+    @inbounds begin
+        n, el = (l - 1) % NP + 1, (l - 1) ÷ NP + 1
+        e = (g - 1) * NB + el
+        if e ≤ F
+            for side in 1:2
+                k = Int(film.element[side, e])
+                sgn = side == 1 ? one(T) : -one(T)
+                sE = film.scale[side, e] * sgn
+                sH = film.scale[side + 2, e] * sgn
+                d1 = d2 = d3 = d4 = z
+                for j in 1:NF
+                    lv = film.lift[n, Int(film.column[j, side, e])]
+                    d1 = muladd(lv, Ebuf[5, j, el], d1)
+                    d2 = muladd(lv, Ebuf[6, j, el], d2)
+                    d3 = muladd(lv, Ebuf[7, j, el], d3)
+                    d4 = muladd(lv, Ebuf[8, j, el], d4)
+                end
+                c1, c2, c3, c4 = Int(film.columns[1]), Int(film.columns[2]), Int(film.columns[3]), Int(film.columns[4])
+                if c1 > 0
+                    δ = sE * d1
+                    res[n, c1, k] += δ
+                    q_next === nothing || (q_next[n, c1, k] = muladd(b, δ, q_next[n, c1, k]))
+                end
+                if c2 > 0
+                    δ = sE * d2
+                    res[n, c2, k] += δ
+                    q_next === nothing || (q_next[n, c2, k] = muladd(b, δ, q_next[n, c2, k]))
+                end
+                if c3 > 0
+                    δ = sH * d3
+                    res[n, c3, k] += δ
+                    q_next === nothing || (q_next[n, c3, k] = muladd(b, δ, q_next[n, c3, k]))
+                end
+                if c4 > 0
+                    δ = sH * d4
+                    res[n, c4, k] += δ
+                    q_next === nothing || (q_next[n, c4, k] = muladd(b, δ, q_next[n, c4, k]))
+                end
+            end
+        end
+    end
+end
+
 "The index x of a node of a neighbouring film element, moved by `shift` to its slope; the codes of an end of the film stay."
 @inline part_index(x, shift) = ifelse(x > 0, x + shift, x)
 
@@ -410,22 +820,50 @@ function apply_term!(s::SheetFilmState, ws, ::RKStage, info)
     T = eltype(ws.q)
     a, b, dt = T(info.a), T(info.b), T(info.dt)
     drives = film_drives(s.sources, info.t, T)
-    s.fused[] ? run_film!(s, ws, ws.q_next, a, b, dt, s.film, drives) : run_film!(s, ws, nothing, a, b, dt, s.film, drives)
+    s.fused[] ? run_film!(s, ws, ws.q_next, a, b, dt, s.film, drives; use_dev = true) :
+                run_film!(s, ws, nothing, a, b, dt, s.film, drives; use_dev = true)
     return nothing
 end
 
 # The fields advance after all film elements have read those of their neighbours.
-function run_film!(s::SheetFilmState, ws, q_next, a, b, dt, film, drives)
+function run_film!(s::SheetFilmState{ElementKernels}, ws, q_next, a, b, dt, film, drives; use_dev::Bool = false)
     set_slopes!(s, ws.q)
     turned_currents!(s.gyration, s.fields.J, s.film.medium)
-    s.stage!(ws.res, q_next, s.fields, ws.q, film, drives, a, b, dt, s.sizes...; ndrange = length(s.mesh))
+    s.stage!(ws.res, q_next, s.fields, ws.q, film, drives, a, b, dt, s.sizes[1:4]...; ndrange = length(s.mesh))
     s.update!(s.fields.u, s.fields.r, b; ndrange = length(s.fields.u))
     return nothing
 end
 
+function run_film!(s::SheetFilmState{NodeKernels}, ws, q_next, a, b, dt, film, drives; use_dev::Bool = false)
+    set_slopes!(s, ws.q)
+    turned_currents!(s.gyration, s.fields.J, s.film.medium)
+    F = length(s.mesh)
+    vd, vnp, vnf, vne, vnbf, vnm = s.sizes
+    Np, NBf = _val_int(vnp), _val_int(vnbf)
+    dev_f = use_dev ? s.dev_film.data : device_view(ws.backend, film)
+    dev_u = s.dev_fields.data
+    GC.@preserve s ws film drives begin
+        s.stage!(ws.res, q_next, dev_u, ws.q, dev_f, drives, a, b, dt, F, vd, vnp, vnf, vne, vnbf, vnm;
+                 ndrange = Np * NBf * cld(F, NBf))
+        s.update!(dev_u.u, dev_u.r, b; ndrange = length(s.fields.u))
+    end
+    return nothing
+end
+
 "Take the tangential slopes from the fields q of the elements."
-function set_slopes!(s::SheetFilmState, q)
+function set_slopes!(s::SheetFilmState{ElementKernels}, q)
     s.slopes!(s.fields.u, q, s.film, s.sizes[2]; ndrange = (size(s.fields.u, 1), 4, length(s.mesh)))
+    return nothing
+end
+
+function set_slopes!(s::SheetFilmState{NodeKernels}, q)
+    NF, F = size(s.fields.u, 1), length(s.mesh)
+    Ntot = NF * 4 * F
+    df = s.dev_film.data
+    GC.@preserve s q begin
+        s.slopes!(s.dev_fields.data.u, q, df.columns, df.node, Ntot, s.sizes[2], s.sizes[3];
+                  ndrange = 256 * cld(Ntot, 256))
+    end
     return nothing
 end
 

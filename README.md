@@ -1,6 +1,6 @@
 # MagnetoPhotonic.jl
 
-> **Branch `v1-dev` through Stop 7.2.** Use one `MaxwellModel` with `YeeFDTD` on
+> **Branch `v1-dev` through Stop 7.3.** Use one `MaxwellModel` with `YeeFDTD` on
 > Cartesian grids in 1D–3D, `NodalDGTD` on supplied or generated triangles and tetrahedra,
 > or `HybridFDTD_DGTD` uniting an outer Yee grid with an embedded DG box in 2D and 3D.
 > Load Gmsh for [automatic DG meshing](test/gmsh/README.md). The
@@ -251,6 +251,33 @@
 > `MagneticState` and `SpinState` files with built-in energies reload via `load_checkpoint(path)`.
 > For a custom magnetic energy, construct the matching state and use `load_checkpoint!`.
 > See [checkpoint and resume](examples/checkpoint_and_resume.jl).
+>
+> `preflight` estimates bytes, floating-point work and arithmetic intensity per step.
+> To benchmark a dedicated workspace, run
+>
+> ```julia
+> work = step_work(ws)                         # estimate without stepping
+> rr = roofline_report(ws; measure_stream = true)
+> println(rr)
+> ```
+>
+> `roofline_report` advances `ws` during warmup and measurement. By default it skips
+> monitors and keeps the mesh fixed. Use `include_monitors = true` for a fixed-grid
+> run with monitors. To measure STREAM alone on CUDA, call
+> `stream_bandwidth(CUDABackend(), Float32)` after loading CUDA.
+>
+> To measure peak CUDA pool use over warmup and stepping, request `measure_peak = true`.
+> This resets the active pool’s high water mark. The result includes existing allocations
+> and other work in the same pool, and excludes STREAM. On CPU and when the CUDA pool
+> is disabled, `device_peak_used_bytes` is `nothing`.
+>
+> Step times are measured. Bandwidth and FLOP/s use the work model, so comparisons
+> depend on the solver, precision, geometry, and assumed reuse of DG face values.
+> When the compute ceiling is unavailable, the Roofline bound is `:unknown`.
+> The nominal FP64 reference uses the CUDA device’s reported precision ratio and
+> typical clock. Boost and counting approximations can yield ratios over 100%.
+> When comparing revisions, use the same problem, timing protocol and traffic model.
+> See [the Roofline benchmark](examples/roofline_benchmark.jl).
 >
 > `DispersivePoles(damping_scale = …)` requires Yee.
 > DG absorbing layers require nondispersive material and unit κ. Both `CPML` and

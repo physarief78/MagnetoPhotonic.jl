@@ -470,5 +470,8 @@ function preflight(io::IO, ws::HybridWorkspace{N}, settings::HybridFDTD_DGTD, fr
     println(io, "  memory    fields ", format_bytes(bytes.fields), ", ε∞ classes ", format_bytes(bytes.classes),
             ", terms+coupler ", format_bytes(bytes.terms), ", monitors ", format_bytes(bytes.monitors),
             free === nothing ? "" : "; $(format_bytes(free)) was free on the device")
+    w = step_work(ws)
+    @printf(io, "  work      %s/step, %.3g GFLOP/step (AI %.2f FLOP/B)\n",
+            format_bytes(round(Int, w.bytes)), w.flops / 1e9, w.arithmetic_intensity)
     return nothing
 end

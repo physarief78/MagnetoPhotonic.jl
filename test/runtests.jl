@@ -95,6 +95,9 @@ const PARTS = (
     checkpoint = (
         "checkpoint.jl",        # checks 7.2-A to 7.2-F: persistent HDF5 checkpointing and restart
     ),
+    roofline = (
+        "roofline.jl",          # checks 7.3-A to 7.3-F: Roofline telemetry and performance engineering
+    ),
     quality = ON_CUDA ? () : ("quality.jl",),   # check 7: allocations, JET, Aqua (CPU only)
 )
 issubset(ARGS, string.(keys(PARTS))) || error("the tests have the parts ", join(keys(PARTS), ", "), "; got ", join(ARGS, " "))

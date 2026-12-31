@@ -30,7 +30,7 @@ Device state of the hybrid coupling boundary on the inner DG workspace. It sits 
 stage schedule, supports 3D GPU stage fusion (`supports_starts_stage = true`), and injects
 the upwind flux of the outer Yee trace `(E⁺, H⁺)` on all `exterior == -1` boundary faces.
 """
-struct HybridBoundaryState{D,I,IM,A,V,M,TR,FL,K1,K2}
+struct HybridBoundaryState{D,I,IM,A,V,M,TR,FL,DO,K1,K2}
     dimension::Val{D}
     elements::I                      # Int32 device list of DG elements with a boundary face
     elements_host::Vector{Int32}
@@ -45,6 +45,7 @@ struct HybridBoundaryState{D,I,IM,A,V,M,TR,FL,K1,K2}
     bdy_faces_host::Vector{NTuple{2,Int}} # (k, f) for real copy 1:K0 (used by coupler setup)
     time_window::Base.RefValue{NTuple{3,Float64}} # (t_n, dt_yee, half_flag ∈ {0.0, 1.0})
     starts_stage::Base.RefValue{Bool}
+    dev_ops::DO                      # KernelOps: pre-adapted device views
     eval_flux!::K1
     lift_flux!::K2
 end
@@ -140,11 +141,17 @@ function instantiate_term(::HybridBoundaryTerm, m::AbstractDGMesh{D}, ctx) where
     H_hist = ntuple(_ -> device_zeros(backend, T, nH, Nfp, nf), 4)
     flux = device_zeros(backend, T, ncomp, Nfp, nf)
     eval_flux! = D == 2 ? hybrid_bdy_flux_2d!(backend) : hybrid_bdy_flux_3d!(backend)
-    return HybridBoundaryState(Val(D), to_device(backend, elements), elements, to_device(backend, face_map),
-                               to_device(backend, T.(normal)), to_device(backend, T.(Z_vec)),
-                               to_device(backend, T.(ie_vec)), to_device(backend, T.(padded(m.ref.lift, m.npad))),
+    el_d = to_device(backend, elements)
+    fm_d = to_device(backend, face_map)
+    n_d = to_device(backend, T.(normal))
+    z_d = to_device(backend, T.(Z_vec))
+    ie_d = to_device(backend, T.(ie_vec))
+    lift_d = to_device(backend, T.(padded(m.ref.lift, m.npad)))
+    dev_ops = KernelOps(device_view(backend, (; elements = el_d, face = fm_d, normal = n_d, Z = z_d,
+                                              inv_eps = ie_d, lift = lift_d, E_hist, H_hist, flux)))
+    return HybridBoundaryState(Val(D), el_d, elements, fm_d, n_d, z_d, ie_d, lift_d,
                                E_hist, H_hist, flux, faces_copy1, Ref((0.0, 1.0, 0.0)), Ref(false),
-                               eval_flux!, dg_lift_flux!(backend))
+                               dev_ops, eval_flux!, dg_lift_flux!(backend))
 end
 
 function apply_term!(s::HybridBoundaryState, ws, ::RKStage, info)
@@ -154,14 +161,17 @@ function apply_term!(s::HybridBoundaryState, ws, ::RKStage, info)
     first_half = half_flag == 0.0
     τH = first_half ? (info.t - (t_n - 0.5 * dt_yee)) / dt_yee : (info.t - (t_n + 0.5 * dt_yee)) / dt_yee
     wh1, wh2, wh3 = quad_weights(T(τH))
-    Hm, H0, Hp = first_half ? (s.H_hist[1], s.H_hist[2], s.H_hist[3]) : (s.H_hist[2], s.H_hist[3], s.H_hist[4])
-    s.eval_flux!(s.flux, s.normal, s.Z, s.inv_eps,
-                 s.E_hist[1], s.E_hist[2], s.E_hist[3], Hm, H0, Hp,
-                 we1, we2, we3, wh1, wh2, wh3;
-                 ndrange = (size(s.flux, 2), size(s.flux, 3)))
-    s.lift_flux!(ws.res, s.elements, s.face, s.lift, s.flux,
-                 s.starts_stage[] ? T(info.a) : one(T), T(info.dt);
-                 ndrange = (size(ws.q, 1), size(ws.q, 2), length(s.elements)))
+    d = s.dev_ops.data
+    Hm, H0, Hp = first_half ? (d.H_hist[1], d.H_hist[2], d.H_hist[3]) : (d.H_hist[2], d.H_hist[3], d.H_hist[4])
+    GC.@preserve s ws begin
+        s.eval_flux!(d.flux, d.normal, d.Z, d.inv_eps,
+                     d.E_hist[1], d.E_hist[2], d.E_hist[3], Hm, H0, Hp,
+                     we1, we2, we3, wh1, wh2, wh3;
+                     ndrange = (size(s.flux, 2), size(s.flux, 3)))
+        s.lift_flux!(ws.res, d.elements, d.face, d.lift, d.flux,
+                     s.starts_stage[] ? T(info.a) : one(T), T(info.dt);
+                     ndrange = (size(ws.q, 1), size(ws.q, 2), length(s.elements)))
+    end
     return nothing
 end
 
@@ -430,7 +440,7 @@ end
 # ---------------------------------------------------------------------------------------
 # HybridCoupler: everything needed to drive both directions with zero CPU allocations.
 
-struct HybridCoupler{B,F,I,IM,SR,SM,W,K0,K1,K2,K3,K4}
+struct HybridCoupler{B,F,I,IM,SR,SM,W,DO,K0,K1,K2,K3,K4}
     bdy::B                           # HybridBoundaryState on ws_dg
     e_col::F                         # collar E buffer (M_E)
     h_col::F                         # collar H buffer (M_H)
@@ -447,6 +457,7 @@ struct HybridCoupler{B,F,I,IM,SR,SM,W,K0,K1,K2,K3,K4}
     K_half::Int                      # nelements(mesh) ÷ ncopies(mesh)
     wraps::W                         # NTuple{3,Complex{T}} Bloch wrap factors
     is_bloch::Bool
+    dev_ops::DO                      # KernelOps: pre-adapted device views
     copy!::K0
     lookahead_E!::K1
     lookahead_H!::K2
@@ -616,27 +627,34 @@ function build_hybrid_coupler(ws_yee::YeeWorkspace{N}, ws_dg::DGWorkspace, hbox:
     sync_E = build_sync(true)
     sync_H = build_sync(false)
     wraps = ntuple(a -> Complex{T}(g.axes[a].wrap), 3)
+    e_col_d = device_zeros(backend, F, length(e_list))
+    h_col_d = device_zeros(backend, F, length(h_list))
+    e_lin_d = to_device(backend, e_lin_host)
+    h_lin_d = to_device(backend, h_lin_host)
+    e_ijkc_d = to_device(backend, e_ijkc_host)
+    h_ijkc_d = to_device(backend, h_ijkc_host)
+    dev_ops = KernelOps(device_view(backend, (; e_col = e_col_d, h_col = h_col_d,
+                                              e_lin = e_lin_d, h_lin = h_lin_d,
+                                              e_ijkc = e_ijkc_d, h_ijkc = h_ijkc_d,
+                                              gather_E = sr_E, gather_H = sr_H,
+                                              sync_E = (; sync_E.site, sync_E.elem, sync_E.comp, sync_E.phi, sync_E.weight),
+                                              sync_H = (; sync_H.site, sync_H.elem, sync_H.comp, sync_H.phi, sync_H.weight))))
+    wg = gpu_linear_group(backend)
 
-    return HybridCoupler(bdy,
-                         device_zeros(backend, F, length(e_list)),
-                         device_zeros(backend, F, length(h_list)),
-                         to_device(backend, e_lin_host),
-                         to_device(backend, h_lin_host),
-                         to_device(backend, e_ijkc_host),
-                         to_device(backend, h_ijkc_host),
+    return HybridCoupler(bdy, e_col_d, h_col_d, e_lin_d, h_lin_d, e_ijkc_d, h_ijkc_d,
                          sr_E, sr_H, sync_E, sync_H,
-                         length(rows_E), length(rows_H), K_half, wraps, is_bloch,
-                         collar_copy!(backend),
-                         collar_lookahead_E!(backend),
-                         collar_lookahead_H!(backend),
-                         is_bloch ? gather_trace_bloch!(backend) : gather_trace_real!(backend),
-                         is_bloch ? inject_dg_to_yee_bloch!(backend) : inject_dg_to_yee_real!(backend))
+                         length(rows_E), length(rows_H), K_half, wraps, is_bloch, dev_ops,
+                         make_kernel(collar_copy!, backend, wg),
+                         make_kernel(collar_lookahead_E!, backend, wg),
+                         make_kernel(collar_lookahead_H!, backend, wg),
+                         make_kernel(is_bloch ? gather_trace_bloch! : gather_trace_real!, backend, wg),
+                         make_kernel(is_bloch ? inject_dg_to_yee_bloch! : inject_dg_to_yee_real!, backend, wg))
 end
 
 # ---------------------------------------------------------------------------------------
 # Zero-allocation per-step coupler actions.
 
-@inline function run_gather!(c::HybridCoupler, dst, sr::SparseRows, src, n_rows::Int)
+@inline function run_gather!(c::HybridCoupler, dst, sr, src, n_rows::Int)
     if c.is_bloch
         c.gather!(dst, sr.first, sr.col, sr.weight, src, n_rows; ndrange = n_rows)
     else
@@ -646,38 +664,54 @@ end
 end
 
 function extract_yee_E!(c::HybridCoupler, ws_yee::YeeWorkspace, dst)
-    c.copy!(c.e_col, ws_yee.E, c.e_lin; ndrange = length(c.e_lin))
-    run_gather!(c, dst, c.gather_E, c.e_col, c.n_rows_E)
+    d = c.dev_ops.data
+    GC.@preserve c ws_yee dst begin
+        c.copy!(d.e_col, ws_yee.E, d.e_lin; ndrange = length(c.e_lin))
+        run_gather!(c, dst, d.gather_E, d.e_col, c.n_rows_E)
+    end
     return nothing
 end
 
 function extract_yee_H!(c::HybridCoupler, ws_yee::YeeWorkspace, dst)
-    c.copy!(c.h_col, ws_yee.H, c.h_lin; ndrange = length(c.h_lin))
-    run_gather!(c, dst, c.gather_H, c.h_col, c.n_rows_H)
+    d = c.dev_ops.data
+    GC.@preserve c ws_yee dst begin
+        c.copy!(d.h_col, ws_yee.H, d.h_lin; ndrange = length(c.h_lin))
+        run_gather!(c, dst, d.gather_H, d.h_col, c.n_rows_H)
+    end
     return nothing
 end
 
 function lookahead_yee_E!(c::HybridCoupler, ws_yee::YeeWorkspace, lm::LinearMaxwellState, dst)
-    m = ws_yee.material
-    c.lookahead_E!(c.e_col, ws_yee.E, ws_yee.H, lm.cE..., m.class, m.inv_eps,
-                   c.e_ijkc, lm.ncells, lm.periodic, c.wraps; ndrange = length(c.e_lin))
-    run_gather!(c, dst, c.gather_E, c.e_col, c.n_rows_E)
+    d = c.dev_ops.data
+    oe = lm.ops_E.data
+    GC.@preserve c ws_yee lm dst begin
+        c.lookahead_E!(d.e_col, ws_yee.E, ws_yee.H, oe.cE..., oe.class, oe.inv_eps,
+                       d.e_ijkc, lm.ncells, lm.periodic, c.wraps; ndrange = length(c.e_lin))
+        run_gather!(c, dst, d.gather_E, d.e_col, c.n_rows_E)
+    end
     return nothing
 end
 
 function lookahead_yee_H!(c::HybridCoupler, ws_yee::YeeWorkspace, lm::LinearMaxwellState, dst)
-    c.lookahead_H!(c.h_col, ws_yee.H, ws_yee.E, lm.cH...,
-                   c.h_ijkc, lm.ncells, lm.periodic, c.wraps; ndrange = length(c.h_lin))
-    run_gather!(c, dst, c.gather_H, c.h_col, c.n_rows_H)
+    d = c.dev_ops.data
+    oh = lm.ops_H.data
+    GC.@preserve c ws_yee lm dst begin
+        c.lookahead_H!(d.h_col, ws_yee.H, ws_yee.E, oh.cH...,
+                       d.h_ijkc, lm.ncells, lm.periodic, c.wraps; ndrange = length(c.h_lin))
+        run_gather!(c, dst, d.gather_H, d.h_col, c.n_rows_H)
+    end
     return nothing
 end
 
 function sync_dg_to_yee!(c::HybridCoupler, F, q, sm::YeeSyncMap)
     isempty(sm.site) && return nothing
-    if c.is_bloch
-        c.inject!(F, q, sm.site, sm.elem, sm.comp, sm.phi, sm.weight, c.K_half; ndrange = length(sm.site))
-    else
-        c.inject!(F, q, sm.site, sm.elem, sm.comp, sm.phi, sm.weight; ndrange = length(sm.site))
+    dsm = sm === c.sync_E ? c.dev_ops.data.sync_E : c.dev_ops.data.sync_H
+    GC.@preserve c F q sm begin
+        if c.is_bloch
+            c.inject!(F, q, dsm.site, dsm.elem, dsm.comp, dsm.phi, dsm.weight, c.K_half; ndrange = length(sm.site))
+        else
+            c.inject!(F, q, dsm.site, dsm.elem, dsm.comp, dsm.phi, dsm.weight; ndrange = length(sm.site))
+        end
     end
     return nothing
 end

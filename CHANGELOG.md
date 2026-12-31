@@ -422,6 +422,78 @@ Stop 7.2 (persistent HDF5 checkpointing and restart files, schema v1, on CPU and
   for 3D Yee, 3D DG with CPML, dispersive and magnetic terms, adaptive DG and 3D hybrid runs.
 - New example `checkpoint_and_resume.jl` and test part `checkpoint` (`test/checkpoint.jl`).
 
+Stop 7.3 (CPU/GPU performance engineering and Roofline analysis):
+
+- Added automated Roofline telemetry (`src/core/roofline.jl`, zero new core dependencies): exported
+  `RooflineReport`, `roofline_report`, `step_work`, and `stream_bandwidth`, plus device hardware
+  query hooks (`device_name`, `device_peak_bandwidth`, `device_peak_flops`, `device_used_memory`,
+  `time_device`) in `src/core/device.jl` and `ext/MagnetoPhotonicCUDAExt.jl`. Extended `preflight`
+  to print estimated work per step. The model includes 2D DG layers and poles, unfused
+  RK field updates, and the active pole count of each Yee material. STREAM alone
+  leaves the Roofline bound unknown. Invalid timing parameters fail before stepping.
+- Added optional `measure_peak = true` for CUDA pool usage during warmup and stepping.
+  The default preserves the pool’s high water mark. A disabled pool leaves usage unavailable.
+- Set 3D `YeeFDTD` GPU curl workgroups to `(32, 4, 1)` for mixed precision and retained
+  backend selection for real Float64. Interleaved tests on five RTX 3050 grids found that
+  backend selection improved Float64 medians by about 2–5% over `(32, 4, 1)` with the same
+  host allocations. One-dimensional sweeps use `(256, 1, 1)`. In mixed precision
+  `(32, 4, 1)` takes 2–11% less time than backend selection on five of the six grids and
+  1.5% more on a plain `128³` grid. Against `f7702b2`, three alternating pairs of launches on an idle card gave
+  1.071 → 1.089 ms for that grid and 1.575 → 1.451 ms with a subpixel sphere.
+  Across 12 Yee configurations, modeled bandwidth was 125.4–150.5 GB/s on this RTX 3050.
+- Tuned 3D matrix-free `NodalDGTD` CUDA element batches and skipped the bulk Runge–Kutta
+  residual read on stage 1. The report separates ideal traffic from the estimate including
+  uncached face reads. FP64 rates use the device-reported precision ratio and typical clock.
+- Added a GPU kernel for straight tetrahedra of degree 2 and higher. On a flat face
+  the upwind flux has two independent tangential components because **f**ᴴ = −Z⁻ **n** × **f**ᴱ.
+  The kernel lifts those two components, reconstructs all six and packs derivative,
+  field and lift data in groups of four (`Vec4`). Degree 1 retains the original kernel.
+  Curved elements use quadrature normals and skip the flat-face normalization.
+- In paired tests on an idle RTX 3050, steps were 1.22–1.34× faster on straight meshes
+  of degrees 3 and 4, 1.07–1.11× on mixed straight/curved meshes and 1.12–1.21× with sheets.
+  In mixed precision the two straight degree-4 cases reached 59.0% and 61.1% of nominal
+  bandwidth, up from 44.8% and 45.7%. A separate run with nonzero fields reached 53.2%
+  and 54.0%. These comparisons use six scalars per face and assume neighbour reuse.
+  `step_work` now counts the eight scalars stored per packed face. The RTX 3050 Float64
+  results are consistent with a compute limit near the measured 118 GFLOP/s multiply-add rate.
+- Replaced the 1-thread-per-face CUDA `SheetFilmGSTC` kernel with a coalesced 1D `film_slopes_gpu!`
+  kernel and a node-parallel `@localmem` batched `film_stage_gpu!` kernel supporting 2D/3D,
+  `Float64Precision`/`MixedPrecision`, dispersive poles, `VoigtGyrotropy`, CPML, `TransposedFilmLayer`,
+  and `ModeSource`. On a mesh with 3,200 faces and 76,800 tetrahedra, the matched
+  mixed-precision step fell from 18.649 to 15.071 ms. Isolated film-stage timings in the
+  initial sweep were 1.561 → 0.364 ms in mixed precision and 2.918 → 1.155 ms in Float64.
+- Accelerated `DynamicLLG` and `InverseFaradayTorque`: analytic `local_energy_field` and
+  `joint_energy_field` for `Zeeman`, `UniaxialAnisotropy` and `Exchange` with `ForwardDiff`
+  preserved for custom `MagneticEnergy` structs, coalesced `(n, 6)` `CellLinks`, and
+  `UniformYeeMagnet` / `UniformIFEBox` fast paths for uniform Cartesian grids. At a PEC
+  wall the LLG kernel handles half-cells and the optical reduction falls back to sparse
+  weights for inactive corners. The fused `average_octants_fused!` reduction eliminates
+  the per-octant product buffer. For a `160×100×100` Yee grid with 12,500 magnetic cells,
+  the matched step fell from 2.572 to 1.164 ms in mixed precision and 3.996 to 2.253 ms
+  in Float64.
+- Cached device views in `KernelOps` for Maxwell, layers, dispersive poles, films, magnetic
+  updates, and hybrid couplers. In the paired GPU run on mixed-precision meshes, per-step
+  host allocations fell from 3,136 to 640 B on bulk Yee, 8,800 to 2,000 B on straight DG,
+  19,520 to 4,000 B on curved DG, and 87,440 to 14,848 B on the 3D hybrid case.
+- Fused `TransposedLayerState` (`src/design/transposed_layers.jl`) from three global passes into
+  one per-element CPU (`WorkMatrix`) and `@localmem` GPU kernel, removing the `u` scratch buffer
+  (CPU ↔ CUDA parity `6.85×10⁻¹⁵`).
+- Added automatic two-level sub-window stage-current replay (`stage_window`, `ensure_stage_currents!`)
+  for gyrotropic 3D DG `DynamicLLG` adjoints. Stage-current storage scales with the window
+  length. Tests compare the moment derivative with full storage and with nested replay.
+- Elided unused Runge–Kutta registers (`r`, `rP`, `rJ`) under `ADER_LTS` in 2D/3D `CPML`,
+  `SphericalPML` and `DispersivePoles`.
+- Eliminated redundant CPU host copies during HDF5 `save_checkpoint` (`host_array`, `checkpoint_state_io`)
+  and restored DG fields in place on CPU (`restore_dg_fields!`, `copy_unpadded_dg!`), cutting `64³` Yee
+  save allocations `28×` in the initial sweep (`15.34 → 0.55 MiB`). A paired CPU run on `192³`
+  reduced save allocations from 380.85 to 0.61 MiB. Load allocations remained 380.59 MiB.
+- Fixed (Stop 7.2 bug): checkpointing a monitor-less `ADER_LTS` workspace previously invoked
+  `sampled_fields` on an empty `(0, 0, 0)` sample buffer, causing out-of-bounds writes
+  (`CUDA_ERROR_ILLEGAL_ADDRESS` on GPU). Now guarded in `sampled_fields`, `write_dg_fields!`, and
+  `restore_fields!`, with a regression test in `test/checkpoint.jl`.
+- Added `examples/roofline_benchmark.jl` and CI coverage for `test/roofline.jl`. Tests include
+  independent sparse and dense references and replay across nested checkpoint boundaries.
+
 ## v0.3.0 - 2026-12-07
 
 - Fixed (changes results): the magneto-optic probe update. In v0.2.0 the diagonal pole state

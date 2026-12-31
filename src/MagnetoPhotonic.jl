@@ -13,11 +13,11 @@ module MagnetoPhotonic
 using Adapt: Adapt
 using ForwardDiff: ForwardDiff, Dual, partials
 using KernelAbstractions
-using LinearAlgebra: Diagonal, I, SymTridiagonal, Symmetric, UpperTriangular, cholesky, cond, det, dot, eigen, eigmax, eigvals, ldiv!,
-                     qr, lmul!, lu, mul!, norm, pinv
+using LinearAlgebra: Diagonal, I, SymTridiagonal, Symmetric, UpperTriangular, cholesky, cond, cross, det, dot, eigen, eigmax, eigvals, ldiv!,
+                     qr, lmul!, lu, mul!, norm, normalize, pinv
 using Printf
 using SparseArrays: SparseMatrixCSC, dropzeros!, findnz, sparse, spzeros
-using StaticArrays: MArray, MMatrix, MVector
+using StaticArrays: MArray, MMatrix, MVector, SVector
 
 export OpticalUnits, PrecisionPolicy, Float64Precision, MixedPrecision
 export Medium, Drude, Lorentz, CriticalPoint, permittivity, vacuum
@@ -35,6 +35,7 @@ export HybridFDTD_DGTD
 export SheetFilmGSTC, VolumetricFilm, RungeKutta, ADER_LTS, RefinementPolicy
 export discretize, step!, solve!, results, fields, set_initial_field!, design_gradient, moved_mesh
 export save_checkpoint, load_checkpoint!, load_checkpoint, resume_from, checkpoint_info
+export roofline_report, RooflineReport, step_work, stream_bandwidth
 
 # The protocol for writing new terms and monitors.
 public AbstractTerm, validate_term, instantiate_term, apply_term!, term_energetics
@@ -149,5 +150,6 @@ include("design/mesh_light_back.jl")
 include("design/switching_gradient.jl")
 include("core/checkpoint_io.jl")
 include("preflight.jl")
+include("core/roofline.jl")
 
 end

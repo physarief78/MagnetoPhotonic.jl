@@ -452,9 +452,13 @@ function copy_to_device!(dst::AbstractArray, src::AbstractArray)
     return dst
 end
 
+"Host-resident array for read-only I/O without copying an existing CPU `Array`."
+host_array(a::Array) = a
+host_array(a::AbstractArray) = Array(a)
+
 "Slice a DG nodal array along dimension 1 (nodes 1:Np) and materialize on host."
-function unpad_dg_nodes(a::AbstractArray, Np::Int)
-    host = Array(a)
+function unpad_dg_nodes(a::AbstractArray, Np::Int; alias::Bool = false)
+    host = alias ? host_array(a) : Array(a)
     size(host, 1) == Np && return host
     return copy(selectdim(host, 1, 1:Np))
 end
@@ -466,6 +470,11 @@ function copy_unpadded_dg!(dst::AbstractArray, src::AbstractArray, Np::Int)
     Base.tail(size(dst)) == Base.tail(size(src)) || throw(ArgumentError(
         "checkpoint DG array trailing shape mismatch: file has $(size(src)), target expects $(size(dst))"))
     T = eltype(dst)
+    if dst isa Array || (dst isa PermutedDimsArray && parent(dst) isa Array)
+        zero_array!(dst)
+        selectdim(dst, 1, 1:Np) .= (eltype(src) === T ? src : T.(src))
+        return dst
+    end
     host = zeros(T, size(dst))
     dst_slice = selectdim(host, 1, 1:Np)
     dst_slice .= (eltype(src) === T ? src : T.(src))
@@ -474,9 +483,10 @@ function copy_unpadded_dg!(dst::AbstractArray, src::AbstractArray, Np::Int)
 end
 
 "Extract canonical unpadded DG fields `q[1:Np, :, 1:K]` (excluding Bloch ghosts and LTS columns)."
-function extract_dg_fields(q::AbstractArray, m::AbstractDGMesh)
+function extract_dg_fields(q::AbstractArray, m::AbstractDGMesh; alias::Bool = false)
     Np, K = nnodes(m), nelements(m)
-    host = Array(q)
+    host = alias ? host_array(q) : Array(q)
+    size(host, 1) == Np && size(host, 3) == K && return host
     return copy(view(host, 1:Np, :, 1:K))
 end
 
@@ -486,6 +496,11 @@ function restore_dg_fields!(dst::AbstractArray, src::AbstractArray, m::AbstractD
     size(src) == (Np, ncomp, K) || throw(ArgumentError(
         "checkpoint DG field shape mismatch: file has $(size(src)), target expects $((Np, ncomp, K))"))
     T = eltype(dst)
+    if dst isa Array
+        fill!(dst, zero(T))
+        view(dst, 1:Np, :, 1:K) .= (eltype(src) === T ? src : T.(src))
+        return dst
+    end
     host = zeros(T, size(dst))
     view(host, 1:Np, :, 1:K) .= (eltype(src) === T ? src : T.(src))
     copyto!(dst, host)
@@ -741,15 +756,22 @@ restore_checkpoint_state!(::StatelessTermState, data::AbstractDict{String}, ws) 
 post_restore_term!(s::VoigtGyrotropyYeeState, ws) = (s.provider === nothing || set_values!(s); nothing)
 post_restore_term!(s::VoigtGyrotropyDGState, ws) = (s.provider === nothing || set_values!(s); nothing)
 
+"Read-only checkpoint state view for immediate HDF5 serialization (avoids redundant CPU copies)."
+checkpoint_state_io(state, ws) = checkpoint_state(state, ws)
+
 # ---- Yee LinearMaxwell (subpixel tensor + CPML psi memories) ----
 
 function checkpoint_state(s::LinearMaxwellState, ws)
+    return _linear_maxwell_checkpoint(s, Array)
+end
+checkpoint_state_io(s::LinearMaxwellState, ws) = _linear_maxwell_checkpoint(s, host_array)
+function _linear_maxwell_checkpoint(s::LinearMaxwellState, to_host::F) where {F}
     d = Dict{String,Any}()
-    isempty(s.D) || (d["D"] = Array(s.D))
-    isempty(s.E_prev) || (d["E_prev"] = Array(s.E_prev))
+    isempty(s.D) || (d["D"] = to_host(s.D))
+    isempty(s.E_prev) || (d["E_prev"] = to_host(s.E_prev))
     for a in 1:3
-        isempty(s.stretch_H[a].ψ) || (d["stretch_H_$a"] = Array(s.stretch_H[a].ψ))
-        isempty(s.stretch_E[a].ψ) || (d["stretch_E_$a"] = Array(s.stretch_E[a].ψ))
+        isempty(s.stretch_H[a].ψ) || (d["stretch_H_$a"] = to_host(s.stretch_H[a].ψ))
+        isempty(s.stretch_E[a].ψ) || (d["stretch_E_$a"] = to_host(s.stretch_E[a].ψ))
     end
     return d
 end
@@ -779,9 +801,13 @@ end
 # ---- DispersivePoles (Yee, DG 2D, DG 3D) ----
 
 function checkpoint_state(s::DispersivePolesState, ws)
+    return _poles_yee_checkpoint(s, Array)
+end
+checkpoint_state_io(s::DispersivePolesState, ws) = _poles_yee_checkpoint(s, host_array)
+function _poles_yee_checkpoint(s::DispersivePolesState, to_host::F) where {F}
     return Dict{String,Any}(
-        "J" => Array(s.J), "P" => Array(s.P), "E_prev" => Array(s.E_prev),
-        "p_abs" => Array(s.p_abs), "q" => Array(s.q),
+        "J" => to_host(s.J), "P" => to_host(s.P), "E_prev" => to_host(s.E_prev),
+        "p_abs" => to_host(s.p_abs), "q" => to_host(s.q),
     )
 end
 
@@ -797,6 +823,10 @@ end
 function checkpoint_state(s::Union{DispersivePolesDGState,DispersivePolesDG3DState}, ws)
     Np = nnodes(ws.mesh)
     return Dict{String,Any}("P" => unpad_dg_nodes(s.P, Np), "J" => unpad_dg_nodes(s.J, Np))
+end
+function checkpoint_state_io(s::Union{DispersivePolesDGState,DispersivePolesDG3DState}, ws)
+    Np = nnodes(ws.mesh)
+    return Dict{String,Any}("P" => unpad_dg_nodes(s.P, Np; alias = true), "J" => unpad_dg_nodes(s.J, Np; alias = true))
 end
 
 function restore_checkpoint_state!(s::Union{DispersivePolesDGState,DispersivePolesDG3DState}, d::AbstractDict{String}, ws)
@@ -814,9 +844,13 @@ film_layer_raw(layer::TransposedFilmLayer) = layer.layer
 film_layer_raw(layer) = layer
 
 function checkpoint_state(s::SheetFilmState, ws)
-    d = Dict{String,Any}("u" => Array(s.fields.u), "P" => Array(s.fields.P), "J" => Array(s.fields.J))
+    return _sheet_film_checkpoint(s, Array)
+end
+checkpoint_state_io(s::SheetFilmState, ws) = _sheet_film_checkpoint(s, host_array)
+function _sheet_film_checkpoint(s::SheetFilmState, to_host::F) where {F}
+    d = Dict{String,Any}("u" => to_host(s.fields.u), "P" => to_host(s.fields.P), "J" => to_host(s.fields.J))
     if s.film.layer !== nothing
-        d["layer_memory"] = Array(film_layer_raw(s.film.layer).memory)
+        d["layer_memory"] = to_host(film_layer_raw(s.film.layer).memory)
     end
     return d
 end
@@ -840,6 +874,9 @@ end
 
 function checkpoint_state(s::Union{CPMLDGState,CPMLDG3DState,SphericalPMLDGState}, ws)
     return Dict{String,Any}("aux" => unpad_dg_nodes(s.aux, nnodes(ws.mesh)))
+end
+function checkpoint_state_io(s::Union{CPMLDGState,CPMLDG3DState,SphericalPMLDGState}, ws)
+    return Dict{String,Any}("aux" => unpad_dg_nodes(s.aux, nnodes(ws.mesh); alias = true))
 end
 
 function restore_checkpoint_state!(s::Union{CPMLDGState,CPMLDG3DState,SphericalPMLDGState}, d::AbstractDict{String}, ws)

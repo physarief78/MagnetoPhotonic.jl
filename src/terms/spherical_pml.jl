@@ -81,7 +81,7 @@ function spherical_pml_profile(p::SphericalPML, x, y, z, n, u::OpticalUnits)
     return (dx / r, dy / r, dz / r, σ, σbar)
 end
 
-struct SphericalPMLDGState{L,S,I,V,K,F}
+struct SphericalPMLDGState{L,S,I,V,K,F,O}
     layout::L
     vnp::S
     elements::I         # host Int32 list kept in elements_host; device Int32 list here
@@ -92,6 +92,7 @@ struct SphericalPMLDGState{L,S,I,V,K,F}
     r::V                # Runge–Kutta register for aux
     starts_stage::Base.RefValue{Bool}
     shift::F
+    dev_ops::O          # KernelOps: pre-adapted device views
     update!::K
 end
 
@@ -136,10 +137,19 @@ function instantiate_term(p::SphericalPML, m::DGMesh3D, ctx)
     shift = iszero(p.alpha) ? nothing : RadialShift(internal_shift(p, u, T))
     naux = isnothing(shift) ? 2 : 8
     kernel = isnothing(shift) ? dg3d_spherical_pml!(backend, 256) : dg3d_cfs!(backend, 256)
-    return SphericalPMLDGState(dg_layout(backend), Val(m.npad), to_device(backend, elements), elements,
-                               to_device(backend, slot), to_device(backend, T.(prof)),
-                               device_zeros(backend, T, m.npad, Kp, naux),
-                               device_zeros(backend, T, m.npad, Kp, naux), Ref(false), shift, kernel)
+    layout = dg_layout(backend)
+    el_dev = to_device(backend, elements)
+    slot_dev = to_device(backend, slot)
+    prof_dev = to_device(backend, T.(prof))
+    aux_dev = device_zeros(backend, T, m.npad, Kp, naux)
+    r_dev = device_zeros(backend, T, m.npad, ctx.local_steps ? 0 : Kp, naux)
+    dev_ops = KernelOps(layout isa NodeKernels ?
+        (isnothing(shift) ?
+            device_view(backend, (; aux = aux_dev, r = r_dev, elements = el_dev, prof = prof_dev)) :
+            device_view(backend, (; v = CFSLocal(shift, slot_dev, prof_dev, aux_dev, r_dev), elements = el_dev))) :
+        nothing)
+    return SphericalPMLDGState(layout, Val(m.npad), el_dev, elements,
+                               slot_dev, prof_dev, aux_dev, r_dev, Ref(false), shift, dev_ops, kernel)
 end
 
 @inline function spherical_pml_rates(rx, ry, rz, σ, σbar, u1, u2, u3, P)
@@ -181,8 +191,10 @@ dg_local(s::SphericalPMLDGState{ElementKernels}) =
     return nothing
 end
 
-@kernel unsafe_indices = true function dg3d_spherical_pml!(res, aux, reg, @Const(q), @Const(elements), @Const(prof),
+@kernel unsafe_indices = true function dg3d_spherical_pml!(res, ops, @Const(q),
                                                            a, a_res, b, dt, Ntot, ::Val{NP}) where {NP}
+    (; aux, r, elements, prof) = ops
+    reg = r
     idx = @index(Global, Linear)
     @inbounds if idx ≤ Ntot
         e = (idx - 1) ÷ NP + 1
@@ -219,8 +231,10 @@ function apply_term!(s::SphericalPMLDGState{NodeKernels}, ws, ::RKStage, info)
     a = T(info.a)
     a_res = s.starts_stage[] ? a : one(T)
     Ntot = size(ws.q, 1) * length(s.elements)
-    s.update!(ws.res, s.aux, s.r, ws.q, s.elements, s.prof, a, a_res, T(info.b), T(info.dt), Ntot, s.vnp;
-              ndrange = 256 * cld(Ntot, 256))
+    GC.@preserve s ws begin
+        s.update!(ws.res, s.dev_ops.data, ws.q, a, a_res, T(info.b), T(info.dt), Ntot, s.vnp;
+                  ndrange = 256 * cld(Ntot, 256))
+    end
     return nothing
 end
 

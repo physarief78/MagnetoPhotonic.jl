@@ -148,8 +148,11 @@ struct SpinRun{M,W,S,R,V,O,KA}
     nsteps::Int
     step0::Int
     starts::Vector{Int}
+    stage_window::Int
+    stage_start::Base.RefValue{Int}
     state::RunState
     copies::Vector{Checkpoint}
+    sub_copies::Vector{Checkpoint}
     record::R
     m::Vector{V}
     applied::Vector{V}
@@ -172,7 +175,7 @@ function check_gradient_step(ws::DGWorkspace, settings, sides)
     return nothing
 end
 
-function magnet_run(model, settings, tstop, options, stretch, sides = ())
+function magnet_run(model, settings, tstop, options, stretch, sides = (); stage_window = nothing)
     check_switching(model)
     check_solver(settings)
     ws = discretize(model, settings; options...)
@@ -184,7 +187,7 @@ function magnet_run(model, settings, tstop, options, stretch, sides = ())
     nsteps > 0 || throw(ArgumentError("design_gradient needs a tstop later than 0"))
     return magnet isa FourTemperatureLLBState ?
         build_llb_run(model, ws, magnet, state, nsteps, options, stretch) :
-        build_spin_run(model, ws, magnet, state, nsteps, options, stretch)
+        build_spin_run(model, ws, magnet, state, nsteps, options, stretch; stage_window)
 end
 
 function build_llb_run(model, ws, magnet::FourTemperatureLLBState, state, nsteps, options, stretch)
@@ -202,14 +205,51 @@ function build_llb_run(model, ws, magnet::FourTemperatureLLBState, state, nsteps
     return run
 end
 
-function build_spin_run(model, ws, magnet::DynamicLLGState, state, nsteps, options, stretch)
+function spin_stretch_plan(ws, magnet::DynamicLLGState, state, options, stretch; need_currents::Bool = true, stage_window = nothing)
+    free = something(free_memory(options.backend), 0.5 * Sys.free_memory())
+    budget = RECORD_SHARE * max(0.0, free - state)
+    n = length(magnet.spins.m)
+    opt = magnet.optical === nothing ? 0 : 3 * sizeof(field_type(options.precision))
+    spin_bytes = n * (2 * sizeof(NTuple{3,Float64}) + opt)
+    f_bytes = level_size(ws, magnet.term.medium; need_currents = false)
+    c_bytes = need_currents ? level_size(ws, magnet.term.medium; need_currents = true) - f_bytes : 0
+    stages = ws isa DGWorkspace && need_currents && c_bytes > 0 ? current_samples(ws) : 1
+    if stages > 1
+        # Keep DG stage-current buffers bounded while letting outer stretches stay long.
+        stage_cap = min(0.5 * budget, max(4.0 * state, 64.0 * 1024 * 1024))
+        max_w = max(1, floor(Int, stage_cap / max(1, c_bytes)))
+        if stretch === nothing
+            full_len = max(1, floor(Int, budget / max(1, f_bytes + c_bytes + spin_bytes)))
+            if full_len * c_bytes ≤ stage_cap
+                length_, sw = full_len, full_len
+            else
+                rem_budget = max(0.0, budget - min(stage_cap, max_w * c_bytes))
+                length_ = max(full_len, floor(Int, rem_budget / max(1, f_bytes + spin_bytes)))
+                sw = min(length_, max_w)
+            end
+        else
+            length_ = max(1, stretch)
+            sw = min(length_, max_w)
+        end
+        stage_window === nothing || (sw = clamp(Int(stage_window), 1, length_))
+        return length_, sw
+    end
+    length_ = stretch === nothing ? max(1, floor(Int, budget / max(1, f_bytes + c_bytes + spin_bytes))) : max(1, stretch)
+    return length_, length_
+end
+
+function build_spin_run(model, ws, magnet::DynamicLLGState, state, nsteps, options, stretch; stage_window = nothing)
     need_c = needs_currents(ws, magnet)
-    length_ = min(nsteps, stretch === nothing ? stretch_length(ws, magnet, sizeof(state), options; need_currents = need_c) : max(1, stretch))
+    raw_len, raw_sw = spin_stretch_plan(ws, magnet, sizeof(state), options, stretch; need_currents = need_c, stage_window)
+    length_ = min(nsteps, raw_len)
+    sw = min(length_, raw_sw)
     starts = collect(0:length_:nsteps - 1)
     spin() = magnet.optical === nothing ? nothing : similar(magnet.optical)
-    rec = LightRecord(ws, magnet.term.medium, length_ + 1; need_currents = need_c)
+    rec = ws isa DGWorkspace ?
+        LightRecord(ws, magnet.term.medium, length_ + 1; need_currents = need_c, stage_window = sw) :
+        LightRecord(ws, magnet.term.medium, length_ + 1; need_currents = need_c)
     step0 = magnet.term.initial isa SpinState ? magnet.term.initial.steps : 0
-    run = SpinRun(model, ws, magnet, nsteps, step0, starts, state, Checkpoint[], rec,
+    run = SpinRun(model, ws, magnet, nsteps, step0, starts, sw, Ref(0), state, Checkpoint[], Checkpoint[], rec,
                   [similar(magnet.spins.m) for _ in 0:length_], [similar(magnet.spins.m) for _ in 1:length_],
                   [spin() for _ in 1:length_], record_applied!(ws.backend))
     for (i, start) in enumerate(starts)
@@ -235,17 +275,35 @@ function recorded_spin_step!(advance!::F, ws, n, record, k) where {F}
 end
 
 function run_stretch!(run::SpinRun, i, advance!::F) where {F}
-    (; ws, magnet, record) = run
+    (; ws, magnet, record, stage_window) = run
     (; spins, stray) = magnet
     start, stop = run.starts[i], stretch_end(run, i)
     has_react = !isempty(stray.reaction.col)
     is_yee = magnet.last !== nothing
+    use_sub = ws isa DGWorkspace && record.currents !== nothing && stage_window < (stop - start)
+    last_sub = use_sub ? start + ((stop - start - 1) ÷ stage_window) * stage_window : start
+    stages = use_sub ? length(rk_method(ws).A) : 0
+    empty!(run.sub_copies)
     record_spin_level!(record, ws, 1)
     copyto!(run.m[1], spins.m)
     for n in start+1:stop
         k = n - start
+        if use_sub && (k - 1) % stage_window == 0 && (n - 1) < last_sub
+            push!(run.sub_copies, checkpoint(run.state, isempty(run.sub_copies) ? nothing : last(run.sub_copies)))
+        end
         is_yee && run.optical[k] !== nothing && copyto!(run.optical[k], magnet.optical)
-        recorded_spin_step!(advance!, ws, n, record, k)
+        if use_sub
+            if n > last_sub
+                offset = (n - 1 - last_sub) * stages
+                keep(stage) = record_current!(record, ws, offset + stage)
+                advance!(ws, n, keep)
+            else
+                advance!(ws, n)
+            end
+            record_spin_level!(record, ws, k + 1)
+        else
+            recorded_spin_step!(advance!, ws, n, record, k)
+        end
         copyto!(run.m[k + 1], spins.m)
         !is_yee && run.optical[k] !== nothing && copyto!(run.optical[k], magnet.optical)
         if has_react
@@ -254,8 +312,27 @@ function run_stretch!(run::SpinRun, i, advance!::F) where {F}
             copyto!(run.applied[k], spins.field)
         end
     end
+    run.stage_start[] = last_sub
     KernelAbstractions.synchronize(ws.backend)
     check_finite(ws)
+    return nothing
+end
+
+"Replay only the active sub-window of `stage_window` steps when reverse stepping crosses a sub-window boundary."
+function ensure_stage_currents!(run::SpinRun, start, stop, n)
+    (; ws, record, stage_window) = run
+    ws isa DGWorkspace && record.currents !== nothing && n < run.stage_start[] || return nothing
+    sub_idx = (n - start) ÷ stage_window + 1
+    b_start = start + (sub_idx - 1) * stage_window
+    b_stop = min(b_start + stage_window, stop)
+    stages = length(rk_method(ws).A)
+    restore!(run.state, run.sub_copies[sub_idx])
+    for m in b_start+1:b_stop
+        offset = (m - 1 - b_start) * stages
+        keep(stage) = record_current!(record, ws, offset + stage)
+        repeated_step!(ws, m, keep)
+    end
+    run.stage_start[] = b_start
     return nothing
 end
 
@@ -393,7 +470,7 @@ end
 The work of [`design_gradient`](@ref) for a magnet that changes. `stretch` sets the number of steps that the record holds. Without `reverse` the light that goes back
 sees m and k as they are, which is wrong.
 """
-function switching_gradient(f, model, θ, settings; tstop, steps, options, stretch = nothing, reverse = true)
+function switching_gradient(f, model, θ, settings; tstop, steps, options, stretch = nothing, reverse = true, stage_window = nothing)
     check_design_time(tstop)
     x = parameters(θ)
     isempty(x) && throw(ArgumentError("design_gradient needs a parameter"))
@@ -407,7 +484,7 @@ function switching_gradient(f, model, θ, settings; tstop, steps, options, stret
     pending = Union{SwitchingRun,SpinRun}[]
     try
         runs = map(here, neighbours) do model, two
-            run = magnet_run(model, settings, tstop, options, stretch, two)
+            run = magnet_run(model, settings, tstop, options, stretch, two; stage_window)
             push!(pending, run)
             run
         end
@@ -510,7 +587,7 @@ function take_spin_step_back!(back::WayBack{<:SpinRun,<:LLGBack,<:MeshLightBack}
     add_traces!(magnet, traces, n + 1, nsteps)
     spin_step_back!(magnet, light.ws.q, run.m[k], run.applied[k], run.optical[k], step0 + n + 1, dt_si)
     watch(w, phase, info) = foreach(c -> add_products!(c, w, phase, info), sources)
-    take_spin_light_back!(light, run.record, start, n, run.m[k], magnet.by_field, watch; reverse)
+    take_spin_light_back!(light, run.record, start, n, run.m[k], magnet.by_field, watch; reverse, stage_start = run.stage_start[])
     add_turn!(magnet, magnetization_slopes(light), run.m[k])
     return nothing
 end
@@ -524,6 +601,7 @@ function give_back!(run::Union{SwitchingRun,SpinRun})
     if run isa SpinRun
         foreach(release, run.m)
         foreach(release, run.applied)
+        empty!(run.sub_copies)
     else
         foreach(release, run.cells)
     end
@@ -555,7 +633,9 @@ function go_back!(gradient, run::SpinRun, seen, slopes, sides, settings, options
             restore!(run.state, run.copies[i])
             run_stretch!(run, i, repeated_step!)
         end
-        for n in stretch_end(run, i)-1:-1:starts[i]
+        stop = stretch_end(run, i)
+        for n in stop-1:-1:starts[i]
+            ensure_stage_currents!(run, starts[i], stop, n)
             take_spin_step_back!(back, starts[i], n; reverse)
         end
     end

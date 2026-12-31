@@ -390,8 +390,9 @@ function instantiate_term(p::CPML, m::DGMesh, ctx)
     slot[elements] = eachindex(elements)
     naux = p.alpha > 0 && length(axes_) > 1 ? 4 : 3
     kernel = isnothing(shift) ? dg_pml!(backend) : dg_cfs!(backend)
+    r_el = ctx.local_steps ? 0 : Kp
     return CPMLDGState(dg_layout(backend), to_device(backend, Int32.(elements)), to_device(backend, slot), to_device(backend, T.(σ)),
-                       device_zeros(backend, T, m.npad, naux, Kp), device_zeros(backend, T, m.npad, naux, Kp), shift, kernel)
+                       device_zeros(backend, T, m.npad, naux, Kp), device_zeros(backend, T, m.npad, naux, r_el), shift, kernel)
 end
 
 """
@@ -494,7 +495,7 @@ function validate_term(p::CPML, model, m::DGMesh3D)
     return nothing
 end
 
-struct CPMLDG3DState{L,S,I,V,K,F,A}
+struct CPMLDG3DState{L,S,I,V,K,F,A,O}
     layout::L
     vnp::S
     elements::I
@@ -505,6 +506,7 @@ struct CPMLDG3DState{L,S,I,V,K,F,A}
     r::A                # Runge–Kutta register for aux
     starts_stage::Base.RefValue{Bool}
     shift::F
+    dev_ops::O          # KernelOps: pre-adapted device views
     update!::K
 end
 
@@ -560,15 +562,26 @@ function instantiate_term(p::CPML, m::DGMesh3D, ctx)
     # Pack short CPU rows by element to avoid streaming 12 distant component
     # planes at once. Longer rows showed no consistent gain in the degree-3
     # benchmark. Logical indices stay (node, element, component) on both backends.
-    function memories()
-        if layout isa ElementKernels && naux == 12 && m.npad ≤ 16
-            data = device_zeros(backend, T, m.npad, naux, Kp)
-            return PermutedDimsArray(data, (1, 3, 2))
-        end
-        return device_zeros(backend, T, m.npad, Kp, naux)
+    el_dev = to_device(backend, elements)
+    slot_dev = to_device(backend, slot)
+    σ_dev = to_device(backend, T.(σ))
+    r_el = ctx.local_steps ? 0 : Kp
+    if layout isa ElementKernels && naux == 12 && m.npad ≤ 16
+        aux_dev = PermutedDimsArray(device_zeros(backend, T, m.npad, naux, Kp), (1, 3, 2))
+        r_dev = PermutedDimsArray(device_zeros(backend, T, m.npad, naux, r_el), (1, 3, 2))
+        dev_ops = KernelOps(nothing)
+        return CPMLDG3DState(layout, Val(m.npad), el_dev, elements, slot_dev,
+                             σ_dev, aux_dev, r_dev, Ref(false), shift, dev_ops, kernel)
     end
-    return CPMLDG3DState(layout, Val(m.npad), to_device(backend, elements), elements, to_device(backend, slot),
-                         to_device(backend, T.(σ)), memories(), memories(), Ref(false), shift, kernel)
+    aux_dev = device_zeros(backend, T, m.npad, Kp, naux)
+    r_dev = device_zeros(backend, T, m.npad, r_el, naux)
+    dev_ops = KernelOps(layout isa NodeKernels ?
+        (isnothing(shift) ?
+            device_view(backend, (; aux = aux_dev, r = r_dev, elements = el_dev, σ = σ_dev)) :
+            device_view(backend, (; v = CFSLocal(shift, slot_dev, σ_dev, aux_dev, r_dev), elements = el_dev))) :
+        nothing)
+    return CPMLDG3DState(layout, Val(m.npad), el_dev, elements, slot_dev,
+                         σ_dev, aux_dev, r_dev, Ref(false), shift, dev_ops, kernel)
 end
 
 @inline function uniaxial_pml_component(σa, σb, σc, U, P)
@@ -614,8 +627,10 @@ dg_local(s::CPMLDG3DState{ElementKernels}) =
     return nothing
 end
 
-@kernel unsafe_indices = true function dg3d_pml!(res, aux, reg, @Const(q), @Const(elements), @Const(σ),
+@kernel unsafe_indices = true function dg3d_pml!(res, ops, @Const(q),
                                                  a, a_res, b, dt, Ntot, ::Val{NP}) where {NP}
+    (; aux, r, elements, σ) = ops
+    reg = r
     idx = @index(Global, Linear)
     @inbounds if idx ≤ Ntot
         e = (idx - 1) ÷ NP + 1
@@ -657,8 +672,10 @@ function apply_term!(s::CPMLDG3DState{NodeKernels}, ws, ::RKStage, info)
     a = T(info.a)
     a_res = s.starts_stage[] ? a : one(T)
     Ntot = size(ws.q, 1) * length(s.elements)
-    s.update!(ws.res, s.aux, s.r, ws.q, s.elements, s.σ, a, a_res, T(info.b), T(info.dt), Ntot, s.vnp;
-              ndrange = 256 * cld(Ntot, 256))
+    GC.@preserve s ws begin
+        s.update!(ws.res, s.dev_ops.data, ws.q, a, a_res, T(info.b), T(info.dt), Ntot, s.vnp;
+                  ndrange = 256 * cld(Ntot, 256))
+    end
     return nothing
 end
 

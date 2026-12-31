@@ -139,8 +139,26 @@ end
 @inline slopes(y::Dual{EnergyTag}, ::Type{T}) where {T} = (partials(y, 1), partials(y, 2), partials(y, 3))
 @inline slopes(y, ::Type{T}) where {T} = (zero(T), zero(T), zero(T))              # no energy depends on m
 
+"Analytic effective fields for built-in energies, falling back to ForwardDiff for custom MagneticEnergy types."
+@inline _zero_field(::Type{T}) where {T} = (z = zero(T); (z, z, z))
+@inline local_energy_field(e::Zeeman, m::NTuple{3,T}, M_s) where {T} =
+    (z = zero(T); (z + e.field[1], z + e.field[2], z + e.field[3]))
+@inline local_energy_field(e::UniaxialAnisotropy, m::NTuple{3,T}, M_s) where {T} =
+    (2 * e.K / M_s * dot3(m, e.axis)) .* e.axis
+@inline local_energy_field(e::MagneticEnergy, m::NTuple{3,T}, M_s) where {T} =
+    couples_cells(e) ? _zero_field(T) : gradient(x -> energy_density(e, x, M_s), m) ./ -M_s
+
+@inline joint_energy_field(e::Exchange, m::NTuple{3,T}, m′, r, M_s) where {T} =
+    (2 * e.A / (M_s * dot3(r, r))) .* (m′ .- m)
+@inline joint_energy_field(e::MagneticEnergy, m::NTuple{3,T}, m′, r, M_s) where {T} =
+    couples_cells(e) ? gradient(x -> energy_density(e, x, m′, r, M_s), m) ./ -M_s : _zero_field(T)
+
 "The field (T) of the energies of a cell by itself on its magnetization m."
-@inline local_field(energies, m, M_s) = gradient(x -> local_energy(energies, x, M_s), m) ./ -M_s
+@inline local_field(::Tuple{}, m::NTuple{3,T}, M_s) where {T} = _zero_field(T)
+@inline local_field(energies::Tuple, m, M_s) =
+    local_energy_field(first(energies), m, M_s) .+ local_field(Base.tail(energies), m, M_s)
 
 "The field (T) of the energies that join m with m′ at the distance r (m)."
-@inline joint_field(energies, m, m′, r, M_s) = gradient(x -> joint_energy(energies, x, m′, r, M_s), m) ./ -M_s
+@inline joint_field(::Tuple{}, m::NTuple{3,T}, m′, r, M_s) where {T} = _zero_field(T)
+@inline joint_field(energies::Tuple, m, m′, r, M_s) =
+    joint_energy_field(first(energies), m, m′, r, M_s) .+ joint_field(Base.tail(energies), m, m′, r, M_s)

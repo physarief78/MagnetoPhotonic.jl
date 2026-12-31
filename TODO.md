@@ -41,11 +41,9 @@ and `test/dg_safety.jl` for the package regressions.
   0.001 in T. Compare the cheapest converged run of each solver, at equal error in
   reflection, absorption and rotation too. With `ADER_LTS` (stop 5.1) one layer of flat elements takes 20 s: half the time
   of the sheet, and 9 times faster than the grid.
-  On CUDA, start with the kernel of the sheet: in a scene with 9,800
-  film elements and 58,800 tetrahedra it takes 43.5 of the 50.4 ms per step in Float32, and
-  53 ms in Float64 on a card that computes 64 times slower there. Its time goes into memory access.
-  In a guide with 460 film elements and 17,700 tetrahedra (stop 4.1) it takes 2.4 of 9.8 ms. One work item
-  per node in place of one per element should help, as it did for the volume and for the heat of a magnet.
+  Stop 7.3 replaced the 1-thread-per-face CUDA sheet kernel with a node-parallel `@localmem` batched kernel
+  (4.2× faster per film stage in MixedPrecision and 2.5× faster in Float64 on the 3,200-face benchmark);
+  re-running the full waveguide cost-at-equal-accuracy comparison remains for Stop 7.6.
 - [ ] Compare the rotation at 800 nm with a measurement. The tests cover the model alone.
 
 # Stop 3.2 follow-up — ports
@@ -140,7 +138,9 @@ and `test/dg_safety.jl` for the package regressions.
 - [x] `DynamicLLG`: stop 6.3 (exact analytic implicit-midpoint transpose and nested energy derivatives on Yee grids and 3D DG meshes, CPU and CUDA).
 - [ ] Support gradients when changing a pulse also changes the DG Runge–Kutta time step. The current derivative holds the step fixed and rejects this case.
   Include the change of the observation time and distinguish changes of step size from jumps in the number of steps.
-- [ ] Further reduction of DG adjoint memory and computational costs: gyrotropic `DynamicLLG` on 3D DG records pole currents at every Runge–Kutta stage (14 in Float64, 5 in Float32). Explore stage compression, finer local checkpointing, or fused stage kernels before scaling to large magnetic meshes.
+- [x] Limit DG adjoint stage-current storage. Stop 7.3 replays windows of stages inside
+  each checkpoint interval for gyrotropic 3D DG `DynamicLLG`. The tests compare the
+  moment derivative across window sizes, including a partial final interval.
 - [ ] Shapes, densities of a `DesignRegion` and the constants of media as parameters of such a run.
 - [ ] Monitors of the light in the objective. Today a probe needs a run of its own, with the magnet as a `MagneticState` that stands still.
 - [ ] A `CriticalPoint` in the medium of the magnet itself. Beside the magnet it works.
@@ -159,24 +159,47 @@ and `test/dg_safety.jl` for the package regressions.
 
 - [ ] Parallel collective HDF5 I/O and rank-count re-partitioning (`mpi_ranks > 1`) when Stop 7.4 MPI domain decomposition is implemented.
 - [ ] Optional lossless compression filters (`blosc` / `zstd` / `deflate`) and chunking presets for multi-gigabyte 3D checkpoints once large-scale HPC runs warrant trading write speed for disk footprint.
-- [ ] Measure peak host memory for large 3D restarts in Stop 7.3. The reader stages canonical fields and component data before replacement. Evaluate a bounded-memory reader and optional checksums for individual datasets.
+- [x] Measure peak host memory for large 3D restarts. In a paired Windows CPU test on a
+  `192³` Yee grid with CPML, Julia save allocations fell from 380.85 to 0.61 MiB. The sampled
+  process working set peaked at 1,380 MiB during save before the change and 1,164 MiB after it.
+- [ ] Bound host memory during HDF5 load. The `192³` in-place restart still raised the working
+  set by about 380 MiB. Consider streaming reads for multi-gigabyte checkpoints.
 - [ ] Streaming field-frame writers (`FieldMovie` / time-slice HDF5 datasets) separate from restart checkpoints.
 - [ ] Restartable `design_gradient` outer optimization checkpoints (persisting forward-solve records or optimizer state across wall-time limits).
+
+# Stop 7.3 follow-up — measured performance
+
+- [x] Reach 50% of nominal bandwidth for straight degree-4 DG in mixed precision.
+  On the RTX 3050 the 10,368 and 24,576 element cases reached 59.0% and 61.1% on the idle
+  card. An independent run with nonzero fields reached 53.2% and 54.0%. Both comparisons
+  use the previous geometry count and assume neighbour reuse. The current work model
+  counts eight stored scalars per packed face, up from six.
+- [x] Assess Float64 DG against the compute limit. At degree 4 the packed kernel needs
+  about 6.41 FLOP/byte. Half of 168.024 GB/s would require about 538 GFLOP/s on this
+  RTX 3050, compared with about 118 GFLOP/s in the Float64 multiply-add benchmark.
+  Interpret `roofline_efficiency` against its nominal clock and modeled work.
+- [ ] Benchmark an even/odd split of the Float64 curl under vertex exchange. The estimated
+  42 ms per 10,368-element degree-4 step assumes that fewer products offset the additional
+  data exchange. Check both precisions and the error against the unsplit kernel.
+- [ ] Measure traffic, cache hits and register spills on a host with profiling access.
+  The current Windows account could not collect Nsight Compute hardware counters.
+- [x] Retest the `128³` Yee bulk and subpixel gains across independent launches: three alternating pairs against
+  stop 7.2 on an idle RTX 3050 in mixed precision. Bulk takes 1.089 ms after 1.071 ms, with a subpixel sphere 1.451 ms after 1.575 ms, and
+  host allocations fell from 3,136 to 640 B. The original baseline of 3.249 ms did not come back.
 
 # Speed — after the release of 1.0
 
 Ideas that wait until the features are complete. Try each at most three times.
 
-- [ ] The kernel of thin films on a graphics card, one work item per node (stop 3.1 above).
-- [ ] The sums between the field and the magnetic cells of a `DynamicLLG`, and those of an `InverseFaradayTorque`, which goes through
-  eight octants of every Yee cell. In a film of 100 nm that takes 6 % of 8.2 million Yee cells they add 2.6 and 3.1 ms to a step of 6.1 ms
-  on an RTX 3050, and 2.2 and 0.3 ms to one of 7.6 ms on a mesh of 49,152 tetrahedra. In the 8 nm film of the paper both take 0.6 ms
-  of 55.6 ms. Uniform grids could work without stored weights.
+- [x] The kernel of thin films on a graphics card, one work item per node (stop 7.3: batched `@localmem` `film_stage_gpu!` + coalesced 1D `film_slopes_gpu!`).
+- [x] The sums between the field and the magnetic cells of a `DynamicLLG`, and those of an `InverseFaradayTorque`, which goes through
+  eight octants of every Yee cell. Stop 7.3 added a verified uniform-grid fast path (`UniformYeeMagnet`, `UniformIFEBox`) with analytic energy fields,
+  factored 8-octant cross products, and fused general octant reduction (4.6×–7.4× faster IFE and 1.3× faster LLG on RTX 3050). The 70-step Float64 test compares the two execution schedules over the pulse at a relative tolerance of `10⁻¹³`.
 - [ ] Loading the package takes 0.07 s more with ForwardDiff (1.10 s). A dual number of our own, some 40 lines, would do for the energies.
 - [ ] The CI job for Julia 1.12 takes two hours. Split the suite over several jobs, or run the long files on one version only.
 - [ ] The exchange of fluxes in curved elements with `ADER_LTS`, which multiplies by dense matrices of each element: a quarter of the time for two gold
   spheres 5 nm apart. The curl of the series, already known, could take their place.
-- [ ] Memory with `ADER_LTS`: the Runge–Kutta registers of poles and layers are there and never used.
+- [x] Memory with `ADER_LTS`: Stop 7.3 elided unused Runge–Kutta registers (`r`, `rP`, `rJ`) on 2D/3D `CPML`, `SphericalPML`, and `DispersivePoles`.
 - [ ] An `EnergyLedger` looks at the fields after every Δt, and with `ADER_LTS` each look evaluates the fluxes once more (`sampled_fields`). A
   `FluxSpectrum` samples a few times per period only.
 - [ ] Levels with few elements. Each takes a kernel launch for every kind of element in every step of its own.
@@ -185,8 +208,7 @@ Ideas that wait until the features are complete. Try each at most three times.
 - [ ] The set-up of a scene with a large `DesignRegion`: with a million densities and eight million sites the grid takes 13 s and the derivatives of the mixtures 9 s, on one
   thread. The second run could keep the grid of the first one, and a search the parts of the scene that stay the same.
 - [ ] Runs that stop when the light has left the scene. `tstop` is fixed now, for the light sent back too.
-- [ ] The absorbing layers of the second run on a mesh multiply by the mass matrix of each element and by its inverse. Where most elements lie in a layer, as in small 2D scenes, a step
-  takes twice as long as in the first run. For straight elements both matrices are the same, and a layer that is constant in each element needs neither.
+- [x] The absorbing layers of the second run on a mesh (`TransposedLayerState`): Stop 7.3 fused the three passes (`M q`, layer rates, `M⁻¹ rates`) into a single per-element CPU (`WorkMatrix`) and `@localmem` batched GPU kernel, eliminating the `u` buffer and two global passes.
 - [ ] `design_gradient` with several models makes the mesh, its motion and its rates for each of them, also where the scenes are the same.
 - [ ] For each parameter of the shapes `design_gradient` sets up the whole mesh twice, a little step to both sides: 0.5 s on a processor with 28,600 tetrahedra. With many
   parameters, such as the corners of a long wall, only the elements that move should be set up.

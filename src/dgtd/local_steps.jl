@@ -529,6 +529,7 @@ the part of the last exchange that its first half did not know is halved (see th
 sampled_fields(ws) = sampled_fields(ws, ws.steps)
 sampled_fields(ws, ::Nothing) = ws.q
 function sampled_fields(ws, s::LocalSteps)
+    isempty(s.sample) && return ws.q
     s.fresh[] && return s.sample
     copyto!(s.sample, 1, ws.q, 1, length(s.sample))
     if !isnan(s.reached[])

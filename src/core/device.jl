@@ -24,6 +24,61 @@ in system memory, and every step runs much slower. Nothing to do on the CPU, whe
 """
 collect_memory(backend) = nothing
 
+"""
+    KernelOps{T}
+
+Wrapper around a pre-adapted bundle of immutable device array views (`device_view(backend, x)`).
+Keeping the owning arrays in the parent state struct and passing `ops.data` inside `GC.@preserve`
+avoids repeated host-side `CuArray -> CuDeviceArray` conversion allocations on every GPU launch,
+while staying invisible to `array_bytes`, `RunState`, and checkpoint serialization.
+"""
+struct KernelOps{T}
+    data::T
+end
+
+"""
+    Vec4{T}
+
+Four scalars packed for vector loads and stores in the 3D DG kernels.
+The instruction count depends on the backend and scalar width.
+"""
+const Vec4{T} = NTuple{4,VecElement{T}}
+@inline vec4(a::T, b::T, c::T, d::T) where {T} = (VecElement(a), VecElement(b), VecElement(c), VecElement(d))
+@inline numbers(v::Vec4) = (v[1].value, v[2].value, v[3].value, v[4].value)
+
+"Convert an immutable bundle of arrays to device kernel views once at setup (no-op on CPU)."
+device_view(backend, x) = x
+
+"Human-readable hardware name for `backend`."
+device_name(backend) = backend isa typeof(KernelAbstractions.CPU()) ? "CPU ($(Threads.nthreads()) threads)" : string(nameof(typeof(backend)))
+
+"Theoretical peak global memory bandwidth of `backend` in bytes/s, or `nothing` when unavailable."
+device_peak_bandwidth(backend) = nothing
+
+"Theoretical peak floating-point throughput of `backend` for element type `T` in FLOP/s, or `nothing`."
+device_peak_flops(backend, ::Type{T}) where {T} = nothing
+
+"Currently allocated device memory on `backend` in bytes, or `nothing` when unavailable."
+device_used_memory(backend) = nothing
+
+# A backend with peak allocation telemetry can return a measurement handle.
+# The caller only starts a measurement on explicit request.
+start_memory_peak!(backend) = nothing
+memory_peak(::Nothing) = nothing
+
+"""
+    time_device(backend, f) -> Float64
+
+Elapsed time in seconds for executing `f()` on `backend`. GPU extensions override this with
+hardware event timers (for example `CUDA.@elapsed`) so host scheduling latency is excluded.
+"""
+function time_device(backend, f::F) where {F}
+    t0 = time_ns()
+    f()
+    KernelAbstractions.synchronize(backend)
+    return (time_ns() - t0) * 1e-9
+end
+
 "Zero-initialized array of type `T` on `backend`."
 device_zeros(backend, ::Type{T}, dims...) where {T} = KernelAbstractions.zeros(backend, T, dims...)
 

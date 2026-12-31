@@ -79,12 +79,12 @@ end
         here, vc, M_s = m[c], λB[c], law.saturation
         out = local_field_vjp(law.energies, here, vc, M_s)
         for j in 1:6
-            n = Int(links.cell[j, c])
+            n = Int(links.cell[c, j])
             n == 0 && continue
             r = link(links, j)
-            out = out .+ links.share[j, c] .* joint_field_vjp_self(law.energies, here, m[n], r, vc, M_s)
+            out = out .+ links.share[c, j] .* joint_field_vjp_self(law.energies, here, m[n], r, vc, M_s)
             oj = opp_link(j)
-            w_nc = links.share[oj, n]
+            w_nc = links.share[n, oj]
             out = out .+ w_nc .* joint_field_vjp_other(law.energies, m[n], here, .-r, λB[n], M_s)
         end
         return out
@@ -598,13 +598,13 @@ function spin_energy_slopes(law::SpinLaw, links, m, volume)
         g = volume[c] .* (gradient(x -> local_energy(law.energies, x, M_s), here) .- M_s .* stray_field(law, here))
         if links !== nothing
             for j in 1:6
-                n = Int(links.cell[j, c])
+                n = Int(links.cell[c, j])
                 n == 0 && continue
                 r = link(links, j)
                 g1 = gradient(x -> joint_energy(law.energies, x, m[n], r, M_s), here)
                 g2 = gradient(x -> joint_energy(law.energies, m[n], x, .-r, M_s), here)
-                w1 = volume[c] * links.share[j, c] / 2
-                w2 = volume[n] * links.share[opp_link(j), n] / 2
+                w1 = volume[c] * links.share[c, j] / 2
+                w2 = volume[n] * links.share[n, opp_link(j)] / 2
                 g = g .+ w1 .* g1 .+ w2 .* g2
             end
         end

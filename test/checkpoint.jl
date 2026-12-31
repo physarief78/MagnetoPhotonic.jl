@@ -546,6 +546,17 @@ end
             r_h_res = solve!(ws_h_res; tstop = 10e-15)
             @test exact_equal(fields(ws_h_res), fields(ws_h_full))
             @test exact_equal(r_h_res, r_h_full)
+
+            # Monitor-less ADER_LTS (empty `steps.sample`) save and resume must remain safe and bit-exact.
+            sc_lts = Scene(; size = (0.8e-6, 0.8e-6))
+            m_lts = MaxwellModel(sc_lts; terms = (LinearMaxwell(),), boundaries = (Periodic(:x, :y),))
+            s_lts = NodalDGTD(; mesh = rectangle_mesh(; size = (0.8e-6, 0.8e-6), n = (4, 4)), degree = 2, stepper = ADER_LTS())
+            check_restart_exact(() -> begin
+                ws_l = discretize(m_lts, s_lts; backend = BACKEND, verbose = false)
+                @test isempty(ws_l.steps.sample)
+                set_initial_field!(ws_l, (x, y) -> (sin(2π * y / 0.8e-6), 0.0, 0.0))
+                ws_l
+            end, 5, 5; dir, name = "dg_lts_no_monitor")
         end
     end
 end

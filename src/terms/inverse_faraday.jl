@@ -107,9 +107,14 @@ end
 average_parts!(s, ::Tuple{}, ws, old, scale) = nothing
 function average_parts!(s, parts::Tuple, ws, old, scale)
     p = first(parts)
-    multiply_fields!(p.meter, p.product, ws)
-    s.average!(s.field, p.rows, p.product, old, scale; ndrange = length(s.number))
+    average_part!(s, p.meter, p, ws, old, scale)
     return average_parts!(s, Base.tail(parts), ws, one(old), scale)
+end
+
+function average_part!(s, meter, p, ws, old, scale)
+    multiply_fields!(meter, p.product, ws)
+    s.average!(s.field, p.rows, p.product, old, scale; ndrange = length(s.number))
+    return nothing
 end
 
 refresh_term!(s::InverseFaradayState, ws) = foreach(p -> keep_fields!(p.meter, ws), s.parts)
@@ -127,16 +132,27 @@ function instantiate_term(t::InverseFaradayTorque, grid, ctx)
     end
     number = sort!(collect(keys(volume)))
     row = Dict(c => i for (i, c) in enumerate(number))
+    wg = gpu_linear_group(backend)
     parts = map(eachindex(meters)) do kind
         rows = [Tuple{Int,Float64}[] for _ in number]
         for s in shares
             s.kind == kind && push!(rows[row[s.cell]], (s.item, s.volume / volume[s.cell]))
         end
-        LightSpin(on_device(SparseRows(map(merged, rows)), backend, T), device_zeros(backend, T, 3, sizes[kind]), meters[kind])
+        m = meters[kind]
+        if m isa OctantLight
+            uni = detect_uniform_ife_box(grid, cells, number, volume, m)
+            m = OctantLight(m.site, m.last, m.corner, uni,
+                            KernelOps(device_view(backend, (; site = m.site, last = m.last, corner = m.corner))),
+                            m.product!, m.fused!, m.uniform_avg!, m.keep!)
+            # Fused OctantLight evaluates octant cross-products on the fly without staging p.product.
+            LightSpin(on_device(SparseRows(map(merged, rows)), backend, T), device_zeros(backend, T, 3, 0), m)
+        else
+            LightSpin(on_device(SparseRows(map(merged, rows)), backend, T), device_zeros(backend, T, 3, sizes[kind]), m)
+        end
     end
     return InverseFaradayState(number, device_zeros(backend, T, 3, length(number)), Tuple(parts),
                                t.strength * c₀ * ε₀ * unit_scale(units, ElectricField())^2, 2π * internal(units, c₀ / t.wavelength, Rate()),
-                               light_steps(magnet), average_product!(backend))
+                               light_steps(magnet), make_kernel(average_product!, backend, wg))
 end
 
 "The field (T) of an InverseFaradayTorque on cell c along the axes of the scene, zero without one."
@@ -151,13 +167,31 @@ function optical_field_for(number, ctx)
     return state.field
 end
 
+# Uniform rectilinear 3D Yee fast path for InverseFaradayTorque: uses the exact algebraic
+# factored 8-octant identity per Yee cell without reading SparseRows or corner tables.
+struct UniformIFEBox
+    origin::NTuple{3,Int}
+    ratio::NTuple{3,Int}
+    count::NTuple{3,Int}
+    ngrid::NTuple{3,Int}
+    periodic::NTuple{3,Bool}
+    lo_e::NTuple{3,NTuple{3,Int}}
+    dims_e::NTuple{3,NTuple{3,Int}}
+    off_e::NTuple{3,Int}
+    inv_octants::Float64                   # 1 / (8 * rx * ry * rz)
+end
+
 # Yee grid. An entry is an octant of a cell of the grid (fdtd/octants.jl): the three sites of E whose boxes hold it give the
 # components of E there.
-struct OctantLight{I,A,C,KP,KS}
-    site::I                          # the sites of E in the magnet
+struct OctantLight{I,A,C,U,DO,KP,KF,KU,KS}
+    site::I                          # the sites of E in the magnet (sorted by linear index)
     last::A                          # E there after the previous step
     corner::C                        # positions in `site` of the three sites of each octant, 3 × octants, 0 for a site on a wall
+    uniform::U                       # UniformIFEBox fast path, or nothing
+    dev_ops::DO                      # KernelOps: pre-adapted device views
     product!::KP
+    fused!::KF
+    uniform_avg!::KU
     keep!::KS
 end
 
@@ -181,10 +215,173 @@ function light_places(cells::MagneticCells, medium::Medium, grid::YeeGrid{N}, ct
             push!(shares, CellShare(1, length(corner), c, share, share * volume))
         end
     end
+    # Sort E sites by linear index for coalesced reads and direct 3D uniform-box indexing.
+    perm = sortperm(site)
+    invp = invperm(perm)
+    site_sorted = site[perm]
+    corner_mat = Matrix{Int32}(undef, 3, length(corner))
+    for (n, c) in enumerate(corner), a in 1:3
+        corner_mat[a, n] = c[a] > 0 ? Int32(invp[c[a]]) : Int32(0)
+    end
     backend, T = ctx.backend, field_type(ctx.precision)
-    meter = OctantLight(to_device(backend, Int32.(site)), device_zeros(backend, T, length(site)), to_device(backend, Int32[c[a] for a in 1:3, c in corner]),
-                        octant_product!(backend), keep_sites!(backend))
+    wg = gpu_linear_group(backend)
+    site_d = to_device(backend, Int32.(site_sorted))
+    last_d = device_zeros(backend, T, length(site_sorted))
+    corner_d = to_device(backend, corner_mat)
+    meter = OctantLight(site_d, last_d, corner_d, nothing, KernelOps(nothing),
+                        make_kernel(octant_product!, backend, wg),
+                        make_kernel(average_octants_fused!, backend, wg),
+                        make_kernel(uniform_ife_average!, backend, wg),
+                        make_kernel(keep_sites!, backend, wg))
     return shares, (meter,), (length(corner),)
+end
+
+function detect_uniform_ife_box(grid, cells::MagneticCells, number::Vector{Int}, volume::Dict{Int,Float64}, m::OctantLight)
+    grid isa YeeGrid{3} || return nothing
+    nc = prod(cells.count)
+    length(number) == nc || return nothing
+    for i in 1:nc
+        number[i] == i || return nothing
+    end
+    ng = ncells(grid)
+    per = periodic_axes(grid)
+    dx_si = ntuple(3) do a
+        x = grid.axes[a].nodes_si
+        d = x[2] - x[1]
+        for i in 1:ng[a]
+            abs((x[i + 1] - x[i]) - d) ≤ 1e-9 * d || return NaN
+        end
+        return d
+    end
+    all(isfinite, dx_si) || return nothing
+    ratio = ntuple(a -> round(Int, cells.width[a] / dx_si[a]), 3)
+    all(a -> ratio[a] ≥ 1 && abs(cells.width[a] - ratio[a] * dx_si[a]) ≤ 1e-9 * dx_si[a], 1:3) || return nothing
+    origin = ntuple(a -> round(Int, (cells.lo[a] - grid.axes[a].nodes_si[1]) / dx_si[a]) + 1, 3)
+    span = ntuple(a -> ratio[a] * cells.count[a], 3)
+    all(a -> 1 ≤ origin[a] && origin[a] + span[a] - 1 ≤ ng[a] &&
+             abs(cells.lo[a] - grid.axes[a].nodes_si[origin[a]]) ≤ 1e-9 * dx_si[a], 1:3) || return nothing
+    exp_vol = prod(a -> ratio[a] * grid.axes[a].widths[origin[a]], 1:3)
+    all(c -> abs(volume[c] - exp_vol) ≤ 1e-9 * exp_vol, number) || return nothing
+    # No octant corner may lie on an inactive PEC wall.
+    all(>(0), Array(m.corner)) || return nothing
+    # Build contiguous E-site boxes for components c = 1, 2, 3 and verify 1-to-1 match against m.site.
+    lo_e = ntuple(3) do c
+        ntuple(3) do b
+            (b != c && per[b] && span[b] == ng[b]) ? 1 : origin[b]
+        end
+    end
+    hi_e = ntuple(3) do c
+        ntuple(3) do b
+            if b == c
+                return origin[b] + span[b] - 1
+            elseif per[b] && span[b] == ng[b]
+                return ng[b]
+            elseif per[b] && origin[b] + span[b] > ng[b]
+                return -1
+            else
+                return origin[b] + span[b]
+            end
+        end
+    end
+    any(c -> any(b -> hi_e[c][b] < 0, 1:3), 1:3) && return nothing
+    dims_e = ntuple(c -> ntuple(b -> hi_e[c][b] - lo_e[c][b] + 1, 3), 3)
+    n1, n2, n3 = prod(dims_e[1]), prod(dims_e[2]), prod(dims_e[3])
+    site_host = Int.(Array(m.site))
+    length(site_host) == n1 + n2 + n3 || return nothing
+    off_e = (1, 1 + n1, 1 + n1 + n2)
+    linear = LinearIndices((array_size(grid)..., 3))
+    s = 1
+    for c in 1:3, k in lo_e[c][3]:hi_e[c][3], j in lo_e[c][2]:hi_e[c][2], i in lo_e[c][1]:hi_e[c][1]
+        site_host[s] == linear[i, j, k, c] || return nothing
+        s += 1
+    end
+    return UniformIFEBox(origin, ratio, cells.count, ng, per, lo_e, dims_e, off_e, 1.0 / (8.0 * prod(ratio)))
+end
+
+@inline function _uniform_e_slot(box::UniformIFEBox, c::Int, i::Int, j::Int, k::Int)
+    lo = box.lo_e[c]
+    dm = box.dims_e[c]
+    return box.off_e[c] + (i - lo[1]) + dm[1] * ((j - lo[2]) + dm[2] * (k - lo[3]))
+end
+
+@kernel function uniform_ife_average!(field, @Const(E), @Const(last), box::UniformIFEBox, old, scale)
+    c = @index(Global)
+    @inbounds begin
+        T = eltype(field)
+        nx, ny = box.count[1], box.count[2]
+        t = c - 1
+        mx = t % nx
+        t = t ÷ nx
+        my = t % ny
+        mz = t ÷ ny
+        rx, ry, rz = box.ratio
+        i0 = box.origin[1] + mx * rx
+        j0 = box.origin[2] + my * ry
+        k0 = box.origin[3] + mz * rz
+        ng = box.ngrid
+        per = box.periodic
+        sx = sy = sz = zero(T)
+        for dk in 0:rz-1
+            k = k0 + dk
+            kp = (per[3] && k == ng[3]) ? 1 : k + 1
+            for dj in 0:ry-1
+                j = j0 + dj
+                jp = (per[2] && j == ng[2]) ? 1 : j + 1
+                for di in 0:rx-1
+                    i = i0 + di
+                    ip = (per[1] && i == ng[1]) ? 1 : i + 1
+                    # 4 Ex edges around cell (i, j, k)
+                    ex00 = E[i, j, k, 1];  ex10 = E[i, jp, k, 1];  ex01 = E[i, j, kp, 1];  ex11 = E[i, jp, kp, 1]
+                    lx00 = last[_uniform_e_slot(box, 1, i, j, k)]
+                    lx10 = last[_uniform_e_slot(box, 1, i, jp, k)]
+                    lx01 = last[_uniform_e_slot(box, 1, i, j, kp)]
+                    lx11 = last[_uniform_e_slot(box, 1, i, jp, kp)]
+                    # 4 Ey edges around cell (i, j, k)
+                    ey00 = E[i, j, k, 2];  ey10 = E[ip, j, k, 2];  ey01 = E[i, j, kp, 2];  ey11 = E[ip, j, kp, 2]
+                    ly00 = last[_uniform_e_slot(box, 2, i, j, k)]
+                    ly10 = last[_uniform_e_slot(box, 2, ip, j, k)]
+                    ly01 = last[_uniform_e_slot(box, 2, i, j, kp)]
+                    ly11 = last[_uniform_e_slot(box, 2, ip, j, kp)]
+                    # 4 Ez edges around cell (i, j, k)
+                    ez00 = E[i, j, k, 3];  ez10 = E[ip, j, k, 3];  ez01 = E[i, jp, k, 3];  ez11 = E[ip, jp, k, 3]
+                    lz00 = last[_uniform_e_slot(box, 3, i, j, k)]
+                    lz10 = last[_uniform_e_slot(box, 3, ip, j, k)]
+                    lz01 = last[_uniform_e_slot(box, 3, i, jp, k)]
+                    lz11 = last[_uniform_e_slot(box, 3, ip, jp, k)]
+                    # Exact factored sum of (last × E) over all 8 octants of Yee cell (i, j, k):
+                    sx += (ly00 + ly01) * (ez00 + ez01) - (lz00 + lz01) * (ey00 + ey01) +
+                          (ly10 + ly11) * (ez10 + ez11) - (lz10 + lz11) * (ey10 + ey11)
+                    sy += (lz00 + lz10) * (ex00 + ex01) - (lx00 + lx01) * (ez00 + ez10) +
+                          (lz01 + lz11) * (ex10 + ex11) - (lx10 + lx11) * (ez01 + ez11)
+                    sz += (lx00 + lx10) * (ey00 + ey10) - (ly00 + ly10) * (ex00 + ex10) +
+                          (lx01 + lx11) * (ey01 + ey11) - (ly01 + ly11) * (ex01 + ex11)
+                end
+            end
+        end
+        sc = scale * T(box.inv_octants)
+        field[1, c] = muladd(old, field[1, c], sc * sx)
+        field[2, c] = muladd(old, field[2, c], sc * sy)
+        field[3, c] = muladd(old, field[3, c], sc * sz)
+    end
+end
+
+@kernel function average_octants_fused!(field, rows, @Const(E), @Const(last), @Const(site), @Const(corner), old, scale)
+    c = @index(Global)
+    @inbounds begin
+        T = eltype(field)
+        x = y = z = zero(T)
+        for k in rows.first[c]:rows.first[c + 1]-1
+            n, w = Int(rows.col[k]), rows.weight[k]
+            i, j, l = Int(corner[1, n]), Int(corner[2, n]), Int(corner[3, n])
+            now = (value_at(E, site, i), value_at(E, site, j), value_at(E, site, l))
+            before = (i > 0 ? last[i] : zero(T), j > 0 ? last[j] : zero(T), l > 0 ? last[l] : zero(T))
+            px, py, pz = cross3(before, now)
+            x, y, z = muladd(w, px, x), muladd(w, py, y), muladd(w, pz, z)
+        end
+        field[1, c] = muladd(old, field[1, c], scale * x)
+        field[2, c] = muladd(old, field[2, c], scale * y)
+        field[3, c] = muladd(old, field[3, c], scale * z)
+    end
 end
 
 @kernel function octant_product!(product, @Const(E), @Const(last), @Const(site), @Const(corner))
@@ -203,12 +400,31 @@ end
     @inbounds last[s] = E[site[s]]
 end
 
+function average_part!(s, m::OctantLight, p, ws, old, scale)
+    dm = m.dev_ops.data
+    GC.@preserve s m p ws begin
+        if m.uniform !== nothing
+            m.uniform_avg!(s.field, ws.E, dm.last, m.uniform, old, scale; ndrange = length(s.number))
+        else
+            m.fused!(s.field, p.rows, ws.E, dm.last, dm.site, dm.corner, old, scale; ndrange = length(s.number))
+        end
+        m.keep!(dm.last, ws.E, dm.site; ndrange = length(m.site))
+    end
+    return nothing
+end
+
 function multiply_fields!(m::OctantLight, product, ws)
     m.product!(product, ws.E, m.last, m.site, m.corner; ndrange = size(product, 2))
     keep_fields!(m, ws)
     return nothing
 end
-keep_fields!(m::OctantLight, ws) = (m.keep!(m.last, ws.E, m.site; ndrange = length(m.site)); nothing)
+function keep_fields!(m::OctantLight, ws)
+    dm = m.dev_ops.data
+    GC.@preserve m ws begin
+        m.keep!(dm.last, ws.E, dm.site; ndrange = length(m.site))
+    end
+    return nothing
+end
 
 # Nodal DGTD: an entry is a point of an element, or of a film element, with the field of its polynomials there.
 struct PointLight{D,I,A,B,V,KP,KS}

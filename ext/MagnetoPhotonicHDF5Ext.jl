@@ -315,23 +315,25 @@ function checked_field(key, a)
 end
 
 function write_yee_fields!(fg, ws::MP.YeeWorkspace)
-    write_value!(fg, "E", checked_field("E", Array(ws.E)))
-    write_value!(fg, "H", checked_field("H", Array(ws.H)))
+    write_value!(fg, "E", checked_field("E", MP.host_array(ws.E)))
+    write_value!(fg, "H", checked_field("H", MP.host_array(ws.H)))
     return nothing
 end
 
 function write_dg_fields!(fg, ws::MP.DGWorkspace)
-    write_value!(fg, "q", checked_field("q", MP.extract_dg_fields(ws.q, ws.mesh)))
+    write_value!(fg, "q", checked_field("q", MP.extract_dg_fields(ws.q, ws.mesh; alias = true)))
     if ws.steps !== nothing
         s = ws.steps
-        if !s.fresh[] && !isnan(s.reached[])
+        has_sample = !isempty(s.sample)
+        if has_sample && !s.fresh[] && !isnan(s.reached[])
             MP.sampled_fields(ws)
             synchronize(ws.backend)
         end
-        HDF5.attrs(fg)["local_steps_fresh"] = UInt8(s.fresh[])
+        fresh = has_sample && s.fresh[]
+        HDF5.attrs(fg)["local_steps_fresh"] = UInt8(fresh)
         HDF5.attrs(fg)["local_steps_reached"] = s.reached[]
-        if s.fresh[]
-            sample = MP.extract_dg_fields(s.sample, ws.mesh)
+        if fresh
+            sample = MP.extract_dg_fields(s.sample, ws.mesh; alias = true)
             write_value!(fg, "local_steps_sample", checked_field("local_steps_sample", sample))
         end
     end
@@ -345,7 +347,7 @@ function write_terms!(tg, ws)
         HDF5.attrs(sub)["index"] = Int64(i)
         HDF5.attrs(sub)["name"] = ws.term_names[i]
         HDF5.attrs(sub)["state_type"] = string(nameof(typeof(s)))
-        write_dict!(sub, MP.checkpoint_state(s, ws))
+        write_dict!(sub, MP.checkpoint_state_io(s, ws))
     end
     return nothing
 end
@@ -791,13 +793,13 @@ function restore_fields!(ws::MP.DGWorkspace, data)
     MP.fill_halo!(ws)
     if ws.steps !== nothing
         s = ws.steps
-        if data.fresh
+        if data.fresh && !isempty(s.sample)
             MP.restore_dg_fields!(s.sample, data.sample, ws.mesh)
             MP.fill_halo!(ws, s.sample)
         else
             MP.zero_array!(s.sample)
         end
-        s.fresh[] = data.fresh
+        s.fresh[] = data.fresh && !isempty(s.sample)
         s.reached[] = data.reached
     end
     return nothing

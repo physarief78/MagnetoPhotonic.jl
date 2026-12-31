@@ -10,17 +10,18 @@
 # layer itself in its place, two elements thick, gradients were off by up to 10⁻³.
 
 "A layer transposed for the second run. The equations at a node and the memories are those of the layer ([`series_memory`](@ref))."
-struct TransposedLayerState{M,I,A,U,S,K}
+struct TransposedLayerState{L,M,I,A,U,S,O,K}
+    layout::L
     memory::M
     elements::I
     elements_host::Vector{Int32}
     kind::I              # of the mass matrix: 1 for straight elements, which have the same up to a factor that drops out, or that of a curved element
     mass::A              # nodes × nodes × kinds
     inverse::A
-    u::U                 # the products, and then their rates: nodes × components × elements
     register::U          # of the Runge–Kutta steps: nodes × memories × elements
-    sizes::S             # the nodes and the components of an element, as values
-    kernels::K
+    sizes::S             # (Val(n), Val(components), Val(batch))
+    dev_ops::O           # KernelOps: pre-adapted device views for fused GPU kernel
+    kernel!::K
 end
 
 "The state of a term as the second run on a mesh needs it: a layer transposed, any other state as it is."
@@ -31,7 +32,9 @@ function transposed_state(s::SheetFilmState, m::AbstractDGMesh, T, backend)
     mass = to_device(backend, T.(m.film.ref.mass))
     inverse = to_device(backend, T.(inv(m.film.ref.mass)))
     film = merge(s.film, (; layer = TransposedFilmLayer(s.film.layer, mass, inverse)))
-    return SheetFilmState(s.mesh, s.fields, film, s.gyration, s.sources, s.sizes, s.slopes!, s.stage!, s.update!, s.fused)
+    dev_film = KernelOps(s.layout isa NodeKernels ? device_view(backend, film) : nothing)
+    return SheetFilmState(s.layout, s.mesh, s.fields, film, s.gyration, s.sources, s.sizes,
+                          s.dev_fields, dev_film, s.slopes!, s.stage!, s.update!, s.fused)
 end
 
 function transposed_state(s::Union{CPMLDGState,CPMLDG3DState,SphericalPMLDGState}, m::AbstractDGMesh, T, backend)
@@ -41,55 +44,138 @@ function transposed_state(s::Union{CPMLDGState,CPMLDG3DState,SphericalPMLDGState
         push!(kind, m.curved_id[k] == 0 ? 1 : length(matrices))
     end
     n, components, device = nnodes(m), ncomponents(m), A -> to_device(backend, T.(A))
-    array(variables) = device_zeros(backend, T, n, variables, length(elements))
-    # A thread takes the nodes of one element at a time, a graphics card about 256 work-items.
-    group(sizes...) = dg_layout(backend) isa ElementKernels ? (n,) : (sizes..., max(1, 256 ÷ prod(sizes)))
-    kernels = (to_products! = layer_products!(backend, group(n, components)), rates! = layer_rates!(backend, group(n)),
-               add! = add_layer_rates!(backend, group(n, components)))
-    return TransposedLayerState(memory, to_device(backend, elements), elements, to_device(backend, kind), device(stack(matrices)), device(stack(inv, matrices)),
-                                array(components), array(value_of(nvariables(memory))), (Val(n), Val(components)), kernels)
+    layout = dg_layout(backend)
+    el_dev = to_device(backend, elements)
+    kind_dev = to_device(backend, kind)
+    mass_dev = device(stack(matrices))
+    inv_dev = device(stack(inv, matrices))
+    reg_dev = device_zeros(backend, T, n, value_of(nvariables(memory)), length(elements))
+    batch = max(1, min(8, 256 ÷ n))
+    if layout isa ElementKernels
+        dev_ops = KernelOps(nothing)
+        kernel! = transposed_layer_element!(backend)
+    else
+        dev_ops = KernelOps(device_view(backend, (; register = reg_dev, memory, elements = el_dev,
+                                                  kind = kind_dev, mass = mass_dev, inverse = inv_dev)))
+        kernel! = transposed_layer_block!(backend, n * batch)
+    end
+    return TransposedLayerState(layout, memory, el_dev, elements, kind_dev, mass_dev, inv_dev,
+                                reg_dev, (Val(n), Val(components), Val(batch)), dev_ops, kernel!)
 end
 value_of(::Val{N}) where {N} = N
 
 dg_active_elements(s::TransposedLayerState, K::Int) = s.elements_host
 
-@kernel function layer_products!(u, @Const(q), @Const(elements), @Const(kind), @Const(mass), ::Val{NP}) where {NP}
-    i, c, d = @index(Global, NTuple)
+@kernel function transposed_layer_element!(res, @Const(q), register, memory, @Const(elements), @Const(kind),
+                                           @Const(mass), @Const(inverse), a, b, dt, ::Val{NP}, ::Val{NC}) where {NP,NC}
+    d = @index(Global)
     @inbounds begin
-        total = zero(eltype(u))
-        for j in 1:NP
-            total = muladd(mass[i, j, kind[d]], q[j, c, elements[d]], total)
+        T = eltype(res)
+        k, kd = Int(elements[d]), Int(kind[d])
+        variables = nvariables(memory)
+        rates_buf = WorkMatrix{NP,NC,T}(undef)
+        for i in 1:NP
+            u_i = ntuple(Val(NC)) do c
+                total = zero(T)
+                for j in 1:NP
+                    total = muladd(mass[i, j, kd], q[j, c, k], total)
+                end
+                total
+            end
+            p = node_memory(memory, i, d)
+            rates, ∂p = node_rates(memory, node_constants(memory, i, d), u_i, p)
+            r = ntuple(j -> (iszero(a) ? dt * ∂p[j] : muladd(a, register[i, j, d], dt * ∂p[j])), variables)
+            ntuple(j -> (register[i, j, d] = r[j]; nothing), variables)
+            save_memory!(memory, i, d, p .+ b .* r)
+            for c in 1:NC
+                rates_buf[i, c] = T(rates[c])
+            end
         end
-        u[i, c, d] = total
+        for c in 1:NC, i in 1:NP
+            total = zero(T)
+            for j in 1:NP
+                total = muladd(inverse[i, j, kd], rates_buf[j, c], total)
+            end
+            res[i, c, k] = muladd(dt, total, res[i, c, k])
+        end
     end
 end
 
-@kernel function layer_rates!(u, register, memory, a, b, dt, ::Val{NC}) where {NC}
-    i, d = @index(Global, NTuple)
-    p, variables = node_memory(memory, i, d), nvariables(memory)
-    rates, ∂p = node_rates(memory, node_constants(memory, i, d), ntuple(c -> @inbounds(u[i, c, d]), Val(NC)), p)
-    r = ntuple(j -> @inbounds(muladd(a, register[i, j, d], dt * ∂p[j])), variables)
-    ntuple(j -> (@inbounds register[i, j, d] = r[j]; nothing), variables)
-    save_memory!(memory, i, d, p .+ b .* r)
-    ntuple(c -> (@inbounds u[i, c, d] = rates[c]; nothing), Val(NC))
-end
-
-@kernel function add_layer_rates!(res, @Const(u), @Const(elements), @Const(kind), @Const(inverse), dt, ::Val{NP}) where {NP}
-    i, c, d = @index(Global, NTuple)
-    @inbounds begin
-        total = zero(eltype(u))
-        for j in 1:NP
-            total = muladd(inverse[i, j, kind[d]], u[j, c, d], total)
+@kernel unsafe_indices = true function transposed_layer_block!(res, @Const(q), ops, a, b, dt, n_el,
+                                                               ::Val{NP}, ::Val{NC}, ::Val{NB}) where {NP,NC,NB}
+    (; register, memory, elements, kind, mass, inverse) = ops
+    T = eltype(res)
+    sh = @localmem T (NP, NC, NB)
+    lid = @index(Local, Linear)
+    gid = @index(Group, Linear)
+    e = (lid - 1) ÷ NP + 1
+    i = lid - (e - 1) * NP
+    d = (gid - 1) * NB + e
+    valid = d ≤ n_el
+    k = valid ? Int(@inbounds elements[d]) : 1
+    kd = valid ? Int(@inbounds kind[d]) : 1
+    if valid
+        @inbounds for c in 1:NC
+            sh[i, c, e] = q[i, c, k]
         end
-        res[i, c, elements[d]] += dt * total
+    end
+    @synchronize()
+    rates = ntuple(_ -> zero(T), Val(NC))
+    if valid
+        @inbounds begin
+            u_i = ntuple(Val(NC)) do c
+                total = zero(T)
+                for j in 1:NP
+                    total = muladd(mass[i, j, kd], sh[j, c, e], total)
+                end
+                total
+            end
+            p = node_memory(memory, i, d)
+            variables = nvariables(memory)
+            rates_raw, ∂p = node_rates(memory, node_constants(memory, i, d), u_i, p)
+            rates = ntuple(c -> T(rates_raw[c]), Val(NC))
+            r = ntuple(j -> (iszero(a) ? dt * ∂p[j] : muladd(a, register[i, j, d], dt * ∂p[j])), variables)
+            ntuple(j -> (register[i, j, d] = r[j]; nothing), variables)
+            save_memory!(memory, i, d, p .+ b .* r)
+        end
+    end
+    @synchronize()
+    if valid
+        @inbounds for c in 1:NC
+            sh[i, c, e] = rates[c]
+        end
+    end
+    @synchronize()
+    if valid
+        @inbounds for c in 1:NC
+            total = zero(T)
+            for j in 1:NP
+                total = muladd(inverse[i, j, kd], sh[j, c, e], total)
+            end
+            res[i, c, k] = muladd(dt, total, res[i, c, k])
+        end
     end
 end
 
-function apply_term!(s::TransposedLayerState, ws, ::RKStage, info)
-    isempty(s.elements_host) && return nothing
-    T, (; kernels, u), (nodes, components) = eltype(ws.q), s, s.sizes
-    kernels.to_products!(u, ws.q, s.elements, s.kind, s.mass, nodes; ndrange = size(u))
-    kernels.rates!(u, s.register, s.memory, T(info.a), T(info.b), T(info.dt), components; ndrange = (size(u, 1), size(u, 3)))
-    kernels.add!(ws.res, u, s.elements, s.kind, s.inverse, T(info.dt), nodes; ndrange = size(u))
+function apply_term!(s::TransposedLayerState{ElementKernels}, ws, ::RKStage, info)
+    n_el = length(s.elements_host)
+    n_el == 0 && return nothing
+    T = eltype(ws.q)
+    nodes, components, _ = s.sizes
+    s.kernel!(ws.res, ws.q, s.register, s.memory, s.elements, s.kind, s.mass, s.inverse,
+              T(info.a), T(info.b), T(info.dt), nodes, components; ndrange = n_el)
+    return nothing
+end
+
+function apply_term!(s::TransposedLayerState{NodeKernels}, ws, ::RKStage, info)
+    n_el = length(s.elements_host)
+    n_el == 0 && return nothing
+    T = eltype(ws.q)
+    nodes, components, batch = s.sizes
+    np, nb = value_of(nodes), value_of(batch)
+    GC.@preserve s ws begin
+        s.kernel!(ws.res, ws.q, s.dev_ops.data, T(info.a), T(info.b), T(info.dt), n_el,
+                  nodes, components, batch; ndrange = cld(n_el, nb) * (np * nb))
+    end
     return nothing
 end

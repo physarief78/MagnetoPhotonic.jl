@@ -33,7 +33,7 @@ struct LinearMaxwell <: AbstractTerm end
 acts_on(::LinearMaxwell) = (HStep(), EStep(), EndStep())
 reports_energy(::LinearMaxwell) = true
 
-struct LinearMaxwellState{A,F,SH,SE,KH,KE,KD,KT}
+struct LinearMaxwellState{A,F,SH,SE,OH,OE,KH,KE,KD,KT}
     cH::NTuple{3,A}             # Δt/Δᵢ on each axis, for the derivatives of E
     cE::NTuple{3,A}             # Δt/Δ*ⱼ on each axis, for the derivatives of H
     stretch_H::SH               # CPML stretching of each axis, see curl_stretching
@@ -42,11 +42,24 @@ struct LinearMaxwellState{A,F,SH,SE,KH,KE,KD,KT}
     E_prev::F                   # E at the tensor sites after the previous step
     ncells::NTuple{3,Int}
     periodic::NTuple{3,Bool}
+    ops_H::OH                   # KernelOps: pre-adapted device views for curl_update_H!
+    ops_E::OE                   # KernelOps: pre-adapted device views for curl_update_E!
     update_H!::KH
     update_E!::KE
     add_to_D!::KD
     tensor_field!::KT
 end
+
+function yee_workgroup(backend, dims, ::Type{F}) where {F}
+    backend isa typeof(KernelAbstractions.CPU()) && return nothing
+    dims[2] == 1 && dims[3] == 1 && return (256, 1, 1)
+    # In 3D the larger Float64 stencil benefits from backend launch tuning.
+    # Keep the short, contiguous rows for mixed-precision fields.
+    F === Float64 && dims[3] > 1 && return nothing
+    return (32, 4, 1)
+end
+gpu_linear_group(backend) = backend isa typeof(KernelAbstractions.CPU()) ? nothing : 256
+make_kernel(f, backend, wg) = wg === nothing ? f(backend) : f(backend, wg)
 
 function instantiate_term(::LinearMaxwell, grid::YeeGrid, ctx)
     T, F, dt, backend = field_type(ctx.precision), field_number(ctx), grid.dt, ctx.backend
@@ -55,9 +68,15 @@ function instantiate_term(::LinearMaxwell, grid::YeeGrid, ctx)
     stretch = curl_stretching(Tuple(t for t in ctx.terms if t isa CPML), grid, ctx)
     t = ctx.material.tensor
     nt = t === nothing ? 0 : ntensor(t)
+    dims = array_size(grid)
+    wg = yee_workgroup(backend, dims, F)
+    wg1 = gpu_linear_group(backend)
+    ops_H = KernelOps(device_view(backend, (; cH, stretch = stretch.H)))
+    ops_E = KernelOps(device_view(backend, (; cE, stretch = stretch.E, class = ctx.material.class, inv_eps = ctx.material.inv_eps)))
     return LinearMaxwellState(cH, cE, stretch.H, stretch.E, device_zeros(backend, F, nt), device_zeros(backend, F, nt),
-                              ncells(grid), periodic_axes(grid), curl_update_H!(backend), curl_update_E!(backend),
-                              add_to_D!(backend), tensor_field!(backend))
+                              ncells(grid), periodic_axes(grid), ops_H, ops_E,
+                              make_kernel(curl_update_H!, backend, wg), make_kernel(curl_update_E!, backend, wg),
+                              make_kernel(add_to_D!, backend, wg1), make_kernel(tensor_field!, backend, wg1))
 end
 
 # Neighbours along an axis with N entries. On a periodic axis they wrap around; on a
@@ -85,11 +104,13 @@ end
 
 # ∂ₜH = −∇×E. Each H component sits at the node along its own axis and at half nodes
 # along the others, so its two derivatives take E at i and i + 1.
-@kernel function curl_update_H!(H, @Const(E), @Const(cx), @Const(cy), @Const(cz), n, sx, sy, sz)
+@kernel function curl_update_H!(H, @Const(E), ops, n)
     i, j, k = @index(Global, NTuple)
     Nx, Ny, Nz = size(E, 1), size(E, 2), size(E, 3)
     i⁺, j⁺, k⁺ = next_index(i, Nx), next_index(j, Ny), next_index(k, Nz)
     I = (i, j, k)
+    cx, cy, cz = ops.cH
+    sx, sy, sz = ops.stretch
     @inbounds begin
         wx, wy, wz = sx.slot[i], sy.slot[j], sz.slot[k]
         if j ≤ n[2] && k ≤ n[3]                                     # Hˣ
@@ -112,12 +133,14 @@ end
 
 # ε∞ ∂ₜE = ∇×H. Each E component sits at the half node along its own axis and at nodes
 # along the others, so its two derivatives take H at j − 1 and j. Nodes on walls stay zero.
-@kernel function curl_update_E!(E, @Const(H), @Const(cx), @Const(cy), @Const(cz),
-                                @Const(class), @Const(inv_eps), n, periodic, sx, sy, sz)
+@kernel function curl_update_E!(E, @Const(H), ops, n, periodic)
     i, j, k = @index(Global, NTuple)
     Nx, Ny, Nz = size(E, 1), size(E, 2), size(E, 3)
     i⁻, j⁻, k⁻ = prev_index(i, Nx), prev_index(j, Ny), prev_index(k, Nz)
     I = (i, j, k)
+    cx, cy, cz = ops.cE
+    sx, sy, sz = ops.stretch
+    class, inv_eps = ops.class, ops.inv_eps
     @inbounds begin
         wx, wy, wz = sx.slot[i], sy.slot[j], sz.slot[k]
         if is_active_E(1, I, n, periodic)                           # Eˣ
@@ -139,14 +162,16 @@ end
 end
 
 function apply_term!(s::LinearMaxwellState, ws, ::HStep, info)
-    s.update_H!(ws.H, ws.E, s.cH..., s.ncells, s.stretch_H...; ndrange = size(ws.H)[1:3])
+    GC.@preserve s ws begin
+        s.update_H!(ws.H, ws.E, s.ops_H.data, s.ncells; ndrange = size(ws.H)[1:3])
+    end
     return nothing
 end
 
 function apply_term!(s::LinearMaxwellState, ws, ::EStep, info)
-    m = ws.material
-    s.update_E!(ws.E, ws.H, s.cE..., m.class, m.inv_eps, s.ncells, s.periodic, s.stretch_E...;
-                ndrange = size(ws.E)[1:3])
+    GC.@preserve s ws begin
+        s.update_E!(ws.E, ws.H, s.ops_E.data, s.ncells, s.periodic; ndrange = size(ws.E)[1:3])
+    end
     return nothing
 end
 
@@ -749,6 +774,38 @@ end
 end
 
 """
+    face_frames(T, face) -> 2 × 4 × K
+
+Two tangents **t**₁ and **t**₂ = **n** × **t**₁ of each flat face, with κ = α sJ/J and κ Z⁺ in the fourth places. The upwind flux of a face has two independent
+numbers. Both parts are tangential, and `upwind_3d` gives **f**_H = −Z⁻ **n** × **f**_E, so with
+
+    y₁ = **t**₁·**f**_E = κ (**t**₁·ΔE − Z⁺ **t**₂·ΔH),    y₂ = **t**₂·**f**_E = κ (**t**₂·ΔE + Z⁺ **t**₁·ΔH)
+
+the two parts are **f**_E = y₁ **t**₁ + y₂ **t**₂ and **f**_H = Z⁻ (y₂ **t**₁ − y₁ **t**₂). On a flat face the tangents and Z⁻ are constant, so the lift needs y₁ and y₂ only.
+"""
+function face_frames(::Type{T}, face) where {T}
+    frame = Array{Vec4{T}}(undef, 2, 4, size(face, 3))
+    z = vec4(zero(T), zero(T), zero(T), zero(T))
+    for k in axes(face, 3), f in 1:4
+        κ = face[4, f, k]
+        # Curved elements have quadrature normals only. Keep their unused slots finite
+        # so the straight kernel can index the frame by global element number.
+        if iszero(κ)
+            frame[1, f, k] = frame[2, f, k] = z
+            continue
+        end
+        n = SVector{3}(face[1, f, k], face[2, f, k], face[3, f, k])
+        pivot = argmin(abs.(n))                    # coordinate axis farthest from n
+        axis = SVector{3}(ntuple(a -> a == pivot ? 1.0 : 0.0, Val(3)))
+        t₁ = normalize(cross(n, axis))
+        t₂ = cross(n, t₁)
+        frame[1, f, k] = vec4(T.((t₁..., κ))...)
+        frame[2, f, k] = vec4(T.((t₂..., κ * face[6, f, k]))...)
+    end
+    return frame
+end
+
+"""
     face_jump_3d(q, n, k, e, stride) -> (ΔE1, ΔE2, ΔE3, ΔH1, ΔH2, ΔH3)
 
 Jump `(exterior − interior)` at node `n` of tetrahedron `k`. On the outer boundary `e == 0`
@@ -770,12 +827,12 @@ with zero field outside (`ΔE = −E⁻`, `ΔH = −H⁻`). `stride = size(q, 1)
     end
 end
 
-"Number of straight tetrahedra batched per GPU workgroup (fits comfortably under 32 KiB shared memory)."
+"Number of straight tetrahedra batched per GPU workgroup, the fastest on an RTX 3050 (at most 26 KiB of shared memory)."
 function straight_batch_size(N::Int, ::Type{T}) where {T}
     N == 1 && return 32
-    N == 2 && return 16
-    N == 3 && return 8
-    N == 4 && return 6
+    N == 2 && return sizeof(T) == 4 ? 12 : 16
+    N == 3 && return sizeof(T) == 4 ? 12 : 8
+    N == 4 && return 8
     return 4
 end
 
@@ -783,12 +840,12 @@ end
 function curved_batch_size(N::Int, ::Type{T}) where {T}
     N == 1 && return 16
     N == 2 && return 8
-    N == 3 && return sizeof(T) == 4 ? 6 : 4
-    N == 4 && return 2
+    N == 3 && return sizeof(T) == 4 ? 8 : 4
+    N == 4 && return sizeof(T) == 4 ? 3 : 2
     return sizeof(T) == 4 ? 2 : 1
 end
 
-struct LinearMaxwellDG3DState{L,S,GS,A,M,I,IM,U8,Ar,Ar4,K}
+struct LinearMaxwellDG3DState{L,S,GS,A,M,I,IM,U8,Ar,Ar4,V,V3,OS,OC,K}
     layout::L
     sizes::S            # CPU: (Val(Npad), Val(Nq), Val(Nfp), Val(Nfq), Val(Np))
     gpu_sizes::GS       # GPU: (Val(Npad), Val(Nq), Val(Nfp), Val(Nfq), Val(NB), Val(NBc), Val(NM))
@@ -815,8 +872,13 @@ struct LinearMaxwellDG3DState{L,S,GS,A,M,I,IM,U8,Ar,Ar4,K}
     invJq::M            # Nq × Kc
     nq::Ar              # 3 × 4Nfq × Kc
     sJq::M              # 4Nfq × Kc
+    D_rows::V           # Npad × Npad: (Dr, Ds, Dt, 0) of each pair of nodes (GPU from degree 2 on, with lift_rows and frame)
+    lift_rows::V        # Npad × Nfp: the lift from one node of each of the four faces
+    frame::V3           # 2 × 4 × K: tangents (t₁, κ) and (t₂, κ Z⁺) of each face, see face_frames
     has_local::U8       # K: 0x00 bulk, 0x01 E+H started/local, 0x02 E-only started (DispersivePoles)
     fused_local::Base.RefValue{Bool}
+    dev_s::OS           # KernelOps: pre-adapted straight GPU operator bundle
+    dev_c::OC           # KernelOps: pre-adapted curved GPU operator bundle
     kernels::K
 end
 
@@ -887,27 +949,61 @@ function instantiate_term(::LinearMaxwell, m::DGMesh3D, ctx)
     NBc = curved_batch_size(ref.N, T)
     NM = max(4Nfp, Nq)
     node = layout isa NodeKernels
+    linear = ref.N == 1
     Drp, Dsp, Dtp = padded(ref.Dr, Np, Np), padded(ref.Ds, Np, Np), padded(ref.Dt, Np, Np)
     Dpack = cat(Drp, Dsp, Dtp; dims = 3)
     D_c = build_curved_wadg_operators(T, m)
     Vlift = ref.Vq * ref.liftq
     kernels = node ?
-        (straight_block! = dg3d_straight_block!(backend, Np * NB),
+        (straight_block! = (linear ? dg3d_linear_block! : dg3d_straight_block!)(backend, Np * NB),
          curved_block! = dg3d_curved_wadg_block!(backend, Np * NBc)) :
         (elements! = dg3d_elements!(backend, 1),)
+    D_dev = dev(Dpack)
+    lift_p = padded(ref.lift, Np)
+    lift_dev = dev(lift_p)
+    face_nodes_dev = idx(vec(ref.face_nodes))
+    straight_dev = idx(straight)
+    vol_dev = dev(m.vol)
+    face_dev = dev(face)
+    exterior_dev = idx(exterior_nodes(m))
+    inv_eps_dev = dev(1 ./ ε)
+    upwind_dev = dev(upwind)
+    curved_dev = idx(m.curved)
+    Pq_dev = dev(padded(ref.Pq, Np))
+    Vf_dev = dev(ref.Vf)
+    Vlift_dev = dev(Vlift)
+    D_c_dev = to_device(backend, D_c)
+    invJq_dev = dev(m.invJq)
+    nq_dev = dev(m.nq)
+    sJq_dev = dev(m.sJq)
+    has_local_dev = device_zeros(backend, UInt8, K)
+    framed = node && !linear && !isempty(straight)
+    D_rows = [vec4(T.((Drp[i, j], Dsp[i, j], Dtp[i, j], 0))...) for i in 1:Np, j in 1:(framed ? Np : 0)]
+    lift_rows = [vec4(ntuple(f -> T(lift_p[i, (f - 1) * Nfp + n]), Val(4))...) for i in 1:Np, n in 1:(framed ? Nfp : 0)]
+    D_rows_dev, lift_rows_dev = to_device(backend, D_rows), to_device(backend, lift_rows)
+    frame_dev = to_device(backend, framed ? face_frames(T, face) : Array{Vec4{T}}(undef, 2, 4, 0))
+    ops_s = linear ?
+        (; has_local = has_local_dev, face_nodes = face_nodes_dev, D = D_dev, lift = lift_dev,
+         vol = vol_dev, face = face_dev, inv_eps = inv_eps_dev) :
+        (; has_local = has_local_dev, face_nodes = face_nodes_dev, D = D_rows_dev, lift = lift_rows_dev,
+         vol = vol_dev, frame = frame_dev, inv_eps = inv_eps_dev)
+    ops_c = (; has_local = has_local_dev, face_nodes = face_nodes_dev, Vlift = Vlift_dev, Pq = Pq_dev,
+             Vf = Vf_dev, upwind = upwind_dev, inv_eps = inv_eps_dev)
+    dev_s = KernelOps(node ? device_view(backend, (; straight = straight_dev, exterior = exterior_dev, ops = ops_s)) : nothing)
+    dev_c = KernelOps(node ? device_view(backend, (; curved = curved_dev, exterior = exterior_dev, D_c = D_c_dev,
+                                                   invJq = invJq_dev, nq = nq_dev, sJq = sJq_dev, ops = ops_c)) : nothing)
     return LinearMaxwellDG3DState(
         layout,
         (Val(Np), Val(Nq), Val(Nfp), Val(Nfq), Val(nnodes(m))),
         (Val(Np), Val(Nq), Val(Nfp), Val(Nfq), Val(NB), Val(NBc), Val(NM)),
-        dev(Drp), dev(Dsp), dev(Dtp), dev(Dpack),
-        dev(padded(ref.lift, Np)), idx(vec(ref.face_nodes)), idx(straight),
-        dev(m.vol), dev(face), idx(exterior_nodes(m)), dev(1 ./ ε), dev(upwind),
-        idx(m.curved), idx(m.curved_id),
-        dev(padded(ref.Vq, Nq, Np)), dev(padded(ref.Pq, Np)),
-        dev(ref.Vf), dev(padded(ref.liftq, Np)), dev(Vlift),
-        to_device(backend, D_c),
-        dev(m.invJq), dev(m.nq), dev(m.sJq),
-        device_zeros(backend, UInt8, K), Ref(false), kernels)
+        dev(Drp), dev(Dsp), dev(Dtp), D_dev,
+        lift_dev, face_nodes_dev, straight_dev,
+        vol_dev, face_dev, exterior_dev, inv_eps_dev, upwind_dev,
+        curved_dev, idx(m.curved_id),
+        dev(padded(ref.Vq, Nq, Np)), Pq_dev,
+        Vf_dev, dev(padded(ref.liftq, Np)), Vlift_dev,
+        D_c_dev, invJq_dev, nq_dev, sJq_dev,
+        D_rows_dev, lift_rows_dev, frame_dev, has_local_dev, Ref(false), dev_s, dev_c, kernels)
 end
 
 function apply_term!(s::LinearMaxwellDG3DState{ElementKernels}, ws, ::RKStage, info)
@@ -934,8 +1030,30 @@ function apply_term!(s::LinearMaxwellDG3DState{NodeKernels}, ws, ::RKStage, info
 end
 
 "GPU stage of the 3D Maxwell term: the straight and the curved block kernels."
-maxwell_3d_blocks!(s::LinearMaxwellDG3DState{NodeKernels}, ws, a, b, dt, fused::Val) =
-    maxwell_nodes!(s, ws.res, ws.q_next, ws.q, s.exterior, s, a, b, dt, fused)
+function maxwell_3d_blocks!(s::LinearMaxwellDG3DState{NodeKernels}, ws, a, b, dt, fused::Val)
+    vnp, vnq, vnf, vnfq, vnb, vnbc, vnm = s.gpu_sizes
+    Np = size(ws.q, 1)
+    NB, NBc = _val_int(vnb), _val_int(vnbc)
+    kn = s.kernels
+    Ns = length(s.straight)
+    Kc = length(s.curved)
+    GC.@preserve s ws begin
+        if Ns > 0
+            ds = s.dev_s.data
+            kn.straight_block!(ws.res, ws.q_next, ws.q, ds.straight, ds.exterior, ds.ops,
+                               a, b, dt, Ns, fused, vnp, vnf, vnb;
+                               ndrange = Np * NB * cld(Ns, NB))
+        end
+        if Kc > 0
+            dc = s.dev_c.data
+            kn.curved_block!(ws.res, ws.q_next, ws.q, dc.curved, dc.exterior,
+                             dc.D_c, dc.invJq, dc.nq, dc.sJq, dc.ops,
+                             a, b, dt, Kc, fused, vnp, vnq, vnf, vnfq, vnbc, vnm;
+                             ndrange = Np * NBc * cld(Kc, NBc))
+        end
+    end
+    return nothing
+end
 
 "The same for the elements that `e` lists, with the arrays of its curved ones."
 function maxwell_nodes!(s::LinearMaxwellDG3DState{NodeKernels}, res, q_next, q, exterior, e, a, b, dt, fused::Val)
@@ -945,16 +1063,18 @@ function maxwell_nodes!(s::LinearMaxwellDG3DState{NodeKernels}, res, q_next, q, 
     kn = s.kernels
     Ns = length(e.straight)
     Kc = length(e.curved)
-    if Ns > 0
-        kn.straight_block!(res, q_next, q, e.straight, s.has_local, s.face_nodes, exterior,
-                           s.D, s.lift, s.vol, s.face, s.inv_eps, a, b, dt, Ns, fused, vnp, vnf, vnb;
-                           ndrange = Np * NB * cld(Ns, NB))
-    end
-    if Kc > 0
-        kn.curved_block!(res, q_next, q, e.curved, s.has_local, s.face_nodes, exterior,
-                         e.D_c, s.Vlift, s.Pq, e.invJq, s.Vf, e.nq, e.sJq,
-                         s.upwind, s.inv_eps, a, b, dt, Kc, fused, vnp, vnq, vnf, vnfq, vnbc, vnm;
-                         ndrange = Np * NBc * cld(Kc, NBc))
+    GC.@preserve s res q_next q exterior e begin
+        if Ns > 0
+            kn.straight_block!(res, q_next, q, e.straight, exterior, s.dev_s.data.ops,
+                               a, b, dt, Ns, fused, vnp, vnf, vnb;
+                               ndrange = Np * NB * cld(Ns, NB))
+        end
+        if Kc > 0
+            kn.curved_block!(res, q_next, q, e.curved, exterior,
+                             e.D_c, e.invJq, e.nq, e.sJq, s.dev_c.data.ops,
+                             a, b, dt, Kc, fused, vnp, vnq, vnf, vnfq, vnbc, vnm;
+                             ndrange = Np * NBc * cld(Kc, NBc))
+        end
     end
     return nothing
 end
@@ -1149,14 +1269,13 @@ end
 # ---------------------------------------------------------------------------------------
 # 3D GPU: shared-memory fused straight and skew-symmetric curved WADG kernels.
 
-@kernel unsafe_indices = true function dg3d_straight_block!(res, qn, @Const(q), @Const(straight), @Const(has_local),
-                                                            @Const(face_nodes), @Const(exterior),
-                                                            @Const(D), @Const(lift),
-                                                            @Const(vol), @Const(face), @Const(inv_eps),
-                                                            a, b, dt, Ns, ::Val{Fused},
+# Degree 1. Its elements have four nodes and more geometry than fields, so six flux components cost less than the tangents of `face_frames`.
+@kernel unsafe_indices = true function dg3d_linear_block!(res, qn, @Const(q), @Const(straight), @Const(exterior),
+                                                            ops, a, b, dt, Ns, ::Val{Fused},
                                                             ::Val{NP}, ::Val{NF}, ::Val{NB}) where {Fused,NP,NF,NB}
     W = @localmem eltype(res) (6, NP, NB)
     F = @localmem eltype(res) (6, 4 * NF, NB)
+    (; has_local, face_nodes, D, lift, vol, face, inv_eps) = ops
     g, l = @index(Group, Linear), @index(Local, Linear)
     @inbounds begin
         i, el = (l - 1) % NP + 1, (l - 1) ÷ NP + 1
@@ -1222,23 +1341,42 @@ end
             r_5 = muladd(ce, a_2 * c_1 + a_5 * c_2 + a_8 * c_3, dt * s_5)
             r_6 = muladd(ce, a_3 * c_1 + a_6 * c_2 + a_9 * c_3, dt * s_6)
             m = has_local[k]
+            z = zero(a)
             if Fused
                 aE = ifelse(m == 0x00, a, one(a))
                 aH = ifelse(m == 0x01, one(a), a)
-                Base.Cartesian.@nexprs 3 c -> begin
-                    sE = muladd(aE, res[i, c, k], r_c)
-                    res[i, c, k] = sE
-                    qn[i, c, k] = muladd(b, sE, q[i, c, k])
+                if aE == z
+                    Base.Cartesian.@nexprs 3 c -> begin
+                        res[i, c, k] = r_c
+                        qn[i, c, k] = muladd(b, r_c, q[i, c, k])
+                    end
+                else
+                    Base.Cartesian.@nexprs 3 c -> begin
+                        sE = muladd(aE, res[i, c, k], r_c)
+                        res[i, c, k] = sE
+                        qn[i, c, k] = muladd(b, sE, q[i, c, k])
+                    end
                 end
-                Base.Cartesian.@nexprs 3 c -> begin
-                    sH = muladd(aH, res[i, c + 3, k], r_{c + 3})
-                    res[i, c + 3, k] = sH
-                    qn[i, c + 3, k] = muladd(b, sH, q[i, c + 3, k])
+                if aH == z
+                    Base.Cartesian.@nexprs 3 c -> begin
+                        res[i, c + 3, k] = r_{c + 3}
+                        qn[i, c + 3, k] = muladd(b, r_{c + 3}, q[i, c + 3, k])
+                    end
+                else
+                    Base.Cartesian.@nexprs 3 c -> begin
+                        sH = muladd(aH, res[i, c + 3, k], r_{c + 3})
+                        res[i, c + 3, k] = sH
+                        qn[i, c + 3, k] = muladd(b, sH, q[i, c + 3, k])
+                    end
                 end
             else
-                Base.Cartesian.@nexprs 6 c -> begin
-                    r_c = muladd(a, res[i, c, k], r_c)
-                    res[i, c, k] = r_c
+                if a == z
+                    Base.Cartesian.@nexprs 6 c -> (res[i, c, k] = r_c)
+                else
+                    Base.Cartesian.@nexprs 6 c -> begin
+                        r_c = muladd(a, res[i, c, k], r_c)
+                        res[i, c, k] = r_c
+                    end
                 end
                 if m == 0x00
                     Base.Cartesian.@nexprs 6 c -> (qn[i, c, k] = muladd(b, r_c, q[i, c, k]))
@@ -1248,17 +1386,119 @@ end
     end
 end
 
-@kernel unsafe_indices = true function dg3d_curved_wadg_block!(res, qn, @Const(q), @Const(curved), @Const(has_local),
-                                                               @Const(face_nodes), @Const(exterior),
-                                                               @Const(D_c), @Const(Vlift), @Const(Pq), @Const(invJq),
-                                                               @Const(Vf), @Const(nq), @Const(sJq),
-                                                               @Const(upwind), @Const(inv_eps),
-                                                               a, b, dt, Kc, ::Val{Fused},
+# Degree 2 and higher. Each work-item handles one volume node. The workgroup also
+# distributes 2 Nfp pairs of face nodes across these same work-items. Each pair
+# packs four tangential flux components (see `face_frames`) into a Vec4.
+@kernel unsafe_indices = true function dg3d_straight_block!(res, qn, @Const(q), @Const(straight), @Const(exterior),
+                                                            ops, a, b, dt, Ns, ::Val{Fused},
+                                                            ::Val{NP}, ::Val{NF}, ::Val{NB}) where {Fused,NP,NF,NB}
+    W = @localmem Vec4{eltype(res)} (2, NP, NB)         # E and H along the reference axes
+    Y = @localmem Vec4{eltype(res)} (2, NF, NB)         # (y₁, y₂) on faces 1 and 2, and on faces 3 and 4
+    (; has_local, face_nodes, D, lift, vol, frame, inv_eps) = ops
+    g, l = @index(Group, Linear), @index(Local, Linear)
+    i, el = (l - 1) % NP + 1, (l - 1) ÷ NP + 1
+    e = (g - 1) * NB + el
+    Base.Cartesian.@nexprs 6 c -> (q_c = zero(dt))
+    @inbounds begin
+        if e ≤ Ns
+            k = Int(straight[e])
+            Base.Cartesian.@nexprs 6 c -> (q_c = q[i, c, k])
+            Base.Cartesian.@nexprs 3 d -> begin
+                A1, A2, A3 = vol[3d - 2, k], vol[3d - 1, k], vol[3d, k]
+                u_d = muladd(A1, q_1, muladd(A2, q_2, A3 * q_3))
+                v_d = muladd(A1, q_4, muladd(A2, q_5, A3 * q_6))
+            end
+            W[1, i, el] = vec4(u_1, u_2, u_3, zero(dt))
+            W[2, i, el] = vec4(v_1, v_2, v_3, zero(dt))
+        end
+        for mm in l:(NP * NB):(2 * NF * NB)
+            p, bf = (mm - 1) % (2 * NF) + 1, (mm - 1) ÷ (2 * NF) + 1
+            ef = (g - 1) * NB + bf
+            if ef ≤ Ns
+                kf = Int(straight[ef])
+                n, pair = (p - 1) % NF + 1, (p - 1) ÷ NF
+                Base.Cartesian.@nexprs 2 s -> begin
+                    f_s = 2 * pair + s
+                    o_s = (f_s - 1) * NF + n
+                    dE1, dE2, dE3, dH1, dH2, dH3 = face_jump_3d(q, Int(face_nodes[o_s]), kf, Int(exterior[o_s, kf]), NP)
+                    t1, t2, t3, κ = numbers(frame[1, f_s, kf])
+                    τ1, τ2, τ3, κZ = numbers(frame[2, f_s, kf])
+                    y1_s = muladd(κ, muladd(t1, dE1, muladd(t2, dE2, t3 * dE3)), -κZ * muladd(τ1, dH1, muladd(τ2, dH2, τ3 * dH3)))
+                    y2_s = muladd(κ, muladd(τ1, dE1, muladd(τ2, dE2, τ3 * dE3)), κZ * muladd(t1, dH1, muladd(t2, dH2, t3 * dH3)))
+                end
+                Y[pair + 1, n, bf] = vec4(y1_1, y2_1, y1_2, y2_2)
+            end
+        end
+    end
+    @synchronize()
+    @inbounds begin
+        if e ≤ Ns
+            k = Int(straight[e])
+            Base.Cartesian.@nexprs 6 c -> (c_c = zero(dt); s_c = zero(dt))
+            for j in 1:NP
+                dr, ds, d_t, _ = numbers(D[i, j])
+                u1, u2, u3, _ = numbers(W[1, j, el])
+                v1, v2, v3, _ = numbers(W[2, j, el])
+                c_1 = muladd(ds, u3, muladd(-d_t, u2, c_1))
+                c_2 = muladd(d_t, u1, muladd(-dr, u3, c_2))
+                c_3 = muladd(dr, u2, muladd(-ds, u1, c_3))
+                c_4 = muladd(ds, v3, muladd(-d_t, v2, c_4))
+                c_5 = muladd(d_t, v1, muladd(-dr, v3, c_5))
+                c_6 = muladd(dr, v2, muladd(-ds, v1, c_6))
+            end
+            Base.Cartesian.@nexprs 4 f -> (y1_f = zero(dt); y2_f = zero(dt))
+            for n in 1:NF
+                L_1, L_2, L_3, L_4 = numbers(lift[i, n])
+                z1_1, z2_1, z1_2, z2_2 = numbers(Y[1, n, el])
+                z1_3, z2_3, z1_4, z2_4 = numbers(Y[2, n, el])
+                Base.Cartesian.@nexprs 4 f -> (y1_f = muladd(L_f, z1_f, y1_f); y2_f = muladd(L_f, z2_f, y2_f))
+            end
+            Base.Cartesian.@nexprs 4 f -> begin                                       # f_E, and f_H / Z⁻
+                t_1, t_2, t_3, _ = numbers(frame[1, f, k])
+                τ_1, τ_2, τ_3, _ = numbers(frame[2, f, k])
+                Base.Cartesian.@nexprs 3 c -> begin
+                    s_c = muladd(y1_f, t_c, muladd(y2_f, τ_c, s_c))
+                    s_{c + 3} = muladd(y2_f, t_c, muladd(-y1_f, τ_c, s_{c + 3}))
+                end
+            end
+            Base.Cartesian.@nexprs 10 c -> (a_c = vol[c, k])
+            ie = inv_eps[k]
+            de = dt * ie
+            dh = dt * sqrt(ie)                                                         # Z⁻ = 1/√ε∞
+            ch = de * a_10
+            ce = -dt * a_10
+            r_1 = muladd(ch, a_1 * c_4 + a_4 * c_5 + a_7 * c_6, de * s_1)
+            r_2 = muladd(ch, a_2 * c_4 + a_5 * c_5 + a_8 * c_6, de * s_2)
+            r_3 = muladd(ch, a_3 * c_4 + a_6 * c_5 + a_9 * c_6, de * s_3)
+            r_4 = muladd(ce, a_1 * c_1 + a_4 * c_2 + a_7 * c_3, dh * s_4)
+            r_5 = muladd(ce, a_2 * c_1 + a_5 * c_2 + a_8 * c_3, dh * s_5)
+            r_6 = muladd(ce, a_3 * c_1 + a_6 * c_2 + a_9 * c_3, dh * s_6)
+            m = has_local[k]
+            aE = Fused && m != 0x00 ? one(a) : a
+            aH = Fused && m == 0x01 ? one(a) : a
+            if aE != zero(a)                                # a = 0 starts a step, and res may hold anything then
+                Base.Cartesian.@nexprs 3 c -> (r_c = muladd(aE, res[i, c, k], r_c))
+            end
+            if aH != zero(a)
+                Base.Cartesian.@nexprs 3 c -> (r_{c + 3} = muladd(aH, res[i, c + 3, k], r_{c + 3}))
+            end
+            Base.Cartesian.@nexprs 6 c -> (res[i, c, k] = r_c)
+            if Fused || m == 0x00
+                Base.Cartesian.@nexprs 6 c -> (qn[i, c, k] = muladd(b, r_c, q_c))
+            end
+        end
+    end
+end
+
+@kernel unsafe_indices = true function dg3d_curved_wadg_block!(res, qn, @Const(q), @Const(curved), @Const(exterior),
+                                                               @Const(D_c), @Const(invJq), @Const(nq), @Const(sJq),
+                                                               ops, a, b, dt, Kc, ::Val{Fused},
                                                                ::Val{NP}, ::Val{NQ}, ::Val{NF}, ::Val{NFQ},
                                                                ::Val{NB}, ::Val{NM}) where {Fused,NP,NQ,NF,NFQ,NB,NM}
     Qloc = @localmem eltype(res) (6, NP, NB)
     Jbuf = @localmem eltype(res) (6, NM, NB)        # holds face jumps (4NF), then invJq * (Vlift * Fbuf) (NQ)
     Fbuf = @localmem eltype(res) (6, 4 * NFQ, NB)   # holds face upwind fluxes at S₃ quadrature points
+    (; has_local, face_nodes, Vlift, Pq, Vf, upwind, inv_eps) = ops
     g, l = @index(Group, Linear), @index(Local, Linear)
 
     # 1. Load interior element fields and exterior jumps into shared memory.
@@ -1353,23 +1593,42 @@ end
             r_1 *= de; r_2 *= de; r_3 *= de
             r_4 *= dt; r_5 *= dt; r_6 *= dt
             m = has_local[k]
+            z = zero(a)
             if Fused
                 aE = ifelse(m == 0x00, a, one(a))
                 aH = ifelse(m == 0x01, one(a), a)
-                Base.Cartesian.@nexprs 3 d -> begin
-                    sE = muladd(aE, res[i, d, k], r_d)
-                    res[i, d, k] = sE
-                    qn[i, d, k] = muladd(b, sE, Qloc[d, i, el])
+                if aE == z
+                    Base.Cartesian.@nexprs 3 d -> begin
+                        res[i, d, k] = r_d
+                        qn[i, d, k] = muladd(b, r_d, Qloc[d, i, el])
+                    end
+                else
+                    Base.Cartesian.@nexprs 3 d -> begin
+                        sE = muladd(aE, res[i, d, k], r_d)
+                        res[i, d, k] = sE
+                        qn[i, d, k] = muladd(b, sE, Qloc[d, i, el])
+                    end
                 end
-                Base.Cartesian.@nexprs 3 d -> begin
-                    sH = muladd(aH, res[i, d + 3, k], r_{d + 3})
-                    res[i, d + 3, k] = sH
-                    qn[i, d + 3, k] = muladd(b, sH, Qloc[d + 3, i, el])
+                if aH == z
+                    Base.Cartesian.@nexprs 3 d -> begin
+                        res[i, d + 3, k] = r_{d + 3}
+                        qn[i, d + 3, k] = muladd(b, r_{d + 3}, Qloc[d + 3, i, el])
+                    end
+                else
+                    Base.Cartesian.@nexprs 3 d -> begin
+                        sH = muladd(aH, res[i, d + 3, k], r_{d + 3})
+                        res[i, d + 3, k] = sH
+                        qn[i, d + 3, k] = muladd(b, sH, Qloc[d + 3, i, el])
+                    end
                 end
             else
-                Base.Cartesian.@nexprs 6 d -> begin
-                    r_d = muladd(a, res[i, d, k], r_d)
-                    res[i, d, k] = r_d
+                if a == z
+                    Base.Cartesian.@nexprs 6 d -> (res[i, d, k] = r_d)
+                else
+                    Base.Cartesian.@nexprs 6 d -> begin
+                        r_d = muladd(a, res[i, d, k], r_d)
+                        res[i, d, k] = r_d
+                    end
                 end
                 if m == 0x00
                     Base.Cartesian.@nexprs 6 d -> (qn[i, d, k] = muladd(b, r_d, Qloc[d, i, el]))

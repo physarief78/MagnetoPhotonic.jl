@@ -35,6 +35,15 @@ function array_bytes(state)
     return total
 end
 array_bytes(::Nothing) = 0
+array_bytes(::KernelOps) = 0 # borrowed views, counted with their owners
+array_bytes(p::LightSpin) = array_bytes((p.rows, p.product, p.meter))
+# The optical field belongs to InverseFaradayState, the reaction matrix to the coupling.
+array_bytes(s::DynamicLLGState) = array_bytes((s.spins, s.spins.links, s.coupling, s.carried, s.last,
+                                             s.stray.field, s.stray.own, s.volume))
+# Include the ADER sample and neighbour buffers. Series operators share data with
+# the Maxwell and material states, so avoid recursively counting their views.
+array_bytes(s::LocalSteps) = array_bytes((s.sample, s.exterior, s.now, s.half, s.whole)) +
+                              sum(array_bytes, s.halves) + sum(array_bytes, s.source_elements)
 array_bytes(s::SheetFilmState) = array_bytes(s.fields) + array_bytes(s.film) + array_bytes(s.sources) +
     (s.gyration isa TurnedCurrents ? array_bytes(s.gyration.gyration) + array_bytes(s.gyration.at_points) : 0)       # its value is in the film
 # The m of the elements belongs to their poles, and the energies to the poles or to the meter.
@@ -145,12 +154,16 @@ function preflight(io::IO, ws::YeeWorkspace{N}, settings::YeeFDTD, free = nothin
     println(io, "  memory    fields ", format_bytes(bytes.fields), ", ε∞ classes ", format_bytes(bytes.classes),
             ", terms ", format_bytes(bytes.terms), ", monitors ", format_bytes(bytes.monitors),
             free === nothing ? "" : "; $(format_bytes(free)) was free on the device")
+    w = step_work(ws)
+    @printf(io, "  work      %s/step, %.3g GFLOP/step (AI %.2f FLOP/B)\n",
+            format_bytes(round(Int, w.bytes)), w.flops / 1e9, w.arithmetic_intensity)
     return nothing
 end
 
 workspace_bytes(ws::DGWorkspace) = (fields = sizeof(ws.q) + (ws.q_next === nothing ? 0 : sizeof(ws.q_next)) + sizeof(ws.res),
                                     classes = 0,
-                                    terms = sum(array_bytes, ws.states; init = 0),
+                                    terms = sum(array_bytes, ws.states; init = 0) +
+                                            sizeof(ws.local_elements) + array_bytes(ws.steps),
                                     monitors = sum(array_bytes, Tuple(ws.monitors); init = 0))
 
 function describe(s::LinearMaxwellDGState)
@@ -250,5 +263,8 @@ function preflight(io::IO, ws::DGWorkspace, settings::NodalDGTD, free = nothing)
     bytes = workspace_bytes(ws)
     println(io, "  memory    fields and register ", format_bytes(bytes.fields), ", terms ", format_bytes(bytes.terms),
             ", monitors ", format_bytes(bytes.monitors), free === nothing ? "" : "; $(format_bytes(free)) was free on the device")
+    w = step_work(ws)
+    @printf(io, "  work      %s/step, %.3g GFLOP/step (AI %.2f FLOP/B)\n",
+            format_bytes(round(Int, w.bytes)), w.flops / 1e9, w.arithmetic_intensity)
     return nothing
 end

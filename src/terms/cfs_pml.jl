@@ -200,7 +200,8 @@ end
     end
 end
 
-@kernel unsafe_indices = true function dg3d_cfs!(res, v, @Const(q), @Const(elements), a, a_res, b, dt, Ntot, ::Val{NP}) where {NP}
+@kernel unsafe_indices = true function dg3d_cfs!(res, ops, @Const(q), a, a_res, b, dt, Ntot, ::Val{NP}) where {NP}
+    (; v, elements) = ops
     idx = @index(Global, Linear)
     @inbounds if idx ≤ Ntot
         e = (idx - 1) ÷ NP + 1
@@ -225,8 +226,10 @@ function apply_cfs!(s::Union{CPMLDG3DState,SphericalPMLDGState}, ws, info)
     a = T(info.a)
     a_res = s.starts_stage[] ? a : one(T)
     Ntot = size(ws.q, 1) * length(s.elements)
-    s.update!(ws.res, cfs_local(s), ws.q, s.elements, a, a_res, T(info.b), T(info.dt), Ntot, s.vnp;
-              ndrange = 256 * cld(Ntot, 256))
+    GC.@preserve s ws begin
+        s.update!(ws.res, s.dev_ops.data, ws.q, a, a_res, T(info.b), T(info.dt), Ntot, s.vnp;
+                  ndrange = 256 * cld(Ntot, 256))
+    end
     return nothing
 end
 

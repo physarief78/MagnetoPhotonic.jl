@@ -138,6 +138,7 @@ struct DispersivePolesState{A,F,Acc,I,M,Cf,D,K,KG}
     entry_medium::I     # medium of each entry (column of coeff)
     entry_fill::A       # fill fraction f of each entry
     npoles::I           # number of poles of each medium
+    active_poles::Int   # sum over site entries, excluding unused rows in J and P
     coeff::Cf           # PoleCoefficients{T}, poles × media
     J::M                # pole currents, poles × entries
     P::M                # pole polarizations, poles × entries
@@ -195,13 +196,16 @@ function instantiate_term(t::DispersivePoles, grid::YeeGrid, ctx)
     eps_inf = [sum(f * r.media[id].eps_inf for (id, f) in fills[s]) for s in sites]
     volume = [(I = place[s]; site_volume(grid, :E, I[4], Tuple(I)[1:3])) for s in sites]
     damping = t.damping_scale === nothing ? nothing : Val(t.damping_scale)
+    wg1 = gpu_linear_group(backend)
     return DispersivePolesState(
         to_device(backend, Int32.(sites)), to_device(backend, T.(eps_inf)), volume,
         to_device(backend, entry_first), to_device(backend, entry_medium),
-        to_device(backend, T.(entry_fill)), to_device(backend, npoles), to_device(backend, coeffT),
+        to_device(backend, T.(entry_fill)), to_device(backend, npoles),
+        sum(m -> Int(npoles[m]), entry_medium; init = 0), to_device(backend, coeffT),
         device_zeros(backend, F, K, ne), device_zeros(backend, F, K, ne),
         device_zeros(backend, F, length(sites)), device_zeros(backend, T, ne),
-        device_zeros(backend, Tacc, ne), damping, update_poles!(backend), gather_sites!(backend))
+        device_zeros(backend, Tacc, ne), damping, make_kernel(update_poles!, backend, wg1),
+        make_kernel(gather_sites!, backend, wg1))
 end
 
 provided(s::DispersivePolesState) = (; absorbed_power = s.p_abs, pole_currents = s.J)
@@ -363,7 +367,8 @@ function instantiate_term(::DispersivePoles, m::DGMesh, ctx)
     elements = [k for k in 1:nelements(m) if is_dispersive(m.media[m.medium[k]])]
     npoles, coeff = pole_table(m.media, T, ctx.units)
     dims = (m.npad, 2, size(coeff, 1), length(elements))
-    zero_array() = device_zeros(backend, T, dims...)
+    r_dims = (m.npad, 2, size(coeff, 1), ctx.local_steps ? 0 : length(elements))
+    zero_array(d = dims) = device_zeros(backend, T, d...)
     layout = dg_layout(backend)
     slot = zeros(Int32, nelements(m))
     slot[elements] = eachindex(elements)
@@ -372,7 +377,7 @@ function instantiate_term(::DispersivePoles, m::DGMesh, ctx)
                                   to_device(backend, npoles), to_device(backend, coeff),
                                   element_gyration(layout, m, elements, ctx),
                                   to_device(backend, T[1 / m.media[m.medium[k]].eps_inf for k in elements]),
-                                  zero_array(), zero_array(), zero_array(), zero_array(), dg_poles!(backend))
+                                  zero_array(), zero_array(), zero_array(r_dims), zero_array(r_dims), dg_poles!(backend))
 end
 
 # CPU: the element kernels of LinearMaxwell apply the poles of their element.
@@ -474,7 +479,7 @@ end
 
 # 3D Nodal DGTD: poles for all three electric field components (Eˣ, Eʸ, Eᶻ).
 
-struct DispersivePolesDG3DState{L,S,A,I,Cf,G,V,K}
+struct DispersivePolesDG3DState{L,S,A,I,Cf,G,V,O,K}
     layout::L
     vnp::S
     elements::I
@@ -490,6 +495,7 @@ struct DispersivePolesDG3DState{L,S,A,I,Cf,G,V,K}
     rP::V
     rJ::V
     starts_stage::Base.RefValue{Bool}
+    dev_ops::O          # KernelOps: pre-adapted device views
     update!::K
 end
 
@@ -503,18 +509,29 @@ function instantiate_term(::DispersivePoles, m::DGMesh3D, ctx)
     elements = Int32[k for k in 1:nelements(m) if is_dispersive(m.media[m.medium[k]])]
     npoles, coeff = pole_table(m.media, T, ctx.units)
     dims = (m.npad, length(elements), 3, size(coeff, 1))
-    zero_array() = device_zeros(backend, T, dims...)
+    r_dims = (m.npad, ctx.local_steps ? 0 : length(elements), 3, size(coeff, 1))
+    zero_array(d = dims) = device_zeros(backend, T, d...)
     layout = dg_layout(backend)
     slot = zeros(Int32, nelements(m))
     for (e, k) in enumerate(elements)
         slot[k] = Int32(e)
     end
-    return DispersivePolesDG3DState(layout, Val(m.npad), to_device(backend, elements), elements, to_device(backend, slot),
-                                    to_device(backend, Int32.(m.medium[elements])),
-                                    to_device(backend, npoles), to_device(backend, coeff),
-                                    element_gyration(layout, m, elements, ctx),
-                                    to_device(backend, T[1 / m.media[m.medium[k]].eps_inf for k in elements]),
-                                    zero_array(), zero_array(), zero_array(), zero_array(), Ref(false),
+    el_dev = to_device(backend, elements)
+    slot_dev = to_device(backend, slot)
+    med_dev = to_device(backend, Int32.(m.medium[elements]))
+    npoles_dev = to_device(backend, npoles)
+    coeff_dev = to_device(backend, coeff)
+    gyr = element_gyration(layout, m, elements, ctx)
+    ie_dev = to_device(backend, T[1 / m.media[m.medium[k]].eps_inf for k in elements])
+    P_dev, J_dev, rP_dev, rJ_dev = zero_array(), zero_array(), zero_array(r_dims), zero_array(r_dims)
+    dev_ops = KernelOps(layout isa NodeKernels ?
+        device_view(backend, (; P = P_dev, J = J_dev, rP = rP_dev, rJ = rJ_dev,
+                              elements = el_dev, medium = med_dev, npoles = npoles_dev,
+                              coeff = coeff_dev, inv_eps = ie_dev)) :
+        nothing)
+    return DispersivePolesDG3DState(layout, Val(m.npad), el_dev, elements, slot_dev,
+                                    med_dev, npoles_dev, coeff_dev, gyr, ie_dev,
+                                    P_dev, J_dev, rP_dev, rJ_dev, Ref(false), dev_ops,
                                     dg3d_poles!(backend, 256))
 end
 
@@ -576,9 +593,9 @@ end
     return nothing
 end
 
-@kernel unsafe_indices = true function dg3d_poles!(res, P, J, rP, rJ, @Const(q), @Const(elements), @Const(medium),
-                                                   @Const(npoles), @Const(coeff), gyration, @Const(inv_eps),
+@kernel unsafe_indices = true function dg3d_poles!(res, ops, @Const(q), gyration,
                                                    a, a_res, b, dt, Ntot, ::Val{NP}) where {NP}
+    (; P, J, rP, rJ, elements, medium, npoles, coeff, inv_eps) = ops
     idx = @index(Global, Linear)
     @inbounds if idx ≤ Ntot
         d = (idx - 1) ÷ NP + 1
@@ -628,8 +645,11 @@ function apply_term!(s::DispersivePolesDG3DState{NodeKernels}, ws, ::RKStage, in
     a = T(info.a)
     a_res = s.starts_stage[] ? a : one(T)
     Ntot = size(ws.q, 1) * length(s.elements)
-    s.update!(ws.res, s.P, s.J, s.rP, s.rJ, ws.q, s.elements, s.medium, s.npoles, s.coeff, turned_currents!(s.gyration, s.J, s.medium), s.inv_eps,
-              a, a_res, T(info.b), T(info.dt), Ntot, s.vnp; ndrange = 256 * cld(Ntot, 256))
+    gyr = turned_currents!(s.gyration, s.J, s.medium)
+    GC.@preserve s ws gyr begin
+        s.update!(ws.res, s.dev_ops.data, ws.q, gyr,
+                  a, a_res, T(info.b), T(info.dt), Ntot, s.vnp; ndrange = 256 * cld(Ntot, 256))
+    end
     return nothing
 end
 

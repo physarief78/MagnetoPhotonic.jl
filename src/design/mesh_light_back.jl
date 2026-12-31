@@ -58,13 +58,14 @@ function level_size(ws::DGWorkspace, medium; need_currents::Bool = true)
     return cbytes + fbytes
 end
 
-function LightRecord(ws::DGWorkspace, medium, levels; need_currents::Bool = true)
+function LightRecord(ws::DGWorkspace, medium, levels; need_currents::Bool = true, stage_window::Int = levels - 1)
     (; mesh, backend) = ws
     items, spin, N, D = magnet_elements(ws, medium), spin_light(ws.states), nnodes(mesh), dimension(ws)
     zeros_(size...) = device_zeros(backend, eltype(ws.q), size...)
     currents = if need_currents && !isempty(items)
         stages = current_samples(ws)
-        zeros_(N, D, length(medium.poles), length(items), stages == 1 ? levels : stages * (levels - 1))
+        depth = stages == 1 ? levels : stages * max(1, min(levels - 1, stage_window))
+        zeros_(N, D, length(medium.poles), length(items), depth)
     end
     field = spin === nothing ? nothing : zeros_(N, D, length(spin.meter.elements), levels)
     return LightRecord(currents, field,
@@ -562,7 +563,8 @@ function spin_rk_step!(b, record, l, n, watch::F) where {F}
 end
 
 "Take μ back through one Runge–Kutta step `n → n + 1` of a `DynamicLLG` run on a 3D mesh."
-function take_spin_light_back!(b::MeshLightBack, record::LightRecord, start, n, m_n, by_field_next, watch::F; reverse::Bool = true) where {F}
+function take_spin_light_back!(b::MeshLightBack, record::LightRecord, start, n, m_n, by_field_next, watch::F;
+                               reverse::Bool = true, stage_start::Int = start) where {F}
     (; ws, turn, spin) = b
     level(k) = k - start + 1
     if turn !== nothing
@@ -573,7 +575,7 @@ function take_spin_light_back!(b::MeshLightBack, record::LightRecord, start, n, 
     spin === nothing || spin.kernels.to_points!(spin.by_point, spin.from_cells.first, spin.from_cells.col, spin.from_cells.weight, by_field_next, 0; ndrange = size(spin.by_point))
     prepare_spin!(spin, record, level(n + 1), 1, 0)
     drive_spin!(spin, ws.q, 1.0)
-    spin_rk_step!(b, record, level(n), n, watch)
+    spin_rk_step!(b, record, n - stage_start + 1, n, watch)
     prepare_spin!(spin, record, level(n), 0, 1)
     drive_spin!(spin, ws.q, 1.0)
     return nothing

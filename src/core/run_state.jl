@@ -41,7 +41,7 @@ function collect_state!(s::RunState, x)
         foreach(y -> collect_state!(s, y), values(x))
     elseif x isa Base.RefValue
         push!(s.objects, x)
-    elseif parentmodule(typeof(x)) === @__MODULE__() && !(x isa Union{AbstractTerm,Medium,Scene,Shape,MaxwellModel})
+    elseif parentmodule(typeof(x)) === @__MODULE__() && !(x isa Union{AbstractTerm,Medium,Scene,Shape,MaxwellModel,KernelOps})
         any(y -> y === x, s.objects) && return nothing
         isempty(changing_numbers(x)) || push!(s.objects, x)
         foreach(name -> collect_state!(s, getfield(x, name)), fieldnames(typeof(x)))
