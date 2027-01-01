@@ -56,6 +56,9 @@ r.ahead.flux
 To use a graphics card, load CUDA.jl and pass `backend = CUDABackend()` to `discretize`. Further optional packages add automatic meshes (Gmsh.jl),
 restart files (HDF5.jl), runs on several processes (MPI.jl) and inputs with units (Unitful.jl).
 
+The package is also available in Python. The folder [python](python) contains the package `magnetophotonic`, which runs the same simulations and
+returns NumPy arrays.
+
 The [documentation](https://physarief78.github.io/MagnetoPhotonic.jl/stable) provides a guide to every part of the package, the underlying equations
 and a complete reference. Ready-to-run scripts are available in the folder [examples](examples).
 

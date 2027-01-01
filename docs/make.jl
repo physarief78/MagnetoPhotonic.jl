@@ -23,6 +23,7 @@ makedocs(;
         "Home" => "index.md",
         "Getting started" => "getting_started.md",
         "Choosing a solver" => "choosing_a_solver.md",
+        "Python" => "python.md",
         "Guide" => [
             "Scenes and media" => "guide/scenes_and_media.md",
             "Sources, boundaries and monitors" => "guide/sources_and_monitors.md",

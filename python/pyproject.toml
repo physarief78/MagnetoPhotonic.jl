@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "magnetophotonic"
+version = "1.0.0rc1"
+description = "Simulation of light in nanostructures and magnetic media: the Python interface of MagnetoPhotonic.jl"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "GPL-3.0-only"
+authors = [{ name = "Muhammad Arief Mulyana" }]
+keywords = ["electromagnetics", "FDTD", "discontinuous Galerkin", "nanophotonics", "magneto-optics", "Julia"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+dependencies = ["numpy>=1.24", "juliacall>=0.9.37,<0.10", "juliapkg>=0.1.28,<0.2", "filelock"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.urls]
+Repository = "https://github.com/physarief78/MagnetoPhotonic.jl"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+magnetophotonic = ["_bridge.jl"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

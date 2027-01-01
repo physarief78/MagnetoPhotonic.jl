@@ -4,7 +4,10 @@ Features take priority over speed. Each idea for higher speed is tried at most t
 
 # Before the release of 1.0
 
-- A Python API that makes the package available in Python scripts and notebooks. The release waits for it.
+- The Python package in `python/`. The release waits for it. Media, shapes, sources, boundaries, monitors and the three solvers are available on the
+  processor. Magnets, graphics cards, restart files and automatic meshes follow, then Python functions as input with `design_gradient`, and finally
+  notebooks and tests on GitHub for Linux and Windows.
+- The revision `v1-dev` in `python/src/magnetophotonic/_environment.py` and in the guide has to be replaced by the tag of each release.
 
 # After the release: other graphics cards and larger machines
 
@@ -17,6 +20,11 @@ These items were planned for version 1.0. They were moved behind it because they
 - Strong scaling on 4 cards and weak scaling on 8 (`examples/slurm`), with targets of 75 % and 90 %.
 - Runs on several computers, with the MPI libraries installed there.
 - A comparison with Meep in accuracy, time and memory on the same scenes.
+
+# Python
+
+- The first run of a session compiles for about 6 s longer than in Julia, because loading PythonCall.jl invalidates part of the stored code. An
+  extension of the package for PythonCall.jl with a precompilation workload of its own would store the code in the state that Python needs.
 
 # Absorbing layers on meshes
 

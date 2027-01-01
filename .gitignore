@@ -11,6 +11,14 @@
 /examples/Manifest.toml
 deps/deps.jl
 
+# Python
+__pycache__/
+.pytest_cache/
+*.egg-info/
+/python/build/
+/python/dist/
+/python/examples/*.png
+
 # Generated example / study outputs (regenerable)
 /examples/outputs/
 /PaperData/

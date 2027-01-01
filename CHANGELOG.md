@@ -30,6 +30,8 @@ v0.3.0, which remains available at its tag. The correspondence of the names is g
 - **Runs on several processes** use MPI, for Yee grids and meshes. The results have been tested with 2 and 4 processes, whereas the speed on several
   cards has not been measured.
 - **Performance reports:** `step_work` estimates the work of a step, and `roofline_report` measures its speed.
+- **A Python package**, `magnetophotonic`, describes and runs the same models from Python and returns NumPy arrays. At present it covers the three
+  solvers on the processor, without magnets, restart files, automatic meshes and inverse design.
 - **A public protocol** allows users to define terms, monitors and magnetic energies. `test/public_api.jl` contains the list of public names, which
   remain valid throughout version 1.
 - The package now has a documentation site, 23 examples that share one environment, and scripts that determine the accuracy of each solver

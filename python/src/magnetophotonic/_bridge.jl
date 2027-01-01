@@ -1,0 +1,188 @@
+# The Julia side of the Python package: it turns plain Python values into Julia ones, calls MagnetoPhotonic, and turns results into NumPy arrays.
+# `_julia.py` includes this file once per session and is its only user.
+module MagnetoPhotonicBridge
+
+using MagnetoPhotonic, PythonCall
+import Logging
+const MP = MagnetoPhotonic
+
+# ---------------------------------------------------------------------------------------
+# From Python to Julia. `_julia.encode` has reduced every value to one of the types below.
+
+"The Julia value of an encoded Python value: str → Symbol, tuple → Tuple, list → Vector, dict → NamedTuple, array → Array."
+function from_python(x)
+    x isa Py || return x
+    kind = pyconvert(String, pytype(x).__name__)
+    kind == "NoneType" && return nothing
+    kind == "str" && return Symbol(pyconvert(String, x))
+    kind == "tuple" && return Tuple(from_python(v) for v in x)
+    kind == "list" && return [from_python(v) for v in x]
+    kind == "dict" && return NamedTuple(Symbol(pyconvert(String, k)) => from_python(x[k]) for k in x)
+    kind == "ndarray" && return pyconvert(Array, x)
+    kind == "Text" && return pyconvert(String, x.value)
+    kind == "Rows" && return rows(pyconvert(Array, x.array))
+    return pyconvert(Any, x)                     # numbers, and Julia values that Python holds
+end
+
+"The rows of a matrix as a vector of tuples, for points and for the vertices of elements."
+rows(a::AbstractMatrix) = rows(a, Val(size(a, 2)))
+rows(a, ::Val{N}) where {N} = [ntuple(j -> a[i, j], Val(N)) for i in axes(a, 1)]
+
+# ---------------------------------------------------------------------------------------
+# From Julia to Python.
+
+const RECORD = Ref{Py}()          # the Python function that builds a `Record` from names and values
+
+use_record(f) = (RECORD[] = f; nothing)
+
+to_python(x) = Py(x)
+to_python(x::Symbol) = Py(String(x))
+to_python(x::Tuple) = pytuple(map(to_python, x))
+to_python(x::NamedTuple) = RECORD[](pylist([String(k) for k in keys(x)]), pylist([to_python(v) for v in values(x)]))
+
+"An array of numbers becomes a NumPy array, points become its rows, and everything else a list."
+function to_python(x::AbstractArray)
+    T = eltype(x)
+    T <: Number && return Py(Array(x)).to_numpy()
+    T <: Tuple{Real,Vararg{Real}} && ndims(x) == 1 && !isempty(x) && return to_python(permutedims(stack(x)))
+    return pylist([to_python(v) for v in x])
+end
+
+# ---------------------------------------------------------------------------------------
+# Calls. Warnings of the package are collected, and Python issues them as its own.
+
+struct WarningCollector{L<:Logging.AbstractLogger} <: Logging.AbstractLogger
+    found::Vector{String}
+    others::L
+end
+Logging.min_enabled_level(l::WarningCollector) = min(Logging.Warn, Logging.min_enabled_level(l.others))
+Logging.shouldlog(l::WarningCollector, level, source, group, id) =
+    is_ours(source) && level >= Logging.Warn || Logging.shouldlog(l.others, level, source, group, id)
+Logging.catch_exceptions(l::WarningCollector) = Logging.catch_exceptions(l.others)
+function Logging.handle_message(l::WarningCollector, level, message, source, group, id, file, line; kwargs...)
+    is_ours(source) && level >= Logging.Warn && return (push!(l.found, string(message)); nothing)
+    Logging.shouldlog(l.others, level, source, group, id) &&
+        Logging.handle_message(l.others, level, message, source, group, id, file, line; kwargs...)
+    return nothing
+end
+is_ours(source) = source isa Module && Base.moduleroot(source) === MP
+
+"Run `f`. Return its value and the warnings of the package."
+function collecting(f)
+    found = String[]
+    value = Logging.with_logger(f, WarningCollector(found, Logging.current_logger()))
+    return value, found
+end
+
+"The value and the warnings of the function or constructor `request.name`, called with the arguments that Python prepared."
+function invoke(request; more...)
+    f = getproperty(MP, Symbol(pyconvert(String, request.name)))
+    args, kwargs = from_python(request.args), from_python(request.kwargs)
+    return collecting(() -> f(args...; kwargs..., more...))
+end
+
+"An object that stays in Julia, and the warnings."
+function construct(request)
+    value, found = invoke(request)
+    return pytuple((pyjl(value), pylist(found)))
+end
+
+"A result as numbers, arrays and records, and the warnings."
+function evaluate(request)
+    value, found = invoke(request)
+    return pytuple((to_python(value), pylist(found)))
+end
+
+"A workspace, the printed summary and the warnings. The summary is returned as text, so that it appears wherever Python prints."
+function discretize(request, verbose::Bool)
+    run() = invoke(request; verbose, backend = MP.KernelAbstractions.CPU())
+    text, (ws, found) = verbose ? with_printed_text(run) : ("", run())
+    return pytuple((pyjl(ws), text, pylist(found)))
+end
+
+"What `f` prints, and its value."
+function with_printed_text(f)
+    path, io = mktemp()
+    try
+        value = redirect_stdout(f, io)
+        close(io)
+        return read(path, String), value
+    finally
+        isopen(io) && close(io)
+        rm(path; force = true)
+    end
+end
+
+# ---------------------------------------------------------------------------------------
+# Running a workspace.
+
+units(ws) = ws.units
+units(ws::MP.HybridWorkspace) = ws.yee.units
+
+seconds(ws, t) = MP.si(units(ws), t, MP.Time())
+
+"Steps taken, time and time step (s)."
+clock(ws) = (ws.n, seconds(ws, ws.t), seconds(ws, MP.time_step(ws)))
+
+"The number of steps that `solve!` takes to reach `tstop` (s)."
+steps_until(ws, tstop) = max(0, ceil(Int, (MP.internal(units(ws), tstop, MP.Time()) - ws.t) / MP.time_step(ws) - 1e-9))
+
+"""
+Take up to `count` steps, of which the last one ends the run. Stop early once `limit` seconds have passed: Python then handles Ctrl-C and calls
+again. `done` steps of the run are behind it, which determines when the fields are checked, as in `solve!`. Returns the number of steps taken.
+"""
+function advance!(ws, count, done, limit)
+    stop = time_ns() + round(UInt64, 1e9 * limit)
+    for s in 1:count
+        MP.step!(ws)
+        ((done + s) % 1024 == 0 || s == count) && MP.check_finite(ws)
+        time_ns() > stop && return s
+    end
+    return count
+end
+
+function advance(ws, count::Int, done::Int, limit::Float64)
+    taken, found = collecting(() -> advance!(ws, count, done, limit))
+    return pytuple((taken, pylist(found)))
+end
+
+results(ws) = to_python(map(from_zero, MP.results(ws)))
+fields(ws) = to_python(MP.fields(ws))
+guided_modes(ws, port, wavelength, direction) =
+    to_python(MP.guided_modes(ws, port; wavelength, direction = something(direction, port.direction)))
+
+"The result of a `FieldTrace` with the index of its element counted from zero, as in Python."
+from_zero(r::NamedTuple) = haskey(r, :element) ? merge(r, (; element = r.element - 1)) : r
+
+"A stored array of an object, such as the fraction of a `DesignRegion`."
+field(x, name) = to_python(getproperty(x, Symbol(name)))
+
+"The changes of an adaptive mesh: step, time (s) and the numbers of elements before and after."
+function refinement_history(ws)
+    hasproperty(ws, :refinement) && ws.refinement !== nothing || throw(ArgumentError("the mesh of this workspace does not change"))
+    h = ws.refinement.history
+    names = fieldnames(eltype(h))
+    return to_python(NamedTuple{names}(map(f -> [getfield(r, f) for r in h], names)))
+end
+
+"The versions of Julia and of the package, and the number of threads."
+versions() = (string(VERSION), string(pkgversion(MP)), Threads.nthreads())
+
+# ---------------------------------------------------------------------------------------
+# Errors.
+
+"The kind of an error and its message without the Julia stack trace."
+function explain(e)
+    e isa Union{CapturedException,LoadError} && return explain(e isa LoadError ? e.error : e.ex)
+    e isa TaskFailedException && return explain(e.task.exception)
+    e isa CompositeException && return explain(first(e.exceptions))
+    e isa InterruptException && return ("interrupt", "")
+    e isa Union{ArgumentError,DimensionMismatch} && return ("value", e.msg)
+    e isa OutOfMemoryError && return ("memory", "not enough memory")
+    text = sprint(showerror, e)
+    e isa MethodError && return ("type", replace(first(split(text, '\n')), "MethodError: " => ""))
+    e isa ErrorException && return ("run", e.msg)
+    return ("run", text)
+end
+
+end
