@@ -21,6 +21,7 @@ function from_python(x)
     kind == "ndarray" && return pyconvert(Array, x)
     kind == "Text" && return pyconvert(String, x.value)
     kind == "Rows" && return rows(pyconvert(Array, x.array))
+    kind == "Table" && return Dict(from_python(k) => from_python(v) for (k, v) in x.items)
     return pyconvert(Any, x)                     # numbers, and Julia values that Python holds
 end
 
@@ -36,8 +37,10 @@ const RECORD = Ref{Py}()          # the Python function that builds a `Record` f
 use_record(f) = (RECORD[] = f; nothing)
 
 to_python(x) = Py(x)
+to_python(x::Type{<:Number}) = Py(lowercase(string(x)))
 to_python(x::Symbol) = Py(String(x))
 to_python(x::Tuple) = pytuple(map(to_python, x))
+to_python(x::AbstractDict) = pydict(String(k) => to_python(v) for (k, v) in x)
 to_python(x::NamedTuple) = RECORD[](pylist([String(k) for k in keys(x)]), pylist([to_python(v) for v in values(x)]))
 
 "An array of numbers becomes a NumPy array, points become its rows, and everything else a list."
@@ -81,8 +84,8 @@ function invoke(request; more...)
     return collecting(() -> f(args...; kwargs..., more...))
 end
 
-"An object that stays in Julia, and the warnings."
-function construct(request)
+"A result that stays in Julia, and the warnings."
+function hold(request)
     value, found = invoke(request)
     return pytuple((pyjl(value), pylist(found)))
 end
@@ -93,9 +96,15 @@ function evaluate(request)
     return pytuple((to_python(value), pylist(found)))
 end
 
+"Like `evaluate`, for a function with the keyword `backend`."
+function compute(request, name::String)
+    value, found = invoke(request; backend = backend(name))
+    return pytuple((to_python(value), pylist(found)))
+end
+
 "A workspace, the printed summary and the warnings. The summary is returned as text, so that it appears wherever Python prints."
-function discretize(request, verbose::Bool)
-    run() = invoke(request; verbose, backend = MP.KernelAbstractions.CPU())
+function workspace(request, verbose::Bool, name::String)
+    run() = invoke(request; verbose, backend = backend(name))
     text, (ws, found) = verbose ? with_printed_text(run) : ("", run())
     return pytuple((pyjl(ws), text, pylist(found)))
 end
@@ -112,6 +121,48 @@ function with_printed_text(f)
         rm(path; force = true)
     end
 end
+
+# ---------------------------------------------------------------------------------------
+# Optional packages, which activate extensions of MagnetoPhotonic.
+
+const LOADED = Dict{String,Module}()
+
+is_loaded(name::String) = haskey(LOADED, name)
+
+"The identity of a package in the active environment, or nothing. Other environments could hold versions that do not fit."
+function identity_of(name::String)
+    uuid = get(get(Base.parsed_toml(Base.active_project()), "deps", Dict()), name, nothing)
+    return uuid === nothing ? nothing : Base.PkgId(Base.UUID(uuid), name)
+end
+is_available(name::String) = identity_of(name) !== nothing
+
+"Load a package of the active environment, and return whether this was possible."
+function load(name::String)
+    is_loaded(name) && return true
+    is_available(name) || return false
+    LOADED[name] = Base.require(identity_of(name))
+    return true
+end
+
+function backend(name::String)
+    name == "cpu" && return MP.KernelAbstractions.CPU()
+    CUDA = LOADED["CUDA"]
+    CUDA.functional() || throw(ArgumentError("CUDA finds no NVIDIA card that it can use. In Julia, `using CUDA; CUDA.functional(true)` gives the reason."))
+    return CUDA.CUDABackend()
+end
+
+# ---------------------------------------------------------------------------------------
+# Objects that stay in Julia.
+
+"The name of the type of an object, without parameters."
+kind(x) = String(nameof(typeof(x)))
+describe(x) = string(x)
+
+"A stored array of an object, such as the fraction of a `DesignRegion` or the points of a mesh."
+field(x, name) = to_python(getproperty(x, Symbol(name)))
+
+"The name of the medium of each element of a mesh, where it is known."
+element_media(mesh) = mesh.tags === nothing ? to_python(nothing) : pylist([mesh.tags.names[r] for r in mesh.tags.regions])
 
 # ---------------------------------------------------------------------------------------
 # Running a workspace.
@@ -154,9 +205,6 @@ guided_modes(ws, port, wavelength, direction) =
 "The result of a `FieldTrace` with the index of its element counted from zero, as in Python."
 from_zero(r::NamedTuple) = haskey(r, :element) ? merge(r, (; element = r.element - 1)) : r
 
-"A stored array of an object, such as the fraction of a `DesignRegion`."
-field(x, name) = to_python(getproperty(x, Symbol(name)))
-
 "The changes of an adaptive mesh: step, time (s) and the numbers of elements before and after."
 function refinement_history(ws)
     hasproperty(ws, :refinement) && ws.refinement !== nothing || throw(ArgumentError("the mesh of this workspace does not change"))
@@ -164,6 +212,17 @@ function refinement_history(ws)
     names = fieldnames(eltype(h))
     return to_python(NamedTuple{names}(map(f -> [getfield(r, f) for r in h], names)))
 end
+
+"The values of a `RooflineReport` and its text."
+function roofline_report(request)
+    r, found = invoke(request)
+    values = map(n -> (v = getfield(r, n); v isa Union{Number,String,Symbol,Nothing} ? v : string(v)), fieldnames(typeof(r)))
+    return pytuple((to_python(NamedTuple{fieldnames(typeof(r))}(values)), string(r), pylist(found)))
+end
+
+stream_bandwidth(request, name::String) =
+    to_python(MP.stream_bandwidth(backend(name), request_type(request); from_python(request.kwargs)...))
+request_type(request) = pyconvert(String, request.args[0]) == "float32" ? Float32 : Float64
 
 "The versions of Julia and of the package, and the number of threads."
 versions() = (string(VERSION), string(pkgversion(MP)), Threads.nthreads())

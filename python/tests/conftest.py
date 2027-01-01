@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 import magnetophotonic as mp
-from magnetophotonic._julia import bridge
+from magnetophotonic._julia import bridge, require
 
 REFERENCE = """
 module Reference
@@ -32,6 +32,23 @@ result(ws) = map(r -> haskey(r, :element) ? merge(r, (; element = r.element - 1)
 triangles(points, t) = TriangleMesh([Tuple(p) for p in eachrow(Array(points))], [Tuple(v .+ 1) for v in eachrow(Array(t))])
 tetrahedra(points, t) = TetrahedronMesh([Tuple(p) for p in eachrow(Array(points))], [Tuple(v .+ 1) for v in eachrow(Array(t))])
 
+card() = parentmodule(@__MODULE__).MagnetoPhotonicBridge.backend("cuda")
+
+"The film of a magnet that switches, used by several tests."
+const gdfeco = Medium("GdFeCo"; eps_inf = 1.0, poles = (Drude(omega_p = 1e16, gamma = 2e15, omega_c = 1.5e14),))
+function film(terms, monitors = (;); amplitude = 1e9)
+    scene = Scene1D(s -> add!(s, Slab(gdfeco; from = 1.19e-6, to = 1.21e-6)); length = 2.4e-6)
+    source = PlaneWavePulse(; wavelength = 800e-9, duration = 12e-15, position = 0.5e-6, amplitude, delay = 24e-15)
+    return MaxwellModel(scene; terms = (LinearMaxwell(), DispersivePoles(), terms...), sources = (source,),
+                        boundaries = (MurBoundary(),), monitors)
+end
+
+"The model `disk` of this file."
+disk(radius = 0.22e-6) = MaxwellModel(
+    add!(Scene(size = (1e-6, 1e-6)), Sphere(glass; center = (0.5e-6, 0.5e-6), radius));
+    terms = (LinearMaxwell(),), monitors = (; e = EnergyLedger(every = 5)),
+    sources = (PointDipole(position = (0.5e-6, 0.85e-6), polarization = :x, wavelength = 600e-9, duration = 3e-15, moment = 1e-20),))
+
 keywords(name) = unique(reduce(vcat, Base.kwarg_decl.(methods(getproperty(MP, Symbol(name))))))
 end
 """
@@ -47,14 +64,30 @@ def reference():
     return lambda code: Main.Reference.seval(code)
 
 
-@pytest.fixture(scope="session")
-def metal():
-    return mp.Medium("metal", eps_inf=2.0, poles=[mp.Drude(omega_p=1.2e16, gamma=1e14)])
+def _optional(name):
+    """A fixture for tests that require an optional Julia package, which are skipped without it."""
+
+    @pytest.fixture(scope="session", name=name)
+    def fixture(reference):
+        try:
+            require(name)
+        except ImportError as error:
+            pytest.skip(str(error))
+
+    return fixture
+
+
+hdf5, gmsh = _optional("hdf5"), _optional("gmsh")
 
 
 @pytest.fixture(scope="session")
-def glass():
-    return mp.Medium("glass", eps_inf=2.25)
+def cuda(reference):
+    """Julia code finds the backend of the card under the name `card()`."""
+    try:
+        require("cuda")
+        bridge().backend("cuda")
+    except Exception as error:  # the package or the card is missing
+        pytest.skip(str(error))
 
 
 def assert_same(ours, theirs, path="result"):
@@ -93,6 +126,26 @@ def compare(reference, ws, tstop, script, *given):
     assert_same(ours, reference("result")(theirs))
     assert_same(ws.fields(), reference("fields")(theirs), "fields")
     return ours
+
+
+def gdfeco():
+    return mp.Medium("GdFeCo", eps_inf=1.0, poles=[mp.Drude(omega_p=1e16, gamma=2e15, omega_c=1.5e14)])
+
+
+def film(terms, monitors=None, amplitude=1e9):
+    """The model `film` of the Julia module."""
+    source = mp.PlaneWavePulse(wavelength=800e-9, duration=12e-15, position=0.5e-6, amplitude=amplitude, delay=24e-15)
+    return mp.MaxwellModel(mp.Scene1D([mp.Slab(gdfeco(), start=1.19e-6, stop=1.21e-6)], length=2.4e-6),
+                           terms=[mp.LinearMaxwell(), mp.DispersivePoles(), *terms], sources=[source],
+                           boundaries=[mp.MurBoundary()], monitors=monitors)
+
+
+def disk(radius=0.22e-6):
+    """A glass disk in a square, and the same model in Julia with the name `disk(radius)`."""
+    scene = mp.Scene([mp.Sphere(mp.Medium("glass", eps_inf=2.25), center=(0.5e-6, 0.5e-6), radius=radius)],
+                     size=(1e-6, 1e-6))
+    return mp.MaxwellModel(scene, terms=[mp.LinearMaxwell()], monitors={"e": mp.EnergyLedger(every=5)}, sources=[
+        mp.PointDipole(position=(0.5e-6, 0.85e-6), polarization="x", wavelength=600e-9, duration=3e-15, moment=1e-20)])
 
 
 def square_mesh(size, n):

@@ -51,6 +51,19 @@ def test_clone_and_release_have_their_own_environments(depot, monkeypatch):
     assert env._folder() != clone
 
 
+def test_optional_packages(depot, monkeypatch):
+    calls = []
+    monkeypatch.setattr(env, "locate", lambda: ("julia", str(depot)))
+    monkeypatch.setattr(env, "_julia", lambda *given: calls.append(given) or len(calls) < 2)
+    env.add(["CUDA", "HDF5"])
+    assert calls == [("julia", str(depot), env.ADD, "CUDA", "HDF5")]
+    with pytest.raises(RuntimeError, match="could not install Gmsh"):
+        env.add(["Gmsh"])
+    monkeypatch.setenv("PYTHON_JULIACALL_PROJECT", "folder")
+    with pytest.raises(RuntimeError, match="environment of your own"):
+        env.add(["Gmsh"])
+
+
 def test_failed_installation(depot, monkeypatch):
     from juliapkg import find_julia
 

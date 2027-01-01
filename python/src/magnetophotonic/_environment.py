@@ -25,6 +25,16 @@ Pkg.add(PackageSpec(name = "PythonCall", uuid = "6099a3de-0909-46bc-b1f4-468b9a2
 isempty(revision) ? Pkg.develop(path = source) : Pkg.add(url = source, rev = revision)
 """
 
+# Loading a package once completes its installation, such as the download of the libraries of CUDA.
+ADD = """
+using Pkg
+Pkg.add(ARGS)
+for name in ARGS
+    @eval using $(Symbol(name))
+end
+using MagnetoPhotonic
+"""
+
 
 def locate():
     """The Julia program and the environment. Two environment variables of `juliacall` take precedence."""
@@ -55,13 +65,32 @@ def prepare():
               file=sys.stderr, flush=True)
         program, _ = find_julia(Compat.parse(JULIA), prefix=STATE["install"], install=True)
         source, revision = (str(checkout()), "") if checkout() else SOURCE
-        command = [program, "--startup-file=no", f"--project={folder}", "-e", PREPARE, source, revision, version("juliacall")]
-        settings = {**os.environ, "JULIA_CONDAPKG_BACKEND": "Null", "JULIA_PYTHONCALL_EXE": sys.executable}
-        if subprocess.run(command, env=settings).returncode != 0:
+        if not _julia(program, folder, PREPARE, source, revision, version("juliacall")):
             raise RuntimeError("Julia could not install MagnetoPhotonic.jl. The command `python -m magnetophotonic` "
                                "repeats the installation and prints the reason.")
         (folder / "julia.txt").write_text(str(program), encoding="utf-8")
     return str(program)
+
+
+def add(packages):
+    """Install optional Julia packages, such as CUDA, into the environment."""
+    if os.environ.get("PYTHON_JULIACALL_PROJECT"):
+        raise RuntimeError("PYTHON_JULIACALL_PROJECT selects an environment of your own. "
+                           f"Add {', '.join(packages)} to it in Julia, with `Pkg.add`.")
+    from filelock import FileLock
+
+    program, folder = locate()
+    with FileLock(Path(folder) / "prepare.lock"):
+        installed = _julia(program, folder, ADD, *packages)
+    if not installed:
+        raise RuntimeError(f"Julia could not install {', '.join(packages)}. The reason is printed above.")
+
+
+def _julia(program, folder, code, *arguments):
+    """Run Julia code in a process of its own, and return whether it succeeded."""
+    settings = {**os.environ, "JULIA_CONDAPKG_BACKEND": "Null", "JULIA_PYTHONCALL_EXE": sys.executable}
+    command = [program, "--startup-file=no", f"--project={folder}", "-e", code, *arguments]
+    return subprocess.run(command, env=settings).returncode == 0
 
 
 def forget():

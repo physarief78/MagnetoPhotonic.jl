@@ -4,9 +4,8 @@ Features take priority over speed. Each idea for higher speed is tried at most t
 
 # Before the release of 1.0
 
-- The Python package in `python/`. The release waits for it. Media, shapes, sources, boundaries, monitors and the three solvers are available on the
-  processor. Magnets, graphics cards, restart files and automatic meshes follow, then Python functions as input with `design_gradient`, and finally
-  notebooks and tests on GitHub for Linux and Windows.
+- The Python package in `python/`. The release waits for it. Everything except functions as input is available. These functions and
+  `design_gradient` follow next, and then notebooks and tests on GitHub for Linux and Windows.
 - The revision `v1-dev` in `python/src/magnetophotonic/_environment.py` and in the guide has to be replaced by the tag of each release.
 
 # After the release: other graphics cards and larger machines
@@ -25,6 +24,9 @@ These items were planned for version 1.0. They were moved behind it because they
 
 - The first run of a session compiles for about 6 s longer than in Julia, because loading PythonCall.jl invalidates part of the stored code. An
   extension of the package for PythonCall.jl with a precompilation workload of its own would store the code in the state that Python needs.
+- Runs on several processes start from a Julia script. From Python, MPI.jl would be a further optional package, `mpiexec` would
+  start one Python process for each rank, and scripts that also use mpi4py would need the same MPI library for both.
+- `state.evolve` cannot be interrupted, because it is a single call of Julia.
 
 # Absorbing layers on meshes
 

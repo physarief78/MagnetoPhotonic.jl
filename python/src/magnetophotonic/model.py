@@ -52,8 +52,10 @@ class VoigtGyrotropy(JuliaObject):
 
     Parameters
     ----------
-    magnetization : sequence of 3 floats
-        Uniform magnetization in units of the one to which `omega_c` refers. In 2D, it has to point along z.
+    magnetization : three floats, MagneticState or SpinState, optional
+        A uniform magnetization or the state of a magnet, which remain fixed, in units of the one to which `omega_c`
+        refers. In 2D, it has to point along z. By default, the magnetization is that of the `FourTemperatureLLB` or
+        `DynamicLLG` in the same model, and follows its changes.
     """
 
     def __init__(self, *, magnetization=None):

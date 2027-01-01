@@ -10,7 +10,8 @@ import numpy as np
 
 from ._julia import JuliaObject, Rows, ball, corners, numbers, point
 
-__all__ = ["EnergyLedger", "FieldSpectrum", "FieldTrace", "FluxSpectrum", "NearToFarMonitor", "SParameterMonitor"]
+__all__ = ["EnergyLedger", "FieldSpectrum", "FieldTrace", "FluxSpectrum", "MagnetSnapshot", "MagnetTrace",
+           "NearToFarMonitor", "SParameterMonitor"]
 
 
 class FluxSpectrum(JuliaObject):
@@ -152,3 +153,40 @@ def _orders(value):
         return None
     array = np.atleast_1d(np.asarray(value))
     return Rows(array) if array.ndim == 2 else array
+
+
+class MagnetTrace(JuliaObject):
+    """The history of the magnet of a model, as means over its volume or for one cell.
+
+    Results for a `FourTemperatureLLB`: the time `t` (s), the temperatures `Te`, `Tl`, `Ts_TM` and `Ts_RE` (K), the
+    components `m_TM` and `m_RE` along the easy axis, and the heat `absorbed` from the light and `lost` to the
+    substrate (J/m³). Results for a `DynamicLLG`: `t`, the components `mx`, `my` and `mz`, and the energy `lost` to the
+    damping (J/m³).
+
+    Parameters
+    ----------
+    position : sequence of floats, optional
+        A point in the cell to be recorded (m), by default the whole magnet.
+    every : int, optional
+        Number of steps between two records (default 8).
+    """
+
+    def __init__(self, *, position=None, every=None):
+        self._create(position=point(position, "position"), every=every)
+
+
+class MagnetSnapshot(JuliaObject):
+    """The state of the magnet at the end of a run, or at a later time without light.
+
+    The results are those of `MagneticState.fields` or `SpinState.fields`. The run itself is not affected.
+
+    Parameters
+    ----------
+    after : float, optional
+        Time after the end of the run, during which the magnet continues without light (s, default 0).
+    step : float, optional
+        Largest step during this time (s, default 1e-15).
+    """
+
+    def __init__(self, *, after=None, step=None):
+        self._create(after=after, step=step)

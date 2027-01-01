@@ -4,10 +4,11 @@ from numbers import Real
 
 import numpy as np
 
-from ._julia import JuliaObject, corners, rows
+from ._julia import JuliaObject, corners
+from .meshes import GmshMesher
 
 __all__ = ["ADER_LTS", "AnisotropicSubpixel", "HybridFDTD_DGTD", "NodalDGTD", "RefinementPolicy", "RungeKutta",
-           "SheetFilmGSTC", "TetrahedronMesh", "TriangleMesh", "VolumeAverage", "VolumetricFilm", "YeeFDTD"]
+           "SheetFilmGSTC", "VolumeAverage", "VolumetricFilm", "YeeFDTD"]
 
 
 class YeeFDTD(JuliaObject):
@@ -25,6 +26,8 @@ class YeeFDTD(JuliaObject):
     whole_cell_metals : bool, optional
         Whether curved or slanted metal surfaces follow the cells, which avoids mixed cells (default False).
     """
+
+    _uses_gmsh = False
 
     def __init__(self, *, dx, courant=None, subpixel=None, whole_cell_metals=None):
         self._create(dx=_spacings(dx), courant=courant, subpixel=subpixel, whole_cell_metals=whole_cell_metals)
@@ -53,7 +56,8 @@ class NodalDGTD(JuliaObject):
 
     Parameters
     ----------
-    mesh : TriangleMesh or TetrahedronMesh
+    mesh : TriangleMesh, TetrahedronMesh or GmshMesher, optional
+        By default, Gmsh generates a mesh with the settings `GmshMesher()`.
     degree : int, optional
         Degree of the polynomials in each element (default 4).
     courant : float, optional
@@ -68,7 +72,8 @@ class NodalDGTD(JuliaObject):
         Adapts the mesh to the fields during the run.
     """
 
-    def __init__(self, *, mesh, degree=None, courant=None, boundary=None, film=None, stepper=None, refinement=None):
+    def __init__(self, *, mesh=None, degree=None, courant=None, boundary=None, film=None, stepper=None, refinement=None):
+        self._uses_gmsh = mesh is None or isinstance(mesh, GmshMesher)
         self._create(mesh=mesh, degree=degree, courant=courant, boundary=boundary, film=film, stepper=stepper,
                      refinement=refinement)
 
@@ -79,64 +84,18 @@ class HybridFDTD_DGTD(JuliaObject):
     Parameters
     ----------
     yee : YeeFDTD
-    dg : NodalDGTD
-        Its mesh fills the box, in coordinates of the scene or relative to the first corner of the box.
+    dg : NodalDGTD, optional
+        A mesh given as arrays fills the box, in coordinates of the scene or relative to the first corner of the box.
+        By default, Gmsh generates it.
     box : pair of corners
         `((x0, ...), (x1, ...))` (m), moved to the nearest nodes of the grid.
     padding : int, optional
         Width of the coupling zone inside the box in cells of the grid (at least 2, default 3).
     """
 
-    def __init__(self, *, yee, dg, box, padding=None):
+    def __init__(self, *, yee, dg=None, box, padding=None):
+        self._uses_gmsh = dg is None or dg._uses_gmsh
         self._create(yee=yee, dg=dg, box=corners(box), padding=padding)
-
-
-class _Mesh(JuliaObject):
-    _corners = 0
-
-    def __init__(self, points, elements):
-        points = rows(points, "points", (self._corners - 1,))
-        elements = rows(elements, "the list of elements", (self._corners,))
-        index = elements.array
-        if index.dtype.kind not in "iu":
-            raise TypeError("the vertices of elements are given by integers")
-        if index.size and (index.min() < 0 or index.max() >= len(points.array)):
-            raise ValueError(f"an element refers to a point outside 0 to {len(points.array) - 1}")
-        elements.array = index.astype(np.int64) + 1  # Julia counts from one
-        self._create(points, elements)
-        self._given = ((points.array, index), {})
-
-
-class TriangleMesh(_Mesh):
-    """A mesh of triangles for `NodalDGTD` in 2D.
-
-    No triangle may contain two media. Edges between points on the circle of a 2D `Sphere` are bent onto it.
-
-    Parameters
-    ----------
-    points : array of the shape (n, 2)
-        Coordinates of the vertices (m).
-    triangles : integer array of the shape (m, 3)
-        Vertices of each triangle, as indices that count from 0, in either orientation.
-    """
-
-    _corners = 3
-
-
-class TetrahedronMesh(_Mesh):
-    """A mesh of tetrahedra for `NodalDGTD` in 3D.
-
-    No tetrahedron may contain two media. Faces on a sphere or on the side of a cylinder are bent onto it.
-
-    Parameters
-    ----------
-    points : array of the shape (n, 3)
-        Coordinates of the vertices (m).
-    tetrahedra : integer array of the shape (m, 4)
-        Vertices of each tetrahedron, as indices that count from 0, in either orientation.
-    """
-
-    _corners = 4
 
 
 class SheetFilmGSTC(JuliaObject):

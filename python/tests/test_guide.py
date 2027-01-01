@@ -21,6 +21,30 @@ def test_first_simulation(path, capsys):
     assert "YeeFDTD 1D" in capsys.readouterr().out
 
 
+def test_all_code_of_the_guide(tmp_path, monkeypatch, capsys, gmsh, hdf5):
+    """The examples run in their order, each with the names that the previous ones have defined."""
+    from magnetophotonic._julia import bridge, require
+
+    monkeypatch.chdir(tmp_path)
+    text = (ROOT / "docs/src/python.md").read_text(encoding="utf-8")
+    blocks = re.findall(r"```python\n(.*?)```", text, re.S)
+    assert len(blocks) == 7
+    names = {}
+    for block in blocks:
+        if 'backend="cuda"' in block:
+            try:
+                require("cuda")
+                bridge().backend("cuda")
+            except Exception:                   # without a card
+                continue
+        exec(block, names)
+        if "generate_mesh" in block:
+            names |= {"points": names["mesh"].points, "triangles": names["mesh"].elements}
+    assert names["dark"].m_TM[0] > 0 > names["dark"].m_TM[-1]       # the film of the guide switches
+    assert names["r"].magnet.t[-1] > 79e-15 and (tmp_path / "disk.msh").exists()
+    capsys.readouterr()
+
+
 def test_versions_agree():
     """Both packages are released together and carry the same version."""
     julia = re.search(r'^version = "(.*)"', (ROOT / "Project.toml").read_text(encoding="utf-8"), re.M).group(1)

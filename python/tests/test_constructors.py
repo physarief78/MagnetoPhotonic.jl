@@ -7,11 +7,9 @@ import pytest
 
 import magnetophotonic as mp
 
-METAL = dict(eps_inf=2.0, poles=[mp.Drude(omega_p=1.2e16, gamma=1e14)])
-
 
 def metal():
-    return mp.Medium("metal", **METAL)
+    return mp.Medium("metal", eps_inf=2.0, poles=[mp.Drude(omega_p=1.2e16, gamma=1e14)])
 
 
 def glass():
@@ -74,7 +72,63 @@ PAIRS = {
     "DispersivePoles": [(lambda: mp.DispersivePoles(damping_scale="heat"), "DispersivePoles(damping_scale = :heat)")],
     "VoigtGyrotropy": [(lambda: mp.VoigtGyrotropy(magnetization=(0, 0, 1)),
                         "VoigtGyrotropy(magnetization = (0, 0, 1))"),
+                       (lambda: mp.VoigtGyrotropy(magnetization=mp.MagneticState()),
+                        "VoigtGyrotropy(magnetization = MagneticState())"),
                        (lambda: mp.VoigtGyrotropy(), "VoigtGyrotropy()")],
+    "Ferrimagnet": [
+        (lambda: mp.Ferrimagnet(), "Ferrimagnet()"),
+        (lambda: mp.Ferrimagnet(curie_temperature=550, ambient_temperature=290, electron_heat=310, lattice_heat=2e6,
+                                spin_heat=(4e4, 1e4), electron_lattice=5e17, demagnetization_time=[1e-13, 4e-13],
+                                recovery_time=np.array([2e-12, 3e-12]), cooling_time=4e-11, saturation=(1e6, 5e5),
+                                moment=(2, 7), spin=(1, 3.5), damping=(0.1, 0.2), exchange=(3e-21, 1e-21, -4e-21),
+                                anisotropy=(1e4, 2e4), optical_weight=(1, 0.2), switching=False),
+         "Ferrimagnet(curie_temperature = 550, ambient_temperature = 290, electron_heat = 310, lattice_heat = 2e6, spin_heat = (4e4, 1e4), electron_lattice = 5e17, demagnetization_time = (1e-13, 4e-13), recovery_time = (2e-12, 3e-12), cooling_time = 4e-11, saturation = (1e6, 5e5), moment = (2, 7), spin = (1, 3.5), damping = (0.1, 0.2), exchange = (3e-21, 1e-21, -4e-21), anisotropy = (1e4, 2e4), optical_weight = (1, 0.2), switching = false)"),
+    ],
+    "FourTemperatureLLB": [
+        (lambda: mp.FourTemperatureLLB(metal(), easy_axis="z"), "FourTemperatureLLB(metal; easy_axis = :z)"),
+        (lambda: mp.FourTemperatureLLB(metal(), easy_axis="x", magnet=mp.Ferrimagnet(switching=False), cell=(1e-8, 2e-8, 3e-8),
+                                       every=4, step=2e-16, initial="down", noise=True, seed=7, smooth=True),
+         "FourTemperatureLLB(metal; easy_axis = :x, magnet = Ferrimagnet(switching = false), cell = (1e-8, 2e-8, 3e-8), every = 4, step = 2e-16, initial = :down, noise = true, seed = 7, smooth = true)"),
+        (lambda: mp.FourTemperatureLLB(metal(), easy_axis="x", initial=mp.MagneticState(cells=2)),
+         "FourTemperatureLLB(metal; easy_axis = :x, initial = MagneticState(cells = 2))"),
+    ],
+    "DynamicLLG": [
+        (lambda: mp.DynamicLLG(glass(), saturation=8e5, damping=0.01, cell=5e-9),
+         "DynamicLLG(glass; saturation = 8e5, damping = 0.01, cell = 5e-9)"),
+        (lambda: mp.DynamicLLG(glass(), saturation=8e5, damping=0.01, cell=(5e-9, 1e-8, 1e-8), initial=(1, 0, 0.1),
+                               energies=[mp.Zeeman([0, 0, 0.1]), mp.Exchange(1.3e-11)], demagnetization=(0, 0, 1),
+                               temperature=300, gyromagnetic_ratio=1.8e11, seed=3),
+         "DynamicLLG(glass; saturation = 8e5, damping = 0.01, cell = (5e-9, 1e-8, 1e-8), initial = (1, 0, 0.1), energies = (Zeeman((0, 0, 0.1)), Exchange(1.3e-11)), demagnetization = (0, 0, 1), temperature = 300, gyromagnetic_ratio = 1.8e11, seed = 3)"),
+        (lambda: mp.DynamicLLG(glass(), saturation=8e5, damping=0.01, cell=5e-9, energies=mp.Zeeman((0, 0, 1)),
+                               initial=mp.SpinState(saturation=8e5, damping=0.01, cell=5e-9)),
+         "DynamicLLG(glass; saturation = 8e5, damping = 0.01, cell = 5e-9, energies = Zeeman((0, 0, 1)), initial = SpinState(saturation = 8e5, damping = 0.01, cell = 5e-9))"),
+    ],
+    "Zeeman": [(lambda: mp.Zeeman((0, 0.1, 0.2)), "Zeeman((0, 0.1, 0.2))")],
+    "UniaxialAnisotropy": [
+        (lambda: mp.UniaxialAnisotropy(1e4, axis="z"), "UniaxialAnisotropy(1e4; axis = :z)"),
+        (lambda: mp.UniaxialAnisotropy(-1e4, axis=[1, 1, 0]), "UniaxialAnisotropy(-1e4; axis = (1, 1, 0))"),
+    ],
+    "Exchange": [(lambda: mp.Exchange(1.3e-11), "Exchange(1.3e-11)")],
+    "InverseFaradayTorque": [(lambda: mp.InverseFaradayTorque(metal(), strength=2e-16, wavelength=8e-7),
+                              "InverseFaradayTorque(metal; strength = 2e-16, wavelength = 8e-7)")],
+    "MagneticState": [
+        (lambda: mp.MagneticState(), "MagneticState()"),
+        (lambda: mp.MagneticState(mp.Ferrimagnet(curie_temperature=500), cells=3, volume=1e-25, initial="demagnetized", seed=4),
+         "MagneticState(Ferrimagnet(curie_temperature = 500); cells = 3, volume = 1e-25, initial = :demagnetized, seed = 4)"),
+    ],
+    "SpinState": [
+        (lambda: mp.SpinState(saturation=8e5, damping=0.01, cell=5e-9, count=(2, 3, 1), periodic=(True, False, False),
+                              energies=mp.Exchange(1e-11), initial=(0, 1, 1), demagnetization=(0, 0, 1), temperature=10,
+                              gyromagnetic_ratio=1.8e11, seed=5),
+         "SpinState(saturation = 8e5, damping = 0.01, cell = 5e-9, count = (2, 3, 1), periodic = (true, false, false), energies = Exchange(1e-11), initial = (0, 1, 1), demagnetization = (0, 0, 1), temperature = 10, gyromagnetic_ratio = 1.8e11, seed = 5)"),
+    ],
+    "MagnetTrace": [(lambda: mp.MagnetTrace(position=(1e-6, 0), every=3), "MagnetTrace(position = (1e-6, 0), every = 3)")],
+    "MagnetSnapshot": [(lambda: mp.MagnetSnapshot(after=1e-12, step=2e-15), "MagnetSnapshot(after = 1e-12, step = 2e-15)")],
+    "GmshMesher": [
+        (lambda: mp.GmshMesher(), "GmshMesher()"),
+        (lambda: mp.GmshMesher(h_max=1e-7, h_min=1e-9, h_media={glass(): 5e-8}, curvature_grading=32, growth=0.2, refine_pml=False),
+         "GmshMesher(h_max = 1e-7, h_min = 1e-9, h_media = (glass => 5e-8,), curvature_grading = 32, growth = 0.2, refine_pml = false)"),
+    ],
     "PlaneWavePulse": [
         (lambda: mp.PlaneWavePulse(wavelength=8e-7, duration=5e-15, position=1e-6),
          "PlaneWavePulse(wavelength = 8e-7, duration = 5e-15, position = 1e-6)"),
@@ -174,10 +228,14 @@ PAIRS = {
                       "TriangleMesh([(0, 0), (1e-6, 0), (1e-6, 1e-6), (0, 1e-6)], [(1, 2, 3), (1, 3, 4)])")],
     "TetrahedronMesh": [(lambda: mp.TetrahedronMesh(*TETRAHEDRON),
                          "TetrahedronMesh([(0, 0, 0), (1e-6, 0, 0), (0, 1e-6, 0), (0, 0, 1e-6)], [(1, 2, 3, 4)])")],
-    "NodalDGTD": [(lambda: mp.NodalDGTD(mesh=mp.TriangleMesh(*TRIANGLES), degree=3, courant=0.8, boundary="absorbing",
+    "NodalDGTD": [(lambda: mp.NodalDGTD(), "NodalDGTD()"),
+                  (lambda: mp.NodalDGTD(mesh=mp.GmshMesher(h_max=1e-7), degree=2), "NodalDGTD(mesh = GmshMesher(h_max = 1e-7), degree = 2)"),
+                  (lambda: mp.NodalDGTD(mesh=mp.TriangleMesh(*TRIANGLES), degree=3, courant=0.8, boundary="absorbing",
                                         film=mp.VolumetricFilm(layers=2), stepper=mp.ADER_LTS(), refinement=mp.RefinementPolicy()),
                    "NodalDGTD(mesh = TriangleMesh([(0, 0), (1e-6, 0), (1e-6, 1e-6), (0, 1e-6)], [(1, 2, 3), (1, 3, 4)]), degree = 3, courant = 0.8, boundary = :absorbing, film = VolumetricFilm(layers = 2), stepper = ADER_LTS(), refinement = RefinementPolicy())")],
-    "HybridFDTD_DGTD": [(lambda: mp.HybridFDTD_DGTD(yee=mp.YeeFDTD(dx=1e-8), dg=mp.NodalDGTD(mesh=mp.TriangleMesh(*TRIANGLES)),
+    "HybridFDTD_DGTD": [(lambda: mp.HybridFDTD_DGTD(yee=mp.YeeFDTD(dx=1e-8), box=((0, 0), (1e-6, 1e-6))),
+                         "HybridFDTD_DGTD(yee = YeeFDTD(dx = 1e-8), box = ((0, 0), (1e-6, 1e-6)))"),
+                        (lambda: mp.HybridFDTD_DGTD(yee=mp.YeeFDTD(dx=1e-8), dg=mp.NodalDGTD(mesh=mp.TriangleMesh(*TRIANGLES)),
                                                     box=((0, 0), (1e-6, 1e-6)), padding=4),
                          "HybridFDTD_DGTD(yee = YeeFDTD(dx = 1e-8), dg = NodalDGTD(mesh = TriangleMesh([(0, 0), (1e-6, 0), (1e-6, 1e-6), (0, 1e-6)], [(1, 2, 3), (1, 3, 4)])), box = ((0, 0), (1e-6, 1e-6)), padding = 4)")],
     "SheetFilmGSTC": [(lambda: mp.SheetFilmGSTC(max_thickness=1e-8), "SheetFilmGSTC(max_thickness = 1e-8)")],
@@ -209,7 +267,10 @@ def test_same_keywords(reference, name):
     parameters = inspect.signature(cls.__init__).parameters
     ours = {cls._renamed.get(k, k) for k, p in parameters.items() if p.kind is p.KEYWORD_ONLY}
     theirs = {str(k) for k in reference("keywords")(name) if not str(k).endswith("...")}
-    through_others = {                                  # keywords that Julia passes on as `axes...` and `kw...`
+    law = {"saturation", "damping", "energies", "demagnetization", "temperature", "gyromagnetic_ratio"}
+    through_others = {                                  # keywords that Julia passes on as `axes...`, `kw...` or `law...`
+        "DynamicLLG": law,
+        "SpinState": law,
         "BlochPeriodic": {"x", "y", "z"},
         "NearToFarMonitor": {"wavelengths", "axis", "field_domain"},
     }.get(name, set())
@@ -230,7 +291,8 @@ def test_repr():
     assert repr(mp.Slab(mp.Medium("a", eps_inf=2.0), start=0, stop=1e-6)) == \
         "Slab(Medium('a', eps_inf=2.0, poles=()), start=0, stop=1e-06)"
     assert repr(mp.Scene(size=1e-6)) == "Scene([], size=1e-06)"
-    assert repr(mp.TriangleMesh(*TRIANGLES)).startswith("TriangleMesh(<array of the shape (4, 2)>, [[0, 1, 2], [0, 2, 3]]")
+    assert repr(mp.TriangleMesh(*TRIANGLES)) == "<TriangleMesh(4 points, 2 triangles)>"
+    assert repr(mp.MagneticState(cells=2)) == "<MagneticState of 2 cells at 0 as>"
 
 
 def test_subclass_of_a_user():

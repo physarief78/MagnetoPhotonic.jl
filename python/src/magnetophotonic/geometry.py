@@ -4,7 +4,7 @@ from numbers import Real
 
 import numpy as np
 
-from ._julia import JuliaObject, bridge, construct, evaluate, numbers, point, rows, several
+from ._julia import JuliaObject, bridge, hold, evaluate, numbers, point, rows, several
 
 __all__ = ["Box", "Cylinder", "DesignRegion", "Polygon", "Scene", "Scene1D", "Slab", "Sphere", "Strip",
            "circular_bend", "cosine_bend"]
@@ -34,7 +34,7 @@ class Scene(JuliaObject):
 
     def add(self, shape):
         """Add one shape on top of the others, and return the scene."""
-        construct("add!", self, shape)
+        hold("add!", self, shape)
         self.shapes.append(shape)
         return self
 

@@ -1,5 +1,7 @@
 """Errors and warnings reach Python as its own, with the message of Julia and without its stack trace."""
 
+import faulthandler
+import os
 import warnings
 
 import numpy as np
@@ -27,7 +29,7 @@ def film(monitors=None, **settings):
     (lambda: mp.NearToFarMonitor(sphere=((0, 0), 1), wavelengths=[1], directions=[1, 2, 3, 4]), ValueError, "directions needs"),
     (lambda: film({"f": mp.FluxSpectrum(position=9e-6, wavelengths=[1e-6])}), ValueError, "inside the nonperiodic axis"),
     (lambda: film(courant=1.5), ValueError, "courant"),
-    (lambda: mp.discretize(film().model, mp.YeeFDTD(dx=2e-8), backend="cuda"), ValueError, '"cpu" is available'),
+    (lambda: mp.discretize(film().model, mp.YeeFDTD(dx=2e-8), backend="gpu"), ValueError, '"cpu" or "cuda"'),
     (lambda: mp.discretize(film().model, mp.YeeFDTD(dx=2e-8), precision="half"), ValueError, '"float64" or "mixed"'),
 ])
 def test_invalid_input(call, kind, message):
@@ -36,6 +38,18 @@ def test_invalid_input(call, kind, message):
     text = str(error.value)
     assert "Stacktrace" not in text and ".jl:" not in text and text
     assert error.value.__cause__ is None and error.value.__context__ is None
+
+
+def test_functions_are_not_accepted_yet():
+    with pytest.raises(TypeError, match="Python functions are not accepted here yet"):
+        mp.VoigtGyrotropy(magnetization=lambda x: (1, 0, 0))
+
+
+def test_missing_optional_package(reference, monkeypatch):
+    """The message contains the command that installs the package."""
+    monkeypatch.setitem(mp._julia.OPTIONAL, "gmsh", ("Gnuplot", "the generation of meshes"))
+    with pytest.raises(ImportError, match="the generation of meshes requires .* `python -m magnetophotonic --add gmsh`"):
+        mp._julia.require("gmsh")
 
 
 def test_python_rejects_unknown_arguments():
@@ -95,6 +109,12 @@ def test_interrupt_between_steps():
     assert reached > 10
     ws.step(5)
     assert ws.steps == reached + 5
+
+
+@pytest.mark.skipif(os.name != "nt", reason="concerns Windows")
+def test_no_false_reports_of_faulthandler(reference):
+    """pytest switches faulthandler on, which would report each garbage collection of Julia as a fatal error."""
+    assert not faulthandler.is_enabled()
 
 
 def test_summary_is_printed_by_python(capsys):

@@ -4,8 +4,8 @@ The package `magnetophotonic` makes MagnetoPhotonic.jl available in Python scrip
 and therefore return the same numbers at the same speed. Results are NumPy arrays.
 
 !!! note "State of the interface"
-    The interface covers media, shapes, sources, boundaries, monitors and the three solvers on the processor. Magnets, graphics cards, restart files,
-    automatic meshes and inverse design are available only in Julia at present.
+    The interface covers the whole package with two exceptions: functions as input, for example for initial fields, and the gradients of
+    `design_gradient`. The section [Available only in Julia](@ref) lists the details.
 
 ## Installation
 
@@ -23,6 +23,15 @@ python -m magnetophotonic
 ```
 
 After an update of a development version, `python -m magnetophotonic --update` also updates the Julia code.
+
+Graphics cards, automatic meshes and restart files each require a further Julia package, which the same command installs:
+
+```
+python -m magnetophotonic --add cuda gmsh hdf5
+```
+
+They are loaded when a script first uses them. If one is missing, for example after the installation of a new version, the error message contains the
+command that installs it.
 
 ## A first simulation
 
@@ -49,7 +58,7 @@ r = ws.solve(tstop=100e-15)
 r.ahead.flux / mp.incident_spectrum(pulse, wavelengths)     # array([0.1412, 0.1114, 0.0898])
 ```
 
-The folder [python/examples](https://github.com/physarief78/MagnetoPhotonic.jl/tree/v1-dev/python/examples) contains complete scripts. One of them
+The folder [python/examples](https://github.com/physarief78/MagnetoPhotonic.jl/tree/v1-dev/python/examples) contains four complete scripts. One of them
 computes the light scattered by a glass rod and compares it with the exact series:
 
 ![Scattering width of a glass rod between 500 and 700 nm and its angular distribution at 600 nm, where the simulation follows the exact series](assets/python_glass_rod.png)
@@ -70,6 +79,11 @@ apply to Python as well. `help(mp.FluxSpectrum)` shows the description of a clas
 | `MixedPrecision()` | `precision="mixed"` |
 | `solve!(ws; tstop)`, `step!(ws)` | `ws.solve(tstop=...)`, `ws.step()` |
 | `fields(ws)`, `results(ws)` | `ws.fields()`, `ws.results()` |
+| `magnetic_state(ws)`, `evolve!(state, t)` | `ws.magnetic_state()`, `state.evolve(t)` |
+| `save_checkpoint(path, ws)`, `load_checkpoint!(ws, path)` | `ws.save_checkpoint(path)`, `ws.load_checkpoint(path)` |
+| `step_work(ws)`, `roofline_report(ws)` | `ws.step_work()`, `ws.roofline_report()` |
+| `backend = CUDABackend()` | `backend="cuda"` |
+| `h_media = (gold => 5e-9,)` | `h_media={gold: 5e-9}` |
 | `TriangleMesh(points, triangles)`, vertices counted from 1 | `mp.TriangleMesh(points, triangles)`, vertices counted from 0 |
 | `OpticalUnits(L₀ = ..., E₀ = ...)` | `mp.OpticalUnits(L0=..., E0=...)` |
 
@@ -88,22 +102,102 @@ f.t, f.E.y, f.half_nodes.x        # time (s), a component of the field (V/m) and
 
 Spectra refer to fields that vary as e^(−iωt), so absorption corresponds to a positive imaginary part of the permittivity.
 
-## Meshes
+## Magnets
 
-`NodalDGTD` and `HybridFDTD_DGTD` accept the vertices and elements of any mesh generator as two arrays. The mesh has to follow the interfaces between
-media:
+The terms and energies of [Magnetophotonics](@ref) have the same names in Python. This film absorbs a strong pulse, and its magnet then evolves
+without light:
 
 ```python
-mesh = mp.TriangleMesh(points, triangles)               # shapes (n, 2) and (m, 3), lengths in metres
-ws = mp.discretize(model, mp.NodalDGTD(mesh=mesh, degree=4))
+conduction = mp.Drude(omega_p=1.006e16, gamma=1e15, omega_c=-5.1e13)
+gdfeco = mp.Medium("GdFeCo", eps_inf=4.545, poles=[conduction])
+pulse = mp.PlaneWavePulse(wavelength=800e-9, duration=10e-15, position=1e-6, amplitude=1e9)
+model = mp.MaxwellModel(
+    mp.Scene([mp.Slab(gdfeco, start=2.0e-6, stop=2.01e-6)], size=4e-6),
+    terms=[mp.LinearMaxwell(), mp.DispersivePoles(),
+           mp.FourTemperatureLLB(gdfeco, easy_axis="x"), mp.VoigtGyrotropy()],
+    sources=[pulse],
+    boundaries=[mp.MurBoundary()],
+    monitors={"magnet": mp.MagnetTrace()},
+)
+ws = mp.discretize(model, mp.YeeFDTD(dx=2e-9))
+r = ws.solve(tstop=80e-15)
+state = ws.magnetic_state()                 # a copy, which the run does not change
+dark = state.evolve(20e-12, step=1e-15)     # 20 ps without light
+dark.t, dark.Te, dark.m_TM                  # the history as arrays
+state.fields().m                            # the magnetization, with the shape (3, cells)
+```
+
+A state can also start another run, as `FourTemperatureLLB(..., initial=state)`, or act as a fixed magnetization, as
+`VoigtGyrotropy(magnetization=state)`. The script `switch_and_read.py` uses the second option to read out a film before and after its magnetization
+has reversed:
+
+![Temperatures of the electrons and the lattice, and the magnetizations of both sublattices, during the 5 ps after the pulse, in which both magnetizations change sign](assets/python_switching.png)
+
+`state.evolve` runs in a single call, so Ctrl-C takes effect at its end.
+
+## Meshes
+
+By default, Gmsh generates the mesh for `NodalDGTD` and `HybridFDTD_DGTD`. `GmshMesher` sets the sizes of its elements, and `generate_mesh` returns
+the mesh itself:
+
+```python
+glass = mp.Medium("glass", eps_inf=2.25)
+disk = mp.MaxwellModel(
+    mp.Scene([mp.Sphere(glass, center=(0.5e-6, 0.5e-6), radius=0.2e-6)], size=(1e-6, 1e-6)),
+    terms=[mp.LinearMaxwell()],
+)
+mesher = mp.GmshMesher(h_max=0.1e-6, h_media={glass: 0.05e-6})
+ws = mp.discretize(disk, mp.NodalDGTD(mesh=mesher, degree=3))
+
+mesh = mp.generate_mesh(disk, mesher, degree=3, save="disk.msh")
+mesh.points, mesh.elements, mesh.media      # vertices (m), elements and their media
+```
+
+`read_msh` reads a file of Gmsh. The vertices and elements of any other program are passed as two arrays, and the mesh has to follow the interfaces
+between media:
+
+```python
+mesh = mp.TriangleMesh(points, triangles)   # shapes (n, 2) and (m, 3), lengths in metres
+ws = mp.discretize(disk, mp.NodalDGTD(mesh=mesh, degree=4))
 ```
 
 Messages that refer to an element by its number count from 1.
+
+## Graphics cards
+
+NVIDIA cards are available for runs, for restarted runs and for the states of magnets:
+
+```python
+ws = mp.discretize(model, mp.YeeFDTD(dx=2e-9), backend="cuda", precision="mixed")
+```
+
+A card pays off for large simulations. On an RTX 3050, a step of a grid with 128³ cells and absorbing layers takes 1.6 ms in mixed and 3.0 ms in
+double precision, compared with 8.8 ms in double precision on a processor with six cores. Small simulations are faster on the processor: a grid of 2000
+cells in one dimension takes 15 µs per step there and 43 µs on the card. `print(ws.roofline_report())` measures the speed of a simulation.
+
+## Restart files
+
+A run can write its state to a file, from which the same or another script continues it:
+
+```python
+ws = mp.discretize(model, mp.YeeFDTD(dx=2e-9))
+ws.solve(tstop=60e-15, checkpoint_path="run.h5", checkpoint_every=5000)
+
+ws = mp.resume_from("run.h5", model, mp.YeeFDTD(dx=2e-9))
+r = ws.solve(tstop=80e-15)
+```
+
+On the same backend, the results are identical to those of an uninterrupted run. A file is written every 5000 steps and at the end, and it replaces
+the previous one only after it is complete. `mp.checkpoint_info("run.h5")` describes a file. Julia and Python can read each other's files. The state of
+a magnet has the same methods, and `mp.load_checkpoint` reads it.
 
 ## Errors, warnings and interruptions
 
 Incorrect inputs raise `ValueError` or `TypeError` with the message of the Julia package. If a run becomes unstable, it raises `MagnetoPhotonicError`.
 Warnings belong to the category `MagnetoPhotonicWarning`, which the module `warnings` can filter.
+
+On Windows, the module `faulthandler` of Python reports each garbage collection of Julia as an access violation, although no error has occurred. The
+package therefore switches it off when Julia starts.
 
 Ctrl-C, or the stop button of a notebook, interrupts a run between two steps. The workspace remains valid, and a further call of `ws.solve` continues
 the run.
@@ -125,4 +219,15 @@ PYTHON_JULIACALL_EXE=/path/to/julia
 PYTHON_JULIACALL_PROJECT=/path/to/environment
 ```
 
+In such an environment, CUDA, Gmsh and HDF5 are added with `Pkg.add` in Julia.
+
 If a script also uses other Python packages that are based on `juliacall`, an object of `magnetophotonic` should be created first.
+
+## Available only in Julia
+
+- **Functions as input.** Initial fields (`set_initial_field!`), magnetizations that depend on the position, the absorbed power `power(t)` of `evolve!`
+  and the objectives of `design_gradient` are functions, which Python cannot pass yet. They are planned for the next stage of the interface.
+- **Runs on several processes.** They start from a Julia script, as described in [Restart files and several processes](@ref). `mpi_ranks` is
+  therefore absent.
+- **Own terms, monitors and energies.** Their methods run within each step and have to be written in Julia.
+- **`PrecisionPolicy`.** Python accepts the names `"float64"` and `"mixed"`, as well as `Float64Precision()` and `MixedPrecision()`.

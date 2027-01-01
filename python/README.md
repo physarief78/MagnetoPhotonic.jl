@@ -10,6 +10,7 @@ python -m magnetophotonic
 ```
 
 The second command prepares Julia, which takes some minutes, and describes the installation. Without it, the first simulation performs this step.
+NVIDIA cards, automatic meshes and restart files require further Julia packages, which `python -m magnetophotonic --add cuda gmsh hdf5` installs.
 
 ```python
 import numpy as np
@@ -38,7 +39,8 @@ Julia. The folder `examples` contains complete scripts.
 ## Development
 
 In a clone of the repository, `pip install -e "python[test]"` installs the Python package together with the Julia code of the clone. The tests compare
-each class and complete simulations with Julia, in every digit:
+each class and complete simulations with Julia, in every digit. Those of cards, automatic meshes and restart files are skipped if the corresponding
+Julia package is missing:
 
 ```
 pytest python

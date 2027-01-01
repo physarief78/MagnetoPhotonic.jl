@@ -1,5 +1,6 @@
 """The connection to Julia: starting it, calling MagnetoPhotonic.jl, and converting values, warnings and errors."""
 
+import faulthandler
 import os
 import signal
 import sys
@@ -43,6 +44,10 @@ def _start():
         _default("juliacall-handle-signals", "PYTHON_JULIACALL_HANDLE_SIGNALS", "yes")
         if "IPython" in sys.modules:
             _default("juliacall-autoload-ipython-extension", "PYTHON_JULIACALL_AUTOLOAD_IPYTHON_EXTENSION", "yes")
+    if os.name == "nt":
+        # The garbage collector of Julia pauses threads by access violations, which Julia handles itself. On Windows,
+        # faulthandler would report each of them as a fatal error.
+        faulthandler.disable()
     from juliacall import Main
 
     if started_here:
@@ -60,6 +65,35 @@ def _default(option, variable, value):
         os.environ.setdefault(variable, value)
 
 
+#: Julia packages that are loaded on first use, and what requires them.
+OPTIONAL = {
+    "cuda": ("CUDA", 'backend="cuda"'),
+    "gmsh": ("Gmsh", "the generation of meshes"),
+    "hdf5": ("HDF5", "a restart file"),
+}
+
+
+def require(option):
+    """Load an optional Julia package."""
+    name, purpose = OPTIONAL[option]
+    if bridge().is_loaded(name):
+        return
+    if run(bridge().load, name):
+        _restore_interrupts()  # a library may have replaced the handler
+    else:
+        raise ImportError(f"{purpose} requires the Julia package {name}. Install it once with the command "
+                          f"`python -m magnetophotonic --add {option}`, and start Python again.")
+
+
+def check_backend(name):
+    """Check the name of a backend, and load what it requires."""
+    if name not in ("cpu", "cuda"):
+        raise ValueError(f'the backend is "cpu" or "cuda", got {name!r}')
+    if name != "cpu":
+        require(name)
+    return name
+
+
 _console_handler = None
 
 
@@ -73,6 +107,8 @@ def _restore_interrupts():
         signal.signal(signal.SIGINT, handler)
     if os.name == "posix":
         signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
+        return
+    if _console_handler is not None:
         return
 
     import ctypes
@@ -105,6 +141,13 @@ class Rows:
 
     def __init__(self, array):
         self.array = array
+
+
+class Table:
+    """A dictionary that stays one in Julia, where other dictionaries become NamedTuples."""
+
+    def __init__(self, items):
+        self.items = list(items.items())
 
 
 def point(value, name="point"):
@@ -153,10 +196,16 @@ def several(value):
     return (value,) if isinstance(value, JuliaObject) else tuple(value)
 
 
+def several_or_none(value):
+    return None if value is None else several(value)
+
+
 def encode(value):
     """Reduce a value to the types that the bridge knows."""
-    if isinstance(value, JuliaObject):
+    if isinstance(value, Held):
         return value._jl
+    if isinstance(value, Table):
+        return _encoded_table(value)
     if isinstance(value, np.generic):
         return value.item()
     if value is None or isinstance(value, (bool, int, float, complex, str, Text)):
@@ -174,6 +223,12 @@ def encode(value):
     if callable(value):
         raise TypeError("Python functions are not accepted here yet")
     raise TypeError(f"cannot pass an object of the type {type(value).__name__} to MagnetoPhotonic.jl")
+
+
+def _encoded_table(table):
+    copy = Table({})
+    copy.items = [(encode(k), encode(v)) for k, v in table.items]
+    return copy
 
 
 def _native(array):
@@ -195,10 +250,10 @@ class _Request:
         self.kwargs = encode({k: v for k, v in kwargs.items() if v is not None})
 
 
-def construct(name, *args, **kwargs):
+def hold(name, *args, **kwargs):
     """Call a function or constructor of MagnetoPhotonic.jl and keep its result in Julia."""
     request = _Request(name, args, kwargs)
-    value, found = run(bridge().construct, request)
+    value, found = run(bridge().hold, request)
     warn(found)
     return value
 
@@ -207,6 +262,13 @@ def evaluate(name, *args, **kwargs):
     """Call a function of MagnetoPhotonic.jl and return its result as Python values."""
     request = _Request(name, args, kwargs)
     value, found = run(bridge().evaluate, request)
+    warn(found)
+    return value
+
+
+def compute(name, *args, backend, **kwargs):
+    """Like `evaluate`, for a function that runs on the processor or a card."""
+    value, found = run(bridge().compute, _Request(name, args, kwargs), check_backend(backend))
     warn(found)
     return value
 
@@ -238,7 +300,16 @@ def warn(messages):
 # Objects and results
 
 
-class JuliaObject:
+class Held:
+    """Something that lives in Julia under the handle `_jl`."""
+
+    _jl = None
+
+    def _describe(self):
+        return bridge().describe(self._jl)
+
+
+class JuliaObject(Held):
     """An object of MagnetoPhotonic.jl. Its class has the name of the Julia constructor that creates it."""
 
     #: Names that differ between the two languages, because `from` is reserved in Python.
@@ -250,7 +321,16 @@ class JuliaObject:
 
     def _create(self, *args, **kwargs):
         self._given = (args, {k: v for k, v in kwargs.items() if v is not None})
-        self._jl = construct(self._constructor, *args, **{self._renamed.get(k, k): v for k, v in kwargs.items()})
+        self._jl = hold(self._constructor, *args, **{self._renamed.get(k, k): v for k, v in kwargs.items()})
+
+    @classmethod
+    def _wrap(cls, handle):
+        """The Python object for a result of Julia, whose class is the subclass with the name of the Julia type."""
+        name = bridge().kind(handle)
+        found = next(c for c in cls.__subclasses__() if c.__name__ == name)
+        item = found.__new__(found)
+        item._jl, item._given = handle, ((), {})
+        return item
 
     def __repr__(self):
         args, kwargs = self._given
