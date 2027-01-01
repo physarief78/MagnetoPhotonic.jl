@@ -79,7 +79,8 @@ function validate_term(d::PointDipole, model, grid::YeeGrid{N}) where {N}
 end
 
 struct PointDipoleState{F,A,K1,K2,K3}
-    site::Int          # linear index into E
+    site::Int          # linear index into E, 0 on a rank that does not hold the site
+    phase::ComplexF64  # of the fields there: the Bloch phase in a ghost cell
     p₀::Float64        # moment over the site volume (internal units)
     volume::Float64
     inv_eps::Float64
@@ -95,14 +96,15 @@ end
 
 function instantiate_term(d::PointDipole, grid::YeeGrid{N}, ctx) where {N}
     u, backend = ctx.units, ctx.backend
-    I = dipole_site(d, grid)
-    site = LinearIndices((array_size(grid)..., 3))[I..., d.polarization]
-    V = site_volume(grid, :E, d.polarization, I)
+    place = dipole_site(d, whole(grid))
+    I = part_index(grid, place)
+    site = all(>(0), I) ? LinearIndices((array_size(grid)..., 3))[I..., d.polarization] : 0
+    V = site_volume(whole(grid), :E, d.polarization, place)
     # A moment per unit length or area in 2D or 1D: one m less per absent axis.
     p = internal(u, d.moment, DipoleMoment()) * unit_scale(u, Length())^(3 - N)
     Tacc = accum_type(ctx.precision)
     before = field_number(ctx) <: Complex ? Complex{Tacc} : Tacc
-    return PointDipoleState(site, p / V, V, 1 / site_class_eps(ctx.material, site),
+    return PointDipoleState(site, last(whole_index(grid, max.(I, 1))), p / V, V, site == 0 ? 0.0 : 1 / site_class_eps(ctx.material, site),
                             2π / internal(u, d.wavelength, Length()), internal(u, d.duration, Time()) / (2 * sqrt(log(2))),
                             internal(u, d.delay, Time()), device_zeros(backend, before, 1), device_zeros(backend, Tacc, 1),
                             copy_site!(backend), add_at!(backend), dipole_injection!(backend))
@@ -143,25 +145,28 @@ end
 end
 
 function apply_term!(s::PointDipoleState, ws, ::HStep, info)
-    s.save!(s.E_before, ws.E, s.site; ndrange = 1)
+    s.site == 0 || s.save!(s.E_before, ws.E, s.site; ndrange = 1)
     return nothing
 end
 
 # ε∞ ∂ₜE = ∇×H − J, with J at t + Δt/2.
 function apply_term!(s::PointDipoleState, ws, ::EStep, info)
-    J = dipole_drive(eltype(ws.E), s, info.t + info.dt / 2)
+    s.site == 0 && return nothing
+    J = dipole_drive(eltype(ws.E), s, info.t + info.dt / 2) * as_number(eltype(ws.E), s.phase)
     s.add!(ws.E, s.site, -info.dt * s.inv_eps * J; ndrange = 1)
     return nothing
 end
 
 function apply_term!(s::PointDipoleState, ws, ::EndStep, info)
-    J = dipole_drive(eltype(ws.E), s, info.t + info.dt / 2)
+    s.site == 0 && return nothing
+    J = dipole_drive(eltype(ws.E), s, info.t + info.dt / 2) * as_number(eltype(ws.E), s.phase)
     s.account!(s.injected, ws.E, s.E_before, s.site, J, info.dt; ndrange = 1)
     return nothing
 end
 
 # The energy the dipole put in counts as negative dissipation.
 function term_energetics(s::PointDipoleState, ws, box)
+    s.site == 0 && return (; stored = 0.0, dissipated = 0.0)
     I = CartesianIndices(size(ws.E))[s.site]
     V = box_weight(box, :E, I[4], Tuple(I)[1:3]) * s.volume
     return (; stored = 0.0, dissipated = V > 0 ? -Float64(Array(s.injected)[1]) * V : 0.0)
@@ -183,7 +188,8 @@ end
 
 struct PointDipoleDGState{D,L,Tw,I,A,K}
     layout::L
-    element::Int
+    element::Int            # 0 on a rank that does not own it
+    whole_element::Int      # its number in the whole mesh
     twin::Tw                # the same element in the copy for the imaginary part of complex fields, else nothing
     component::Int
     p₀::Float64             # moment (internal units)
@@ -201,16 +207,19 @@ function instantiate_term(d::PointDipole, m::AbstractDGMesh{D}, ctx) where {D}
     T, backend, u = field_type(ctx.precision), ctx.backend, ctx.units
     place = "the PointDipole at ($(join(format_length.(d.position), ", ")))"
     check_film_gap(m, u, d.position, "the PointDipole")
-    found = locate(m, [internal(u, x, Length()) for x in d.position])
+    all_of_it = whole(m)
+    found = locate(all_of_it, [internal(u, x, Length()) for x in d.position])
     found === nothing && throw(ArgumentError("$place lies outside the mesh"))
     k, φ = found
-    inside_layer(ctx.model, m, k, u) && throw(ArgumentError("$place lies in an absorbing layer; move it out"))
+    inside_layer(ctx.model, all_of_it, k, u) && throw(ArgumentError("$place lies in an absorbing layer; move it out"))
     column(v) = to_device(backend, T.(vec(padded(reshape(v, :, 1), m.npad))))
     p = internal(u, d.moment, DipoleMoment()) * unit_scale(u, Length())^(3 - D)
-    layout, kernel, twin = dg_layout(backend), dg_dipole!(backend), ncopies(m) == 1 ? nothing : k + nelements(m) ÷ 2
+    own = own_element(m, k)
+    layout, kernel, twin = dg_layout(backend), dg_dipole!(backend), ncopies(m) == 1 ? nothing : own == 0 ? 0 : own + nelements(m) ÷ 2
     return PointDipoleDGState{D,typeof(layout),typeof(twin),Vector{Int32},typeof(column(φ)),typeof(kernel)}(
-        layout, k, twin, d.polarization, p, 2π / internal(u, d.wavelength, Length()), internal(u, d.duration, Time()) / (2 * sqrt(log(2))),
-        internal(u, d.delay, Time()), column(φ), column(mass_matrix(m, k) \ φ ./ m.media[m.medium[k]].eps_inf), Int32[k; something(twin, Int[])],
+        layout, own, k, twin, d.polarization, p, 2π / internal(u, d.wavelength, Length()), internal(u, d.duration, Time()) / (2 * sqrt(log(2))),
+        internal(u, d.delay, Time()), column(φ), column(mass_matrix(all_of_it, k) \ φ ./ m.media[all_of_it.medium[k]].eps_inf),
+        own == 0 ? Int32[] : Int32[own; something(twin, Int[])],
         Ref(false), kernel)
 end
 

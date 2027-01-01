@@ -10,8 +10,10 @@
 # Ghost elements behind the others in the field array hold these values, one for each such face.
 # They are filled again whenever the fields change.
 
-"The ghost elements of a mesh, and its number of copies of the scene."
-nghosts(m) = m.bloch === nothing ? 0 : length(m.bloch.twin)
+"The columns behind those of the own elements in the field array: the elements of other ranks, then one for each face at an end of a Bloch-periodic axis."
+nghosts(m) = held_elements(m) - nelements(m) + nbloch(m)
+nbloch(m) = m.bloch === nothing ? 0 : length(m.bloch.twin)
+"The number of copies of the scene in a mesh."
 ncopies(m) = m.bloch === nothing ? 1 : 2
 
 "The index of the node across each face node, for the kernels: in the ghosts at the ends of a Bloch-periodic axis."
@@ -31,7 +33,7 @@ doubled(x) = x
 
 function two_copies(m::AbstractDGMesh{D}, k) where {D}
     K, Kc, Nfp, stride = nelements(m), length(m.curved), nface_nodes(m.ref), ncomponents(m) * m.npad
-    twice = (; (f => doubled(getfield(m, f)) for f in fieldnames(typeof(m)) if f ∉ (:media, :exterior, :curved, :curved_id, :bloch))...)
+    twice = (; (f => doubled(getfield(m, f)) for f in fieldnames(typeof(m)) if f ∉ (:media, :exterior, :curved, :curved_id, :bloch, :part))...)
     offset(j, by) = j > 0 ? j + by : j                             # keeps the codes of outer faces and of straight elements
     exterior = [m.exterior offset.(m.exterior, stride * K)]
     curved, curved_id = [m.curved; m.curved .+ K], [m.curved_id; offset.(m.curved_id, Kc)]
@@ -63,7 +65,7 @@ struct GhostFill{I,V,A,K}
 end
 
 function ghost_fill(m::AbstractDGMesh, T, backend)
-    nghosts(m) == 0 && return nothing
+    nbloch(m) == 0 && return nothing
     (; source, twin, factor) = m.bloch
     return GhostFill(to_device(backend, Int32.(source)), to_device(backend, Int32.(twin)), to_device(backend, T.(factor)), fill_ghosts!(backend))
 end
@@ -80,7 +82,7 @@ end
 fill_halo!(ws, q = ws.q) = fill_halo!(ws.ghosts, ws, q)
 fill_halo!(::Nothing, ws, q) = nothing
 function fill_halo!(g::GhostFill, ws, q)
-    g.fill!(q, g.source, g.twin, g.factor, nelements(ws.mesh); ndrange = (size(g.source, 1), size(q, 2), size(g.source, 2)))
+    g.fill!(q, g.source, g.twin, g.factor, held_elements(ws.mesh); ndrange = (size(g.source, 1), size(q, 2), size(g.source, 2)))
     return nothing
 end
 
@@ -100,3 +102,20 @@ end
 
 # The ghosts hold all of it.
 instantiate_term(::BlochPeriodic, m::AbstractDGMesh, ctx) = PeriodicState()
+
+# The ghosts of a part of a mesh (parallel/mesh_part.jl): the faces of its own elements, with their columns behind those of all elements here.
+part_halo(::Nothing, m, part, exterior) = nothing
+function part_halo(b::BlochHalo, m::AbstractDGMesh{D}, p::MeshPart, outside) where {D}
+    stride, Nfp, K = ncomponents(m) * m.npad, nface_nodes(m.ref), nelements(m)
+    exterior, chosen = copy(outside), Int[]
+    for (k, e) in enumerate(view(p.elements, 1:p.owned)), f in 1:D+1
+        rows = (f - 1) * Nfp + 1:f * Nfp
+        site = b.exterior[first(rows), e]
+        site > stride * K || continue
+        push!(chosen, (site - 1) ÷ stride + 1 - K)
+        exterior[rows, k] = stride * (length(p.elements) + length(chosen) - 1) .+ (1:Nfp)
+    end
+    source = own_site.(Ref(p), b.source[:, chosen], stride)
+    twin = [own_site(p, b.source[1, g] + b.twin[g], stride) - source[1, i] for (i, g) in enumerate(chosen)]
+    return BlochHalo(exterior, source, twin, b.factor[:, chosen])
+end

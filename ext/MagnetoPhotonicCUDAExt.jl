@@ -2,7 +2,8 @@ module MagnetoPhotonicCUDAExt
 
 using CUDA: CUDA, CUDABackend, NVML
 import MagnetoPhotonic: collect_memory, free_memory, device_view, device_name,
-                        device_peak_bandwidth, device_peak_flops, device_used_memory, time_device,
+                        device_peak_bandwidth, device_peak_flops, device_used_memory, time_device, host_buffer,
+                        side_lane, send_beside!, wait_beside, bring_beside!,
                         start_memory_peak!, memory_peak
 
 # Free on the card, plus what CUDA's memory pool holds without using it.
@@ -75,5 +76,41 @@ function device_peak_flops(::CUDABackend, ::Type{T}) where {T}
 end
 
 time_device(::CUDABackend, f::F) where {F} = Float64(CUDA.@elapsed f())
+
+# Pinned memory: the card copies to and from it directly.
+host_buffer(::CUDABackend, A) = isempty(A) ? Array(A) : CUDA.pin(Array(A))
+
+"A second stream with events in both directions. It uses pointers, because CUDA.jl lets the host wait when an array changes its stream."
+struct SideLane{T}
+    stream::CUDA.CuStream
+    there::CUDA.CuEvent
+    back::CUDA.CuEvent
+    out::Tuple{Ptr{T},CUDA.CuPtr{T},Int}                      # where to, where from, and how many numbers
+    into::Tuple{CUDA.CuPtr{T},Ptr{T},Int}
+    arrays::NTuple{4,Any}                                     # kept for the pointers
+end
+
+function side_lane(::CUDABackend, host_sent, sent, got::CUDA.CuArray{T}, host_got) where {T}
+    copies = host_sent !== sent
+    out = copies ? (pointer(host_sent), pointer(sent), length(sent)) : (Ptr{T}(0), pointer(sent), 0)
+    into = copies ? (pointer(got), pointer(host_got), length(got)) : (pointer(got), Ptr{T}(0), 0)
+    return SideLane{T}(CUDA.CuStream(), CUDA.CuEvent(), CUDA.CuEvent(), out, into, (host_sent, sent, got, host_got))
+end
+
+function send_beside!(lane::SideLane)
+    CUDA.record(lane.there, CUDA.stream())
+    CUDA.wait(lane.there, lane.stream)
+    (to, from, n) = lane.out
+    n == 0 || unsafe_copyto!(to, from, n; stream = lane.stream, async = true)
+    return nothing
+end
+wait_beside(lane::SideLane) = (CUDA.synchronize(lane.stream); nothing)
+function bring_beside!(lane::SideLane)
+    (to, from, n) = lane.into
+    n == 0 || unsafe_copyto!(to, from, n; stream = lane.stream, async = true)
+    CUDA.record(lane.back, lane.stream)
+    CUDA.wait(lane.back, CUDA.stream())
+    return nothing
+end
 
 end

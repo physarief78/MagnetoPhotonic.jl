@@ -82,8 +82,26 @@ used_media(s::YeePortSection) = s.used
 "Which of the two axes across the guide t is."
 place_across(s::YeePortSection, t) = t == s.across[1] ? 1 : 2
 
-function YeePortSection(port::ModePort, grid::YeeGrid{D}, ctx) where {D}
+"""
+    port_context(port, grid, ctx) -> ctx
+
+The scene around the plane of a port on a grid that holds the whole plane. A rank paints the cells next to the plane once more, since its own part
+of the grid may hold only some of them.
+"""
+function port_context(port::ModePort, grid::YeeGrid, ctx)
+    grid.part === nothing && return merge((; ctx...), (; grid))
+    D, a, subpixel = dimension(grid), port.axis, grid.part.settings.subpixel
+    layer = a ≤ D ? layer_grid(grid, a, nearest_node(whole(grid).axes[a], port.position)) : grid
+    raster = rasterize(ctx.model.scene, layer; normals = subpixel isa AnisotropicSubpixel)
+    return merge((; ctx...), (; grid = layer, raster, material = YeeMaterial(raster, layer, CPU(), Float64, subpixel)))
+end
+
+YeePortSection(port::ModePort, grid::YeeGrid, ctx) = YeePortSection(port, port_context(port, grid, ctx))
+
+function YeePortSection(port::ModePort, ctx)
     (; raster, material, units, model) = ctx
+    layer, grid = ctx.grid, whole(ctx.grid)
+    D = dimension(grid)
     check_port(port, model, grid, ntuple(t -> grid.axes[t].periodic, D))
     a, across = port.axis, ((2, 3), (1, 3), (1, 2))[port.axis]
     ax, axes_across = grid.axes[a], map(t -> grid.axes[t], across)
@@ -101,7 +119,8 @@ function YeePortSection(port::ModePort, grid::YeeGrid{D}, ctx) where {D}
     inner(c, J) = all(i -> !closed[i] || (across[i] == c || J[i] > 1) && J[i] < N[i], 1:2)
     places = [(u, v, c) for c in 1:3 for v in 1:N[2] for u in 1:N[1] if inner(c, (u, v))]
     site = [LinearIndices((N..., 3))[J...] for J in places]
-    index(k, shift = 0) = ((u, v, c) = places[k]; (place(a, g + shift, range[1][u], range[2][v])..., c))
+    here = g - offset_of(layer)[a]
+    index(k, shift = 0) = ((u, v, c) = places[k]; (place(a, here + shift, range[1][u], range[2][v])..., c))
     fills = port_fills(port, raster, index, eachindex(site))
     used = sort!(unique(Int(id) for f in fills for (id, _) in f))
 
@@ -118,7 +137,7 @@ function YeePortSection(port::ModePort, grid::YeeGrid{D}, ctx) where {D}
     smooth = smoothing_rows(material.tensor, raster, [index(k) for k in eachindex(site)])
     curlcurl = map(m -> dropzeros!(smooth * m), (D₋ * C₀, D₀ * C₀ + D₋ * C₁, D₀ * C₁))
 
-    class = Array(material.class[place(a, g:g, range...)..., :])
+    class = Array(material.class[place(a, here:here, range...)..., :])
     eps_inf = [material.eps_inf[class[place(a, 1, u, v)..., c]] for (u, v, c) in places]
     poles = [(k, id, f) for (k, list) in enumerate(fills) for (id, f) in list if is_dispersive(raster.media[id])]
     fill = sparse_matrix(poles, length(site), length(raster.media))
@@ -131,7 +150,7 @@ function YeePortSection(port::ModePort, grid::YeeGrid{D}, ctx) where {D}
 
     s = YeePortSection(port, g, across, range, closed, open, Δ, grid.dt, site, (C₀, C₁), curlcurl, eps_inf, fill, PortTurn[], area, at,
                        raster.media, used, port_magnetization(model, raster.media[used], port), units)
-    is_reciprocal(s) || append!(s.turns, port_turns(s, grid, ctx, index, fills))
+    is_reciprocal(s) || append!(s.turns, port_turns(s, layer, ctx, index, fills))
     return s
 end
 
@@ -424,8 +443,8 @@ function edge_part(s::YeePortSection, m::GuidedMode)
 end
 
 function port_modes(ws::YeeWorkspace, port::ModePort, λ, direction)
-    (; units, grid) = ws
-    s = YeePortSection(port, grid, (; ws.raster, ws.material, units, ws.model))
+    units, grid = ws.units, whole(ws.grid)
+    s = YeePortSection(port, ws.grid, (; ws.raster, ws.material, units, ws.model))
     ω, D, N = 2π / internal(units, λ, Length()), dimension(grid), length.(s.range)
     scale_E, scale_H = mode_units(units, D)
     node(t, J) = grid.axes[t].nodes_si[t == port.axis ? s.node : (i = place_across(s, t); s.range[i][J[i]])]

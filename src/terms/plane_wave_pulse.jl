@@ -103,7 +103,8 @@ struct PlaneWavePulseState{T,A,Acc,K,KW}
     axis::Int        # a: propagation axis
     e::Int           # p: component of E
     h::Int           # q: component of H, a × p
-    i0::Int          # first total-field node along the axis
+    active::Bool     # whether this rank holds both planes
+    i0::Int          # first total-field node along the axis, in its grid
     x0::Float64      # its position
     x_half::Float64  # position of the scattered-field half node i0 − ½
     sign_H::Float64  # ε_{qap}: H_inc,q = sign_H E_inc
@@ -128,11 +129,13 @@ function instantiate_term(p::PlaneWavePulse, grid::YeeGrid, ctx)
     p.box === nothing || return instantiate_total_field_box(p, grid, ctx)
     u, a, e = ctx.units, p.axis, p.polarization
     h = 6 - a - e
-    ax = grid.axes[a]
-    i0 = boundary_node(p, grid)
+    ax = whole(grid).axes[a]
+    i0 = boundary_node(p, whole(grid))
+    here = i0 - offset_of(grid)[a]
+    active = here ≥ 2 && here ≤ nsites(grid.axes[a])
     T, Tacc, backend = field_type(ctx.precision), accum_type(ctx.precision), ctx.backend
     across = plane_size(map(nsites, grid.axes), a)
-    return PlaneWavePulseState(a, e, h, i0, ax.nodes[i0], half_node(ax, i0 - 1), Float64(levi_civita(h, a, e)),
+    return PlaneWavePulseState(a, e, h, active, here, ax.nodes[i0], half_node(ax, i0 - 1), Float64(levi_civita(h, a, e)),
                                internal(u, p.amplitude, ElectricField()), 2π / internal(u, p.wavelength, Length()),
                                internal(u, p.duration, Time()) / (2 * sqrt(log(2))), internal(u, p.delay, Time()),
                                T(grid.dt / ax.widths[i0 - 1]), T(grid.dt / dual_width(ax, i0)),
@@ -165,12 +168,12 @@ H_correction(s::PlaneWavePulseState, info) = s.sign_H * s.cH * incident(s, s.x0,
 E_correction(s::PlaneWavePulseState, info) = s.cE * incident(s, s.x_half, info.t + info.dt / 2)
 
 function apply_term!(s::PlaneWavePulseState, ws, ::HStep, info)
-    s.add!(ws.H, H_correction(s, info), s.axis, s.i0 - 1, s.h; ndrange = plane_size(ws.H, s.axis))
+    s.active && s.add!(ws.H, H_correction(s, info), s.axis, s.i0 - 1, s.h; ndrange = plane_size(ws.H, s.axis))
     return nothing
 end
 
 function apply_term!(s::PlaneWavePulseState, ws, ::EStep, info)
-    s.add!(ws.E, E_correction(s, info), s.axis, s.i0, s.e; ndrange = plane_size(ws.E, s.axis))
+    s.active && s.add!(ws.E, E_correction(s, info), s.axis, s.i0, s.e; ndrange = plane_size(ws.E, s.axis))
     return nothing
 end
 
@@ -190,6 +193,7 @@ end
 end
 
 function apply_term!(s::PlaneWavePulseState, ws, ::EndStep, info)
+    s.active || return nothing
     s.account!(s.work, s.H_prev, s.E_prev, ws.H, ws.E, s.axis, s.i0 - 1, s.i0, s.h, s.e,
                H_correction(s, info), E_correction(s, info); ndrange = size(s.H_prev))
     return nothing
@@ -197,6 +201,7 @@ end
 
 # The fields were set by hand: they are the start values of the next step.
 function refresh_term!(s::PlaneWavePulseState, ws)
+    s.active || return nothing
     s.account!(s.work, s.H_prev, s.E_prev, ws.H, ws.E, s.axis, s.i0 - 1, s.i0, s.h, s.e, 0.0, 0.0;
                ndrange = size(s.H_prev))
     return nothing
@@ -204,6 +209,7 @@ end
 
 # The work done on the field counts as negative dissipation.
 function term_energetics(s::PlaneWavePulseState, ws, box)
+    s.active || return (; stored = 0.0, dissipated = 0.0)
     g, work = ws.grid, Array(s.work)
     injected = 0.0
     for J in CartesianIndices(size(s.H_prev))
@@ -244,7 +250,7 @@ function total_field_elements(p::PlaneWavePulse, m::AbstractDGMesh, units)
     p.box === nothing || return inside_box(m, units, p.box)
     p.sphere === nothing || return inside_sphere(m, units, p.sphere)
     x₀ = internal(units, p.position, Length())
-    return [element_centre(m, k)[p.axis] > x₀ for k in 1:nelements(m)]
+    return [element_centre(m, k)[p.axis] > x₀ for k in 1:held_elements(m)]
 end
 
 "Throw if the total field of a source, in the elements marked `inside`, ends within a film layer of the mesh."
@@ -309,8 +315,8 @@ struct PlaneWavePulseDGState{L,T,I,Ib,Fa,F,M,K}
     add!::K
 end
 
-function instantiate_term(p::PlaneWavePulse, m::DGMesh, ctx)
-    T, backend, u = field_type(ctx.precision), ctx.backend, ctx.units
+function instantiate_term(p::PlaneWavePulse, part::DGMesh, ctx)
+    T, backend, u, m = field_type(ctx.precision), ctx.backend, ctx.units, whole(part)
     ref, Nfp = m.ref, nface_nodes(m.ref)
     npad = m.npad
     inside = total_field_elements(p, m, u)
@@ -329,13 +335,14 @@ function instantiate_term(p::PlaneWavePulse, m::DGMesh, ctx)
         end
     end
     isempty(elements) && throw(ArgumentError("the total-field region of the PlaneWavePulse holds no element, or all of them"))
-    warn_early_pulse(p, reshape(coordinate, Nfp, 3, :)[:, reshape(side, 3, :) .!= 0], u)
-    ne = length(elements)
+    side, face, coordinate = reshape(side, 3, :), reshape(face, 3, 3, :), reshape(coordinate, Nfp, 3, :)
+    warn_early_pulse(p, coordinate[:, side .!= 0], u)
+    own, elements = own_places(part, elements), Int32.(own_elements(part, elements))
     layout = dg_layout(backend)
-    slot = zeros(Int32, nelements(m))
+    slot = zeros(Int32, nelements(part))
     slot[elements] = eachindex(elements)
-    return PlaneWavePulseDGState(layout, to_device(backend, elements), to_device(backend, slot), to_device(backend, reshape(side, 3, ne)),
-                                 to_device(backend, T.(reshape(face, 3, 3, ne))), to_device(backend, reshape(coordinate, Nfp, 3, ne)),
+    return PlaneWavePulseDGState(layout, to_device(backend, elements), to_device(backend, slot), to_device(backend, side[:, own]),
+                                 to_device(backend, T.(face[:, :, own])), to_device(backend, coordinate[:, :, own]),
                                  to_device(backend, T.(padded(ref.lift, npad))), p.polarization, T(levi_civita(3, p.axis, p.polarization)),
                                  internal(u, p.amplitude, ElectricField()), internal(u, p.position, Length()),
                                  2π / internal(u, p.wavelength, Length()), internal(u, p.duration, Time()) / (2 * sqrt(log(2))),
@@ -463,8 +470,8 @@ dg_active_elements(s::PlaneWavePulseDG3DState, K::Int) = s.elements_host
 supports_starts_stage(::PlaneWavePulseDG3DState) = true
 set_starts_stage!(s::PlaneWavePulseDG3DState, flag::Bool) = (s.starts_stage[] = flag; nothing)
 
-function instantiate_term(p::PlaneWavePulse, m::DGMesh3D, ctx)
-    T, backend, u = field_type(ctx.precision), ctx.backend, ctx.units
+function instantiate_term(p::PlaneWavePulse, part::DGMesh3D, ctx)
+    T, backend, u, m = field_type(ctx.precision), ctx.backend, ctx.units, whole(part)
     ref, Nfp = m.ref, nface_nodes(m.ref)
     npad = m.npad
     inside = total_field_elements(p, m, u)
@@ -484,20 +491,21 @@ function instantiate_term(p::PlaneWavePulse, m::DGMesh3D, ctx)
         end
     end
     isempty(elements) && throw(ArgumentError("the total-field region of the PlaneWavePulse holds no element, or all of them"))
-    warn_early_pulse(p, reshape(coordinate, Nfp, 4, :)[:, reshape(side, 4, :) .!= 0], u)
-    ne = length(elements)
-    slot = zeros(Int32, nelements(m))
+    side, face, coordinate = reshape(side, 4, :), reshape(face, 4, 4, :), reshape(coordinate, Nfp, 4, :)
+    warn_early_pulse(p, coordinate[:, side .!= 0], u)
+    own, elements = own_places(part, elements), Int32.(own_elements(part, elements))
+    slot = zeros(Int32, nelements(part))
     for (e, k) in enumerate(elements)
         slot[k] = Int32(e)
     end
     h_axis = 6 - p.axis - p.polarization
     layout = dg_layout(backend)
-    coord_mat = reshape(coordinate, Nfp, 4, ne)
+    coord_mat = coordinate[:, :, own]
     coord_dev = layout isa NodeKernels ? to_device(backend, T.(coord_mat)) : to_device(backend, coord_mat)
     nb_src = max(1, 256 ÷ npad)
     return PlaneWavePulseDG3DState(
         layout, (Val(npad), Val(Nfp), Val(nb_src)), to_device(backend, elements), elements, to_device(backend, slot),
-        to_device(backend, reshape(side, 4, ne)), to_device(backend, T.(reshape(face, 4, 4, ne))),
+        to_device(backend, side[:, own]), to_device(backend, T.(face[:, :, own])),
         coord_dev, to_device(backend, T.(padded(ref.lift, npad))),
         p.polarization, h_axis, T(levi_civita(h_axis, p.axis, p.polarization)),
         internal(u, p.amplitude, ElectricField()), internal(u, p.position, Length()),

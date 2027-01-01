@@ -57,7 +57,18 @@ function site_intervals(ax::YeeAxis, at_half::Bool)
 end
 
 "The averaging intervals of the sites of each component along the axes of the scene."
-site_boxes(grid::YeeGrid{N}) where {N} = [ntuple(a -> site_intervals(grid.axes[a], a == c), N) for c in 1:3]
+site_boxes(grid::YeeGrid{N}) where {N} = [ntuple(a -> site_intervals(grid, a, a == c), N) for c in 1:3]
+
+"The same for a grid. The box of a node at the end of the part of a rank reaches into the next cell, which the rank does not hold."
+function site_intervals(grid::YeeGrid, a, at_half::Bool)
+    ax, p = grid.axes[a], grid.part
+    lo, hi = site_intervals(ax, at_half)
+    (at_half || p === nothing || ax === p.axes[a]) && return lo, hi
+    whole_ax, x, first, last = p.axes[a], ax.nodes_si, p.offset[a] + 1, p.offset[a] + nsites(ax)
+    (whole_ax.periodic || first > 1) && (lo[1] = (node_at(whole_ax, whole_ax.nodes_si, first - 1) + x[1]) / 2)
+    (whole_ax.periodic || last ≤ ncells(whole_ax)) && (hi[end] = (x[end] + node_at(whole_ax, whole_ax.nodes_si, last + 1)) / 2)
+    return lo, hi
+end
 
 "The corners (m) of the box of the site with the array index I = (i, j, k, component)."
 site_box(boxes::Vector{<:NTuple{N,Any}}, I) where {N} = ntuple(a -> boxes[I[4]][a][1][I[a]], N), ntuple(a -> boxes[I[4]][a][2][I[a]], N)
@@ -77,8 +88,9 @@ full_index(J::CartesianIndex{N}) where {N} = (Tuple(J)..., ntuple(_ -> 1, 3 - N)
 
 "The shapes of a scene with their periodic images near the grid, in painting order."
 function painted_shapes(scene::Scene{N}, grid::YeeGrid{N}) where {N}
-    margin = maximum(maximum(diff(ax.nodes_si)) for ax in grid.axes[1:N])
-    return reduce(vcat, (images(s, scene.size, periodic_axes(grid)[1:N], margin) for s in scene.shapes); init = Shape[])
+    margin = maximum(maximum(diff(ax.nodes_si)) for ax in whole(grid).axes[1:N])
+    grid.part === nothing || (margin *= 3)                      # the ghost cells of a part
+    return reduce(vcat, (images(s, scene.size, periodic_axes(whole(grid))[1:N], margin) for s in scene.shapes); init = Shape[])
 end
 
 """

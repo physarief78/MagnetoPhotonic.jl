@@ -29,11 +29,12 @@ W = \sum_{\text{E sites}} ε_∞ E^2 \frac{V}{2}
 with V the volume of each site ([`site_volume`](@ref)).
 """
 struct LinearMaxwell <: AbstractTerm end
+supports_ranks(::LinearMaxwell) = true
 
 acts_on(::LinearMaxwell) = (HStep(), EStep(), EndStep())
 reports_energy(::LinearMaxwell) = true
 
-struct LinearMaxwellState{A,F,SH,SE,OH,OE,KH,KE,KD,KT}
+struct LinearMaxwellState{A,F,SH,SE,OH,OE,KH,KE,KD,KT,X}
     cH::NTuple{3,A}             # Δt/Δᵢ on each axis, for the derivatives of E
     cE::NTuple{3,A}             # Δt/Δ*ⱼ on each axis, for the derivatives of H
     stretch_H::SH               # CPML stretching of each axis, see curl_stretching
@@ -48,6 +49,7 @@ struct LinearMaxwellState{A,F,SH,SE,OH,OE,KH,KE,KD,KT}
     update_E!::KE
     add_to_D!::KD
     tensor_field!::KT
+    halo::X                     # with several ranks, the exchange of E with the neighbours (HaloExchange), else nothing
 end
 
 function yee_workgroup(backend, dims, ::Type{F}) where {F}
@@ -76,7 +78,8 @@ function instantiate_term(::LinearMaxwell, grid::YeeGrid, ctx)
     return LinearMaxwellState(cH, cE, stretch.H, stretch.E, device_zeros(backend, F, nt), device_zeros(backend, F, nt),
                               ncells(grid), periodic_axes(grid), ops_H, ops_E,
                               make_kernel(curl_update_H!, backend, wg), make_kernel(curl_update_E!, backend, wg),
-                              make_kernel(add_to_D!, backend, wg1), make_kernel(tensor_field!, backend, wg1))
+                              make_kernel(add_to_D!, backend, wg1), make_kernel(tensor_field!, backend, wg1),
+                              HaloExchange(ranks_of(grid), grid, F, backend))
 end
 
 # Neighbours along an axis with N entries. On a periodic axis they wrap around; on a
@@ -198,20 +201,41 @@ end
 
 # Completes the E half step at the tensor sites, before the end-of-step terms and monitors
 # read E. Without them there is nothing to do, and the schedule leaves the end step out.
-runs_at(s::LinearMaxwellState, ::EndStep) = !isempty(s.D)
+# With several ranks E in the ghost cells comes from the neighbours here.
+runs_at(s::LinearMaxwellState, ::EndStep) = !isempty(s.D) || s.halo !== nothing
 
 function apply_term!(s::LinearMaxwellState, ws, ::EndStep, info)
-    t = ws.material.tensor
-    t === nothing && return nothing
+    solve_tensor!(s, ws, ws.material.tensor)
+    s.halo === nothing && return nothing
+    exchange_fields!(s.halo, ws.E, ws.backend)
+    keep_tensor_field!(s, ws, ws.material.tensor)
+    return nothing
+end
+
+solve_tensor!(s, ws, ::Nothing) = nothing
+function solve_tensor!(s, ws, t)
     nt = length(s.D)
+    nt == 0 && return nothing
     s.add_to_D!(s.D, ws.E, s.E_prev, t.site; ndrange = nt)
     s.tensor_field!(ws.E, s.E_prev, s.D, t.site, t.diag, t.first, t.col, t.value; ndrange = nt)
     return nothing
 end
 
+# The E of a neighbour replaces that of the ghost sites, and the next step adds ΔD to it.
+keep_tensor_field!(s, ws, ::Nothing) = nothing
+function keep_tensor_field!(s, ws, t)
+    isempty(s.D) || copy_sites!(ws.backend)(s.E_prev, ws.E, t.site; ndrange = length(s.D))
+    return nothing
+end
+@kernel function copy_sites!(to, @Const(F), @Const(site))
+    i = @index(Global)
+    @inbounds to[i] = F[site[i]]
+end
+
 # The fields were set by hand: D = ε̃∞ E at the tensor sites.
 function refresh_term!(s::LinearMaxwellState, ws)
     t = ws.material.tensor
+    s.halo === nothing || exchange_fields!(s.halo, ws.E, ws.backend)
     t === nothing && return nothing
     E = host64(ws.E)[t.host.site]
     copyto!(s.D, eltype(s.D).(tensor_solve(t, E)))
@@ -403,9 +427,8 @@ function apply_term!(s::LinearMaxwellDGState{ElementKernels}, ws, ::RKStage, inf
 end
 
 function apply_term!(s::LinearMaxwellDGState{NodeKernels}, ws, ::RKStage, info)
-    T = eltype(ws.q)
-    maxwell_nodes!(s, ws.res, ws.q, s.exterior, s, T(info.a), T(info.dt))
-    return nothing
+    remaining = remaining_elements(ws.ghosts)
+    return maxwell_stage!(s, ws, remaining === nothing ? s : remaining, info)
 end
 
 "The kernels of a GPU: res ← a res + Δt L(q) in the elements that `e` lists, with the arrays of its curved ones."
@@ -1023,11 +1046,30 @@ function maxwell_3d_elements!(s::LinearMaxwellDG3DState{ElementKernels}, ws, loc
 end
 
 function apply_term!(s::LinearMaxwellDG3DState{NodeKernels}, ws, ::RKStage, info)
+    remaining = remaining_elements(ws.ghosts)
+    remaining === nothing || return maxwell_stage!(s, ws, remaining, info)
     T = eltype(ws.q)
     a, b, dt = T(info.a), T(info.b), T(info.dt)
     s.fused_local[] ? maxwell_3d_blocks!(s, ws, a, b, dt, Val(true)) : maxwell_3d_blocks!(s, ws, a, b, dt, Val(false))
     return nothing
 end
+
+"The stage of the Maxwell term in the elements that `e` lists: on a GPU, for the parts of a stage beside and after an exchange (parallel/mesh_halo.jl)."
+function maxwell_stage!(s::LinearMaxwellDG3DState{NodeKernels}, ws, e, info)
+    T = eltype(ws.q)
+    a, b, dt = T(info.a), T(info.b), T(info.dt)
+    s.fused_local[] ? maxwell_nodes!(s, ws.res, ws.q_next, ws.q, s.exterior, e, a, b, dt, Val(true)) :
+                      maxwell_nodes!(s, ws.res, ws.q_next, ws.q, s.exterior, e, a, b, dt, Val(false))
+    return nothing
+end
+function maxwell_stage!(s::LinearMaxwellDGState{NodeKernels}, ws, e, info)
+    T = eltype(ws.q)
+    maxwell_nodes!(s, ws.res, ws.q, s.exterior, e, T(info.a), T(info.dt))
+    return nothing
+end
+"All curved elements and the listed straight ones, for `maxwell_stage!`."
+stage_elements(s::LinearMaxwellDG3DState, straight) = (; straight, s.curved, s.D_c, s.invJq, s.nq, s.sJq)
+stage_elements(s::LinearMaxwellDGState, straight) = (; straight, s.curved, s.Gq, s.Wk, s.nq, s.sJq)
 
 "GPU stage of the 3D Maxwell term: the straight and the curved block kernels."
 function maxwell_3d_blocks!(s::LinearMaxwellDG3DState{NodeKernels}, ws, a, b, dt, fused::Val)

@@ -184,6 +184,8 @@ struct FluxPlane{C}
     Hc::C
     weight_bc::Matrix{Float64}   # area of each (E_b, H_c) site on the plane (host)
     weight_cb::Matrix{Float64}
+    number::Int                  # which of the monitor's planes this is, and where the part of a rank begins in it
+    start::NTuple{2,Int}
 end
 
 """
@@ -236,12 +238,17 @@ end
 function instantiate_monitor(m::FluxSpectrum, grid::YeeGrid, ctx)
     Tacc, backend = accum_type(ctx.precision), ctx.backend
     ω = [2π / internal(ctx.units, λ, Length()) for λ in m.wavelengths]
+    part, offset, own = grid, offset_of(grid), owned_nodes_whole(grid)
+    grid = whole(part)
     box = m.box === nothing ? nothing : balance_box(grid, m.box...)
     margins = plane_margins(m, grid, ctx)
-    planes = map(flux_planes(m, grid)) do (a, node, sign, lo, hi)
+    held = [(i, p) for (i, p) in enumerate(flux_planes(m, grid)) if part.part === nothing || p[2] in own[p[1]]]
+    planes = map(held) do (number, (a, node, sign, lo, hi))
         across = Tuple(t for t in 1:3 if t != a)               # the plane's axes, in index order
+        start = map(t -> lo[t], across)
+        part.part === nothing || ((lo, hi) = (max.(lo, Base.first.(own)), min.(hi, last.(own))))      # what the rank owns of it
         first = map(t -> lo[t], across)
-        sizes = map(t -> hi[t] - lo[t] + 1, across)
+        sizes = map(t -> max(hi[t] - lo[t] + 1, 0), across)
         # E_b sits at half nodes along b and at nodes along c; E_c the other way round.
         function weight(comp, u, v)
             I = place(a, node, u + first[1] - 1, v + first[2] - 1)
@@ -250,7 +257,8 @@ function instantiate_monitor(m::FluxSpectrum, grid::YeeGrid, ctx)
         end
         area(comp) = [weight(comp, u, v) for u in 1:sizes[1], v in 1:sizes[2]]
         dft() = device_zeros(backend, Complex{Tacc}, length(ω), sizes...)
-        FluxPlane(a, node, sign, first .- 1, dft(), dft(), dft(), dft(), area(mod1(a + 1, 3)), area(mod1(a + 2, 3)))
+        FluxPlane(a, node - offset[a], sign, first .- 1 .- map(t -> offset[t], across), dft(), dft(), dft(), dft(),
+                  area(mod1(a + 1, 3)), area(mod1(a + 2, 3)), number, first .- start)
     end
     return FluxSpectrumState(to_device(backend, Tacc.(ω)), Tuple(planes), plane_dft!(backend))
 end
@@ -272,7 +280,7 @@ end
 
 function sample!(s::FluxSpectrumState, ws)
     foreach(s.planes) do p
-        s.accumulate!(p.Eb, p.Ec, p.Hb, p.Hc, s.ω, ws.E, ws.H, p.axis, p.node, prev_index(p.node, size(ws.H, p.axis)),
+        isempty(p.Eb) || s.accumulate!(p.Eb, p.Ec, p.Hb, p.Hc, s.ω, ws.E, ws.H, p.axis, p.node, prev_index(p.node, size(ws.H, p.axis)),
                       phase_before(ws.grid, p.axis, p.node), p.offset, ws.t, ws.grid.dt; ndrange = size(p.Eb))
     end
     return nothing
@@ -302,9 +310,12 @@ function plane_flux(p::FluxPlane)
     end
 end
 
+plane_fluxes(s, ::Nothing) = sum(plane_flux, s.planes)
+plane_fluxes(s, ranks) = all_sum(ranks, sum(plane_flux, s.planes; init = zeros(length(s.ω))))
+
 function result(s::FluxSpectrumState, ws::YeeWorkspace{N}) where {N}
     u = ws.units
-    flux = sum(plane_flux, s.planes) .* (spectral_weight(ws.model) * flux_scale(u, N))
+    flux = plane_fluxes(s, ranks_of(ws.grid)) .* (spectral_weight(ws.model) * flux_scale(u, N))
     λ = [si(u, 2π / ω, Length()) for ω in Array(s.ω)]
     return (; wavelength = λ, flux)
 end
@@ -430,9 +441,9 @@ function instantiate_monitor(m::FluxSpectrum, mesh::AbstractDGMesh{D}, ctx) wher
     T, Tacc, backend = field_type(ctx.precision), accum_type(ctx.precision), ctx.backend
     ω = [2π / internal(ctx.units, λ, Length()) for λ in m.wavelengths]
     surface(q, faces, mass, sJ, D) = FluxSurface(q, faces, mass, sJ, D, length(ω), T, Tacc, backend)
-    edges, faces = flux_edges(m, mesh, ctx), flux_faces(m, mesh, ctx)
+    edges, faces = flux_edges(m, mesh, ctx), own_faces(mesh, flux_faces(m, whole(mesh), ctx))
     elements = surface(nothing, FaceSet(mesh, faces, T, backend), face_mass(mesh.ref),
-                       [straight_face(mesh, k, f)[2] for (k, f) in faces], D)
+                       Float64[something(straight_face(mesh, k, f))[2] for (k, f) in faces], D)
     films = isempty(edges) ? () : (surface(only(s for s in ctx.states if s isa SheetFilmState).fields.u,
                                            FaceSet(mesh.film, edges, T, backend), mesh.film.ref.edge_mass,
                                            [edge_area(mesh.film, e, s, part) for part in 0:1 for (e, s) in edges], 3),)
@@ -483,12 +494,12 @@ end
 function surface_flux(s::FluxSurface, copies = 1)
     return map(axes(s.dft, 1)) do w
         U = surface_spectra(s, copies, w)
-        sum(sign * s.sJ[j] * real(dot(view(U, :, j, b), s.mass, view(U, :, j, a))) for (a, b, sign) in poynting_products(s.dim), j in axes(U, 2))
+        sum(sign * s.sJ[j] * real(dot(view(U, :, j, b), s.mass, view(U, :, j, a))) for (a, b, sign) in poynting_products(s.dim), j in axes(U, 2); init = 0.0)
     end
 end
 
 function result(s::FluxSpectrumDGState, ws::DGWorkspace)
     λ = [si(ws.units, 2π / ω, Length()) for ω in Array(s.ω)]
-    flux = sum(surface -> surface_flux(surface, ncopies(ws.mesh)), s.surfaces)
+    flux = all_sum(ranks_of(ws), sum(surface -> surface_flux(surface, ncopies(ws.mesh)), s.surfaces))
     return (; wavelength = λ, flux = flux .* (spectral_weight(ws.model) * flux_scale(ws.units, dimension(ws))))
 end

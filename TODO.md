@@ -157,7 +157,8 @@ and `test/dg_safety.jl` for the package regressions.
 
 # Stop 7.2 follow-up — persistent HDF5 checkpointing
 
-- [ ] Parallel collective HDF5 I/O and rank-count re-partitioning (`mpi_ranks > 1`) when Stop 7.4 MPI domain decomposition is implemented.
+- [x] Restart files that do not depend on the number of ranks (stop 7.4). The first rank gathers the run and writes it.
+- [ ] Parallel collective HDF5 I/O, for runs that do not fit into the memory of one host.
 - [ ] Optional lossless compression filters (`blosc` / `zstd` / `deflate`) and chunking presets for multi-gigabyte 3D checkpoints once large-scale HPC runs warrant trading write speed for disk footprint.
 - [x] Measure peak host memory for large 3D restarts. In a paired Windows CPU test on a
   `192³` Yee grid with CPML, Julia save allocations fell from 380.85 to 0.61 MiB. The sampled
@@ -186,6 +187,23 @@ and `test/dg_safety.jl` for the package regressions.
 - [x] Retest the `128³` Yee bulk and subpixel gains across independent launches: three alternating pairs against
   stop 7.2 on an idle RTX 3050 in mixed precision. Bulk takes 1.089 ms after 1.071 ms, with a subpixel sphere 1.451 ms after 1.575 ms, and
   host allocations fell from 3,136 to 640 B. The original baseline of 3.249 ms did not come back.
+
+# Stop 7.4 follow-up — runs on several ranks
+
+- [x] `NodalDGTD` on several ranks, for static meshes, `ADER_LTS` and `RefinementPolicy`.
+- [ ] `SheetFilmGSTC` on several ranks: the edges of films across the ranks, and the restart files. `VolumetricFilm` works.
+- [ ] `ADER_LTS`: exchange while the inner elements compute, as the Runge–Kutta methods do on a card. On an RTX 3050 a rank with 10,368 elements and all
+  its sides shared keeps 50 % (degree 3) to 66 % (degree 4) of its speed.
+- [ ] Runge–Kutta on a card: the exchange after the last stage of a step still makes the card wait, because monitors may read the fields then.
+- [ ] Send only the tangential components of E and H on straight faces: two thirds of the values.
+- [ ] Meshes so large that no host holds them whole. Today every rank builds the whole mesh.
+- [ ] Yee grids: exchange E while the inner cells compute. Today the exchange follows the update of E and the card waits for it:
+  0.36 to 1.49 ms beside a step of 4.33 ms for 192³ cells on an RTX 3050 with messages through the host. Ghost cells take no measurable time.
+- [ ] Measure strong scaling on 4 cards and weak scaling on 8 (`examples/slurm`). The targets are 75 % and 90 %. The computer of the tests has one card.
+- [ ] Split large magnets, with a ring of ghost cells for the exchange energy. Today each rank keeps the whole magnet and
+  all add up the light in its cells in every step or window.
+- [ ] Hybrid runs and `design_gradient` on several ranks.
+- [ ] Cuts that weigh cells with poles and absorbing layers more. Today all ranks get the same number of cells.
 
 # Speed — after the release of 1.0
 

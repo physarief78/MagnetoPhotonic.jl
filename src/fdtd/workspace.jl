@@ -112,7 +112,9 @@ Throw an error naming the step, time and position of the first E or H value that
 finite. One reduction on the device when all is well.
 """
 function check_finite(ws::YeeWorkspace)
-    all(isfinite, ws.E) && all(isfinite, ws.H) && return nothing
+    fine = all(isfinite, ws.E) && all(isfinite, ws.H)
+    all_ranks(ranks_of(ws.grid), fine) && return nothing
+    fine && error("the fields of another rank are not finite after step $(ws.n): the simulation is unstable or a source is not finite")
     u, g = ws.units, ws.grid
     for (name, F) in (("E", ws.E), ("H", ws.H))
         values = Array(F)
@@ -144,9 +146,10 @@ Copies of the fields in SI units: `E.x`, `E.y`, `E.z` (V/m) at the time `t` (s),
 `H.y`, `H.z` (A/m) at t − Δt/2, each an array over the axes of the scene. Component c of E
 sits at the half nodes along axis c and at the nodes along the others; H the other way
 round. `nodes` and `half_nodes` give the positions (m) along each axis. With a
-[`BlochPeriodic`](@ref) the values are complex.
+[`BlochPeriodic`](@ref) the values are complex. When several ranks share the run, each gets the sites it owns.
 """
 function fields(ws::YeeWorkspace{N}) where {N}
+    ws.grid.part === nothing || return own_fields(ws)
     KernelAbstractions.synchronize(ws.backend)
     u, g = ws.units, ws.grid
     shape(F) = reshape(F, size(F)[1:N])
@@ -155,6 +158,18 @@ function fields(ws::YeeWorkspace{N}) where {N}
     comps(F) = NamedTuple{(:x, :y, :z)}(ntuple(c -> shape(F[:, :, :, c]), 3))
     nodes = NamedTuple{AXIS_NAMES[1:N]}(ntuple(a -> g.axes[a].nodes_si[1:nsites(g.axes[a])], N))
     half = NamedTuple{AXIS_NAMES[1:N]}(ntuple(a -> [si(u, half_node(g.axes[a], i), Length()) for i in 1:ncells(g.axes[a])], N))
+    return (; t = si(u, ws.t, Time()), E = comps(E), H = comps(H), nodes, half_nodes = half)
+end
+
+function own_fields(ws::YeeWorkspace{N}) where {N}
+    KernelAbstractions.synchronize(ws.backend)
+    u, g = ws.units, ws.grid
+    own(F) = reshape(F[owned_nodes(g)..., :], map(length, owned_nodes(g))[1:N]..., 3)
+    E = own(host64(ws.E)) .* unit_scale(u, ElectricField())
+    H = own(host64(ws.H)) .* unit_scale(u, MagneticField())
+    comps(F) = NamedTuple{(:x, :y, :z)}(ntuple(c -> copy(selectdim(F, N + 1, c)), 3))
+    nodes = NamedTuple{AXIS_NAMES[1:N]}(ntuple(a -> g.axes[a].nodes_si[owned_nodes(g)[a]], N))
+    half = NamedTuple{AXIS_NAMES[1:N]}(ntuple(a -> [si(u, half_node(g.axes[a], i), Length()) for i in owned_cells(g)[a]], N))
     return (; t = si(u, ws.t, Time()), E = comps(E), H = comps(H), nodes, half_nodes = half)
 end
 
@@ -182,15 +197,18 @@ end
 function fill_field!(ws::YeeWorkspace{N}, F, field, f, dimension) where {N}
     u, g = ws.units, ws.grid
     T = eltype(F)
-    n, periodic = ncells(g), periodic_axes(g)
+    all_of_it = whole(g)
+    n, periodic = ncells(all_of_it), periodic_axes(all_of_it)
     values = zeros(T, size(F))
     for I in CartesianIndices(values)
-        c, J = I[4], Tuple(I)[1:3]
+        c = I[4]
+        J, factor = whole_index(g, Tuple(I)[1:3])               # a ghost cell takes the field where it belongs
         active = field === :E ? is_active_E(c, J, n, periodic) : is_active_H(c, J, n)
-        active || continue
-        r = site_position(g, field, c, J)
+        active && !is_padding(g, field, c, Tuple(I)[1:3]) || continue
+        r = site_position(all_of_it, field, c, J)
         v = f(ntuple(a -> si(u, r[a], Length()), N)...)
-        values[I] = T(internal(u, to_si(v[c], dimension), dimension))
+        value = internal(u, to_si(v[c], dimension), dimension)
+        values[I] = factor == 1 ? T(value) : T(value * factor)
     end
     copyto!(F, values)
     return F

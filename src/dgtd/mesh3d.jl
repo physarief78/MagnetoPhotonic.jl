@@ -70,7 +70,7 @@ The 3D tetrahedral mesh of a [`NodalDGTD`](@ref) workspace in internal units:
   [`discretize`](@ref) measures ([`stable_time_step`](@ref)); `dt`, the time step used.
   [`dg_mesh`](@ref) leaves both at 0;
 - `periodic`: the periodic axes, whose two ends `exterior` joins;
-- `film`, `bloch`: the film elements and the halo of Bloch-periodic axes, as in [`DGMesh`](@ref).
+- `film`, `bloch`, `part`: the film elements, the halo of Bloch-periodic axes and the part of a rank, as in [`DGMesh`](@ref).
 """
 struct DGMesh3D <: AbstractDGMesh{3}
     ref::ReferenceTetrahedron
@@ -98,9 +98,9 @@ struct DGMesh3D <: AbstractDGMesh{3}
     periodic::NTuple{3,Bool}
     film::Union{Nothing,FilmMesh}
     bloch::Union{Nothing,BlochHalo}
+    part::Union{Nothing,MeshPart}
 end
 
-nelements(m::DGMesh3D) = size(m.x, 2)
 nnodes(m::DGMesh3D) = size(m.x, 1)
 ncomponents(::DGMesh3D) = 6
 
@@ -427,7 +427,7 @@ function dg_mesh(scene::Scene{3}, settings::NodalDGTD{TetrahedronMesh}, units::O
     end
 
     m = DGMesh3D(ref, mesh, npad, x, y, z, medium, media, exterior, factors..., mean_positions(ref, (x, y, z)),
-                 0.0, 0.0, periodic, nothing, nothing)
+                 0.0, 0.0, periodic, nothing, nothing, nothing)
     isempty(sheets) && return m
     return with_film(m, film_mesh!(m, scene, layers, sheets, owners, units))
 end

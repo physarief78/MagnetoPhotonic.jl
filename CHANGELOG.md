@@ -494,6 +494,28 @@ Stop 7.3 (CPU/GPU performance engineering and Roofline analysis):
 - Added `examples/roofline_benchmark.jl` and CI coverage for `test/roofline.jl`. Tests include
   independent sparse and dense references and replay across nested checkpoint boundaries.
 
+Stop 7.4 (runs on several processes with MPI):
+
+- `discretize(model, YeeFDTD(…); ranks = mpi_ranks(), split)` cuts the grid into blocks, one for each process, on processors and graphics cards.
+  `mpi_ranks` comes with the optional package MPI (`ext/MagnetoPhotonicMPIExt.jl`). A small protocol, `Ranks`, keeps the core free of it.
+- Every rank holds its block with one layer of ghost cells, and a second one above with `AnisotropicSubpixel` or `VoigtGyrotropy`. The ranks exchange E once
+  per step and compute H in the ghost cells themselves. `split` defaults to the cut with the least to exchange.
+- It works with every term, source, boundary and monitor of the Yee solver, including `BlochPeriodic`, mode ports, far fields, `FourTemperatureLLB`, `DynamicLLG` and
+  `InverseFaradayTorque`. Every rank keeps the whole magnet, and the light in its cells is a sum over the ranks.
+- Restart files are the same for any number of ranks up to rounding, and any number can go on from them (`resume_from(…; ranks)`).
+- The speed on one rank is that of stop 7.3. On an RTX 3050 in mixed precision, with neighbours simulated on the same card and all messages through the host, a rank with
+  192³ cells keeps 94 % of its speed with cuts across z, 86 % with cuts across y and z, and 74 % with cuts across all axes.
+  Runs on several cards have not been measured.
+- `discretize(model, NodalDGTD(…); ranks = mpi_ranks())` shares a DG mesh. The elements are ordered along a Hilbert curve, which is cut into pieces with about the
+  same work: more for curved elements, poles, absorbing layers and short local steps. It works with `RungeKutta`, `ADER_LTS` and `RefinementPolicy`,
+  which shares the elements again after each change of the mesh, and with every term, source, boundary and monitor of the DG solver except `SheetFilmGSTC`.
+- Every rank knows the whole mesh, and holds the fields and operators of its own elements and the values at the shared faces. The ranks take steps of the same length as one alone.
+- With `RungeKutta` on a card the ranks exchange the shared faces on a second stream while the inner straight elements compute. On an RTX 3050 in mixed
+  precision, with neighbours simulated on the same card, a rank with 48,000 elements of degree 3 and all sides shared keeps 79 % of its speed, and 59 % without this.
+- `SheetFilmGSTC`, hybrid runs, `design_gradient`, `roofline_report` and terms or monitors without `supports_ranks` refuse several ranks with an error.
+- New tests: the parts `ranks` and `ranks_dg` with tasks in place of processes, and `test/mpi` with 2 and 4 processes of MPI. New example
+  `scaling_benchmark.jl`, for grids and meshes, with job scripts for SLURM.
+
 ## v0.3.0 - 2026-12-07
 
 - Fixed (changes results): the magneto-optic probe update. In v0.2.0 the diagonal pole state

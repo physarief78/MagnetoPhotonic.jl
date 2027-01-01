@@ -159,6 +159,7 @@ end
 
 function instantiate_term(p::HuygensSurfaceSource, grid::YeeGrid{N}, ctx) where {N}
     (; units, model, backend) = ctx
+    ranks, grid = ranks_of(grid), whole(grid)                     # `SurfaceSites` keeps what a rank holds
     box, medium = total_field_box(p, grid), grid_medium(p, model, grid)
     # Along the axis of a plane the surface is one node.
     range = ntuple(a -> box.walls[a][2] ? (box.lo[a], box.lo[a]) : box.walls[a][1] ? (box.hi[a], box.hi[a]) : (box.lo[a], box.hi[a]), 3)
@@ -167,7 +168,8 @@ function instantiate_term(p::HuygensSurfaceSource, grid::YeeGrid{N}, ctx) where 
     w = on_grid(WaveInMedium(p.wave, medium, BoxRegion(ends(1), ends(2), box.spans), bloch_vector(model, units), size, units), grid)
     sites(field) = SurfaceSites(w, grid, box, range, field, medium.eps_inf, ctx)
     H, E = sites(:H), sites(:E)
-    first, last = extrema(Iterators.flatten((Array(H.delay), Array(E.delay))))
+    delays = [Array(H.delay); Array(E.delay)]
+    first, last = least(ranks, minimum(delays; init = Inf)), -least(ranks, -maximum(delays; init = -Inf))
     present = (w.t₀ + (first - WAVE_SPAN) * w.σ - grid.dt, w.t₀ + (last + WAVE_SPAN) * w.σ)
     return HuygensYeeState(H, E, WavePulse(w), present, add_wave!(backend), surface_work!(backend))
 end
@@ -263,10 +265,12 @@ function SurfaceSites(sites, delay, b, weight, ctx)
     (; backend, precision) = ctx
     T, F, Tacc = field_type(precision), field_number(ctx), accum_type(precision)
     keep = [k for k in eachindex(sites) if any(!iszero, view(b, :, k))]
+    kept, here, phase = relocated(sites[keep], whole(ctx.grid::YeeGrid), ctx.grid)
+    keep, b = keep[kept], ctx.grid.part === nothing ? b[:, keep] : b[:, keep[kept]] .* transpose(phase)
     n = length(keep)
-    return SurfaceSites(to_device(backend, Int32.(sites[keep])), to_device(backend, T.(delay[keep])),
-                        to_device(backend, Complex{T}.(reshape(b[:, keep], 1, :, n))), device_zeros(backend, F, n), device_zeros(backend, F, n),
-                        device_zeros(backend, Tacc, n), sites[keep], weight[keep])
+    return SurfaceSites(to_device(backend, Int32.(here)), to_device(backend, T.(delay[keep])),
+                        to_device(backend, Complex{T}.(reshape(b, 1, :, n))), device_zeros(backend, F, n), device_zeros(backend, F, n),
+                        device_zeros(backend, Tacc, n), here, weight[keep])
 end
 
 function SurfaceSites(w::WaveInMedium, grid::YeeGrid, box, range, field, ε, ctx)
@@ -384,7 +388,7 @@ function total_field_elements(p::HuygensSurfaceSource, m::AbstractDGMesh, units)
     p.box === nothing || return inside_box(m, units, p.box)
     p.sphere === nothing || return inside_sphere(m, units, p.sphere)
     x₀ = internal(units, something(p.position), Length())
-    return [(element_centre(m, k)[p.axis] > x₀) == enters_forward(p) for k in 1:nelements(m)]
+    return [(element_centre(m, k)[p.axis] > x₀) == enters_forward(p) for k in 1:held_elements(m)]
 end
 
 "The region of a source on a DG mesh, in internal units."
@@ -439,7 +443,8 @@ struct HuygensDGState{L,I,V<:WaveLocal,F,K1,K2}
     lift!::K2
 end
 
-function instantiate_term(p::HuygensSurfaceSource, m::AbstractDGMesh{D}, ctx) where {D}
+function instantiate_term(p::HuygensSurfaceSource, part::AbstractDGMesh{D}, ctx) where {D}
+    m = whole(part)
     (; units, model, backend) = ctx
     T, L, Nfp, layout = field_type(ctx.precision), model.scene.size, nface_nodes(m.ref), dg_layout(backend)
     inside = total_field_elements(p, m, units)
@@ -459,18 +464,22 @@ function instantiate_term(p::HuygensSurfaceSource, m::AbstractDGMesh{D}, ctx) wh
     # The second copy of a mesh with Bloch-periodic axes takes the imaginary part, Im z = Re(−iz).
     first_copy = nelements(m) ÷ ncopies(m)
     b[:, :, [k > first_copy for (k, _, _) in faces for _ in 1:Nfp]] .*= -im
+    # The faces of this rank, with its numbers of the elements.
+    own = own_places(part, faces)
+    b, delay = reshape(b, size(b, 1), size(b, 2), Nfp, :)[:, :, :, own], reshape(delay, Nfp, :)[:, own]
+    faces = [(own_element(part, k), f, side) for (k, f, side) in faces[own]]
 
-    elements = sort!(unique(Int32(k) for (k, _, _) in faces))
-    slot, face, normal = zeros(Int32, nelements(m)), zeros(Int32, D + 1, length(elements)), zeros(4, length(faces))
+    elements = sort!(unique(Int32[k for (k, _, _) in faces]))
+    slot, face, normal = zeros(Int32, nelements(part)), zeros(Int32, D + 1, length(elements)), zeros(4, length(faces))
     slot[elements] = eachindex(elements)
     for (j, (k, f, side)) in enumerate(faces)
         face[f, slot[k]] = j
-        n = D == 2 ? (m.nx[f, k], m.ny[f, k], 0.0) : ntuple(a -> m.face_n[a, f, k], 3)
-        normal[:, j] .= (n..., side * m.fscale[f, k] * w.n / 2)
+        n = D == 2 ? (part.nx[f, k], part.ny[f, k], 0.0) : ntuple(a -> part.face_n[a, f, k], 3)
+        normal[:, j] .= (n..., side * part.fscale[f, k] * w.n / 2)
     end
     dev(a) = to_device(backend, T.(a))
     view_ = WaveLocal(Val(D), to_device(backend, slot), to_device(backend, face), to_device(backend, Int8[side for (_, _, side) in faces]),
-                      dev(normal), dev(reshape(delay ./ w.σ, Nfp, :)), to_device(backend, Complex{T}.(b)), dev(padded(m.ref.lift, m.npad)),
+                      dev(normal), dev(delay ./ w.σ), to_device(backend, Complex{T}.(reshape(b, size(b, 1), size(b, 2), :))), dev(padded(m.ref.lift, m.npad)),
                       T(1 / w.n), T(1 / medium.eps_inf), WavePulse(w))
     flux = layout isa NodeKernels ? device_zeros(backend, T, length(components), Nfp, length(faces)) : nothing
     return HuygensDGState(layout, to_device(backend, elements), elements, view_, [(k, f) for (k, f, side) in faces if side > 0], flux, Ref(false),

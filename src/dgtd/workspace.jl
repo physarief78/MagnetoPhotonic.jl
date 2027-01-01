@@ -158,19 +158,19 @@ end
     end
 end
 
-@inline function finish_rk_stage!(ws::DGWorkspace{M,L,P,B,A,Nothing}, b) where {M,L,P,B,A<:AbstractArray}
+@inline function finish_rk_stage!(ws::DGWorkspace{M,L,P,B,A,Nothing}, b, more = false) where {M,L,P,B,A<:AbstractArray}
     ws.update!(ws.q, ws.res, b; ndrange = length(ws.res))
-    fill_halo!(ws)
+    more ? start_halo!(ws) : fill_halo!(ws)
     return nothing
 end
 
-@inline function finish_rk_stage!(ws::DGWorkspace{M,L,P,B,A,A}, b) where {M,L,P,B,A<:AbstractArray}
+@inline function finish_rk_stage!(ws::DGWorkspace{M,L,P,B,A,A}, b, more = false) where {M,L,P,B,A<:AbstractArray}
     if !isempty(ws.local_elements)
         ws.update!(ws.q_next, ws.q, ws.res, ws.local_elements, b;
                    ndrange = (size(ws.q, 1), size(ws.q, 2), length(ws.local_elements)))
     end
     ws.q, ws.q_next = ws.q_next, ws.q
-    fill_halo!(ws)
+    more ? start_halo!(ws) : fill_halo!(ws)
     return nothing
 end
 
@@ -192,6 +192,7 @@ function step_with_stages!(ws::DGWorkspace, before_stage::F) where {F}
     ws.n == 0 && sample_all!(Tuple(ws.monitors), ws)
     refine!(ws, ws.refinement)
     step_unwatched!(ws, before_stage)
+    share_sample!(ws)
     sample_all!(Tuple(ws.monitors), ws)
     return ws
 end
@@ -204,6 +205,7 @@ end
 
 function finish_dg_step!(ws)
     dt = ws.mesh.dt
+    isempty(ws.ends) || share_sample!(ws)
     run_phase!(ws.ends, ws, EndStep(), StepInfo(ws.n, ws.t, dt))
     ws.n += 1
     ws.t = ws.n * dt
@@ -221,8 +223,9 @@ function advance!(ws, ::Nothing, before_stage::F = nothing) where {F}
     for stage in eachindex(A)
         info = StageInfo(ws.n, ws.t + C[stage] * dt, dt, A[stage], B[stage])
         before_stage === nothing || before_stage(stage)
+        start_stage!(ws, info)
         run_stage!(ws.schedule, ws, info)
-        finish_rk_stage!(ws, eltype(ws.q)(info.b))
+        finish_rk_stage!(ws, eltype(ws.q)(info.b), stage < length(A))
     end
     return nothing
 end
@@ -271,28 +274,17 @@ end
 const DG_COMPONENTS_2D = ("Ex", "Ey", "Hz")
 const DG_COMPONENTS_3D = ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
 
-function check_finite(ws::DGWorkspace{DGMesh})
-    all(isfinite, ws.q) && return nothing
-    q = Array(ws.q)
-    I = CartesianIndices(q)[findfirst(!isfinite, q)]
-    n, c, k = min.(Tuple(I), (nnodes(ws.mesh), size(q, 2), nelements(ws.mesh)))
-    u = ws.units
-    x, y = si(u, ws.mesh.x[n, k], Length()), si(u, ws.mesh.y[n, k], Length())
-    error("$(DG_COMPONENTS_2D[c]) is $(q[I]) at x = $(format_length(x)), y = $(format_length(y)) (triangle $k) " *
+function check_finite(ws::DGWorkspace)
+    m, u = ws.mesh, ws.units
+    all_ranks(ranks_of(ws), all(isfinite, ws.q)) && return nothing
+    q = Array(ws.q)[:, :, 1:nelements(m)]
+    place = findfirst(!isfinite, q)
+    place === nothing && error("the fields of another rank are not finite after step $(ws.n): the simulation is unstable or a source is not finite")
+    D, (n, c, k) = dimension(m), Tuple(place)
+    names, noun = D == 2 ? (DG_COMPONENTS_2D, "triangle") : (DG_COMPONENTS_3D, "tetrahedron")
+    where_ = join(("$(AXIS_NAMES[a]) = $(format_length(si(u, coordinates(m)[a][min(n, nnodes(m)), k], Length())))" for a in 1:D), ", ")
+    error("$(names[c]) is $(q[place]) at $where_ ($noun $(whole_element(m, k))) " *
           "after step $(ws.n) (t = $(format_time(si(u, ws.t, Time())))): the simulation is unstable or a source is not finite")
-end
-
-function check_finite(ws::DGWorkspace{DGMesh3D})
-    all(isfinite, ws.q) && return nothing
-    q = Array(ws.q)
-    I = CartesianIndices(q)[findfirst(!isfinite, q)]
-    n, c, k = min.(Tuple(I), (nnodes(ws.mesh), size(q, 2), nelements(ws.mesh)))
-    u = ws.units
-    x = si(u, ws.mesh.x[n, k], Length())
-    y = si(u, ws.mesh.y[n, k], Length())
-    z = si(u, ws.mesh.z[n, k], Length())
-    error("$(DG_COMPONENTS_3D[c]) is $(q[I]) at x = $(format_length(x)), y = $(format_length(y)), z = $(format_length(z)) " *
-          "(tetrahedron $k) after step $(ws.n) (t = $(format_time(si(u, ws.t, Time())))): the simulation is unstable or a source is not finite")
 end
 
 function results(ws::DGWorkspace)

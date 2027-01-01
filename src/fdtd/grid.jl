@@ -119,17 +119,40 @@ function dual_width(a::YeeAxis, j)
 end
 
 """
+    GridPart
+
+Where a [`YeeGrid`](@ref) of one rank lies in the whole grid: the `axes` of the whole grid; the `offset` of its indices, those of the whole
+grid minus its own; the cells and nodes that the rank owns, in its own indices; the number of ghost cells `above` them; the `ranks`, the number
+of parts along each axis (`dims`) and the `place` of this one among them; the `settings` and the `model` of the run. See parallel/grid_part.jl.
+"""
+struct GridPart
+    axes::NTuple{3,YeeAxis}
+    offset::NTuple{3,Int}
+    cells::NTuple{3,UnitRange{Int}}
+    nodes::NTuple{3,UnitRange{Int}}
+    above::Int
+    ranks::Union{Nothing,Ranks}
+    dims::NTuple{3,Int}
+    place::NTuple{3,Int}
+    settings::Any
+    model::Any
+end
+
+"""
     YeeGrid{N}
 
 A Yee grid for an N-dimensional scene: three axes, the ones beyond N being absent, and
-the time step, all in internal units. Every field array has the size [`array_size`](@ref)
+the time step, all in internal units. `part` is `nothing`, or says which part of a larger grid
+this is when several ranks share a run. Every field array has the size [`array_size`](@ref)
 `(Nx, Ny, Nz)` with one entry per site, plus unused padding at the far end of bounded
 axes for the components that sit at half nodes.
 """
 struct YeeGrid{N}
     axes::NTuple{3,YeeAxis}
     dt::Float64
+    part::Union{Nothing,GridPart}
 end
+YeeGrid{N}(axes, dt) where {N} = YeeGrid{N}(axes, dt, nothing)
 
 dimension(::YeeGrid{N}) where {N} = N
 array_size(g::YeeGrid) = map(nsites, g.axes)
@@ -229,6 +252,9 @@ function site_volume(g::YeeGrid, field::Symbol, c, I)
     end
     return v
 end
+
+"Whether the array entry of component c at I is unused: beyond the last half node of a bounded axis."
+is_padding(g::YeeGrid, field::Symbol, c, I) = any(a -> (field === :E) == (a == c) && I[a] > ncells(g.axes[a]), 1:3)
 
 "The array index with `g` along `axis` and (u, v) along the other two axes, in order."
 @inline place(axis, g, u, v) = axis == 1 ? (g, u, v) : axis == 2 ? (u, g, v) : (u, v, g)

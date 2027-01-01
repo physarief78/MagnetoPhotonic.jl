@@ -81,9 +81,10 @@ struct ModeSourceYeeState{H<:HuygensYeeState}
 end
 
 function instantiate_term(p::ModeSource, grid::YeeGrid{D}, ctx) where {D}
-    s = YeePortSection(p.port, grid, ctx)
+    near = port_context(p.port, grid, ctx)
+    s = YeePortSection(p.port, near)
     pulse, band = launched_modes(p, s, ctx.units, D)
-    sites(field) = SurfaceSites(s, ω -> band(p.mode, ω), pulse, grid, field, ctx)
+    sites(field) = SurfaceSites(s, ω -> band(p.mode, ω), pulse, near, field, ctx)
     present = pulse.t₀ .+ (-1, 1) .* WAVE_SPAN .* pulse.σ
     surface = HuygensYeeState(sites(:H), sites(:E), WavePulse(pulse.ω₀, pulse.σ, pulse.t₀), (present[1] - grid.dt, present[2]),
                               add_wave!(ctx.backend), surface_work!(ctx.backend))
@@ -91,8 +92,9 @@ function instantiate_term(p::ModeSource, grid::YeeGrid{D}, ctx) where {D}
 end
 
 "The sites of `field` that a source at a port corrects, for the pulse of a guided mode with the fields `mode(ω)`."
-function SurfaceSites(s::YeePortSection, mode, pulse, grid::YeeGrid, field, ctx)
+function SurfaceSites(s::YeePortSection, mode, pulse, near, field, ctx)
     (; port, node, range) = s
+    grid = whole(near.grid::YeeGrid)
     a, forward = port.axis, port.direction > 0
     # The device side of the port: only the plane of the port counts as a face.
     lo(t) = t == a ? (forward ? node : 1) : first(range[place_across(s, t)])
@@ -100,7 +102,7 @@ function SurfaceSites(s::YeePortSection, mode, pulse, grid::YeeGrid, field, ctx)
     around(t) = t != a && !s.closed[place_across(s, t)]
     box = BalanceBox(ntuple(lo, 3), ntuple(hi, 3), ntuple(around, 3), ntuple(t -> t == a ? (!forward, forward) : (true, true), 3))
     sites, patches = surface_patches(grid, box, field, 1.0)
-    ε = field === :E ? ctx.material.eps_inf[Int.(Array(ctx.material.class)[sites])] : ones(length(sites))
+    ε = field === :E ? near.material.eps_inf[Int.(Array(near.material.class)[relocated(sites, grid, near.grid)[2]])] : ones(length(sites))
     function values(ω)
         m, C = mode(ω), zeros(ComplexF64, length(sites))
         other = field === :E ? m.H .* outside(s, m.β) : m.E          # what the updates take from across the surface
@@ -227,7 +229,7 @@ function PortJumps(faces, jump, rates, (K, corners), signals, T, backend)
     slot, face = zeros(Int32, K), zeros(Int32, corners, length(elements))
     slot[elements] = eachindex(elements)
     parts = [[rates(k, f, view(jump, :, :, j, i)) for j in axes(jump, 3)] for (i, (k, f)) in enumerate(faces)]
-    total = zeros(size(parts[1][1])..., size(jump, 3), length(elements))
+    total = zeros((isempty(parts) ? (1, 6) : size(parts[1][1]))..., size(jump, 3), length(elements))
     for (i, (k, f)) in enumerate(faces)
         face[f, slot[k]] = i
         for j in axes(jump, 3)
@@ -254,7 +256,7 @@ end
 
 function instantiate_term(p::ModeSource, m::AbstractDGMesh{D}, ctx) where {D}
     T, backend, u = field_type(ctx.precision), ctx.backend, ctx.units
-    section = DGPortSection(p.port, m, ctx)
+    section = DGPortSection(p.port, whole(m), ctx)
     (; A, ω₀, σ, t₀), band = launched_modes(p, section, u, D)
     terms, profile = mode_profile(band, p.mode, ω₀, σ, p.port.axis)
     signals = ModeSignals(terms, A, ω₀, σ, t₀)
@@ -268,7 +270,8 @@ function instantiate_term(p::ModeSource, m::AbstractDGMesh{D}, ctx) where {D}
         jump[:, :, :, n + j] = -profile[:, :, :, j]
     end
     rates(k, f, Δ) = padded(jump_rates(m, k, f, Δ), m.npad)
-    jumps = PortJumps([inner; faces], jump, rates, (nelements(m), D + 1), signals, T, backend)
+    all_faces = [inner; faces]
+    jumps = PortJumps(own_faces(m, all_faces), jump[:, :, :, own_places(m, all_faces)], rates, (nelements(m), D + 1), signals, T, backend)
     elements = Int32.(findall(>(0), Array(jumps.slot)))
     return ModeSourceDGState(dg_layout(backend), to_device(backend, elements), elements, jumps,
                              film === nothing ? nothing : film_jumps(film, something(m.film), view(profile, :, :, :, n+1:size(profile, 4)), signals, T, backend),

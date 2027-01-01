@@ -38,7 +38,7 @@ exact energy Σ E·D V/2 at these sites. On a uniform grid Kᵢⱼ = kᵢⱼ / 4
 of the four neighbours. Between the ends of a [`BlochPeriodic`](@ref) axis kᵢⱼ takes the phase of
 the fields, e^{±ikL}, and kⱼᵢ = kᵢⱼ*.
 """
-struct SubpixelTensor{I,A,V,W}
+struct SubpixelTensor{I,A,V,W,S}
     site::I               # linear E index of each tensor site, increasing (device)
     diag::A               # Kᵢᵢ (device)
     first::I              # off-diagonal entries of site t: first[t]:first[t+1]-1 (device)
@@ -47,6 +47,27 @@ struct SubpixelTensor{I,A,V,W}
     host::@NamedTuple{site::Vector{Int}, diag::Vector{Float64}, first::Vector{Int}, col::Vector{Int},
                       value::Vector{W}, volume::Vector{Float64}}
     diagonal_sites::Int   # interface sites whose ε̃∞⁻¹ is diagonal: their class holds it
+    shared::S             # with several ranks, what the products of the host need from the others
+end
+
+"The tensor sites of a rank: those it owns, with weight 1, and the exchange of values at the others."
+struct SharedTensor{H}
+    owned::Vector{Bool}
+    halo::H
+end
+SharedTensor(::Nothing, grid, args...) = nothing
+function SharedTensor(ranks::Ranks, grid, host, ::Type{W}) where {W}
+    keys, _ = whole_sites(grid, host.site)
+    owned = collect(Bool, owned_sites(grid, :E, host.site))
+    needed = copy(owned)                                     # sites that an own one is coupled with
+    for i in eachindex(owned), k in host.first[i]:host.first[i + 1]-1
+        owned[i] && (needed[host.col[k]] = true)
+    end
+    place = CartesianIndices((array_size(whole(grid))..., 3))
+    owner = [needed[i] ? owner_of(grid.part, Tuple(place[k])[1:3]) : 0 for (i, k) in enumerate(keys)]
+    # The values at the ghost sites are those of the fields there, so they take the Bloch phase of the site.
+    _, factor = whole_sites(grid, host.site)
+    return SharedTensor(owned, entry_halo(ranks, keys, owned, owner, factor, [collect(eachindex(keys))], 1, W, CPU()))
 end
 
 ntensor(t::SubpixelTensor) = length(t.host.site)
@@ -156,12 +177,20 @@ function YeeMaterial(r::Raster, grid::YeeGrid, backend, ::Type{T}, ::Anisotropic
     host = (site = sites, diag = diag, first = cumsum([1; length.(rows)]),
             col = [j for row in rows for (j, _) in row], value = valtype(pair)[v for row in rows for (_, v) in row], volume = volume)
     number = valtype(pair) <: Complex ? Complex{T} : T
-    t = isempty(sites) ? nothing :
+    ranks = ranks_of(grid)
+    t = !any_rank(ranks, !isempty(sites)) ? nothing :
         SubpixelTensor(to_device(backend, Int32.(host.site)), to_device(backend, T.(host.diag)),
                        to_device(backend, Int32.(host.first)), to_device(backend, Int32.(host.col)),
-                       to_device(backend, number.(host.value)), host, diagonal_sites)
+                       to_device(backend, number.(host.value)), host, diagonal_sites,
+                       SharedTensor(ranks, grid, host, any(ax -> ax.wrap != 1, whole(grid).axes) ? ComplexF64 : Float64))
     return YeeMaterial(to_device(backend, stored_class), to_device(backend, T.(1 ./ eps)), eps, t)
 end
+
+# Dot products of vectors at the tensor sites, and the values at the sites of other ranks.
+tensor_dot(::Nothing, a, b) = sum(real.(conj.(a) .* b))
+tensor_dot(s::SharedTensor, a, b) = all_sum(s.halo.ranks, Float64(sum(real.(conj.(a) .* b) .* s.owned; init = 0.0)))
+from_owners!(::Nothing, x) = x
+from_owners!(s::SharedTensor, x) = (exchange_columns!(s.halo, reshape(x, 1, :), 1, CPU()); x)
 
 # Products with the tensor, on the host in Float64: K x, and S x with the symmetric
 # S = V^½ K V^-½, which has the eigenvalues of K.
@@ -183,13 +212,13 @@ The extreme eigenvalues of ε̃∞⁻¹ over the tensor sites, by power iteratio
 iteration on λmax − K (λmin). The scheme is stable when λmin > 0 and courant ≤ 1/√λmax.
 """
 function tensor_spectrum(t::SubpixelTensor; iterations = 400)
-    h = t.host
-    dot(a, b) = sum(real.(conj.(a) .* b))
+    h, shared = t.host, t.shared
+    dot(a, b) = tensor_dot(shared, a, b)
     function largest(apply)
-        x = [1.0 + 0.1 * sin(i) for i in eachindex(h.site)]
+        x = number_type(shared, Float64)[1.0 + 0.1 * sin(i) for i in eachindex(h.site)]
         λ = 0.0
         for _ in 1:iterations
-            y = apply(x)
+            y = apply(from_owners!(shared, x))
             λ = dot(x, y) / dot(x, x)
             x = y ./ sqrt(dot(y, y))
         end
@@ -207,11 +236,11 @@ D with ε̃∞⁻¹ D = E at the tensor sites: conjugate gradients on the symmet
 V K D = V E, preconditioned by its diagonal, to a relative residual of 10⁻¹⁴.
 """
 function tensor_solve(t::SubpixelTensor, E::Vector)
-    h = t.host
+    h, shared = t.host, t.shared
     b = h.volume .* E
-    all(iszero, b) && return zero(E)
-    dot(a, c) = sum(real.(conj.(a) .* c))
-    M(x) = h.volume .* tensor_times(h, x)
+    iszero(tensor_dot(shared, b, b)) && return zero(E)
+    dot(a, c) = tensor_dot(shared, a, c)
+    M(x) = h.volume .* tensor_times(h, from_owners!(shared, x))
     P = 1 ./ (h.volume .* h.diag)
     x = E ./ h.diag
     r = b .- M(x)
@@ -228,8 +257,10 @@ function tensor_solve(t::SubpixelTensor, E::Vector)
         rz, rz_old = dot(r, z), rz
         p = z .+ (rz / rz_old) .* p
     end
-    return x
+    return from_owners!(shared, x)
 end
+number_type(::Nothing, T) = T
+number_type(s::SharedTensor, T) = eltype(eltype(s.halo.sent)) <: Complex ? Complex{T} : T
 
 """
     check_tensor_box(t, box, grid, units)
@@ -238,12 +269,14 @@ Throw an `ArgumentError` if a balance box weighs two coupled tensor sites differ
 energy Σ E·D V/2 of a box is exact only when its faces keep clear of the couplings.
 """
 function check_tensor_box(t::SubpixelTensor, box::BalanceBox, grid::YeeGrid{N}, units) where {N}
-    h = t.host
+    h, box, ranks = t.host, all_sites(box), ranks_of(grid)
     place = CartesianIndices((array_size(grid)..., 3))
     weight(s) = (I = place[s]; box_weight(box, :E, I[4], Tuple(I)[1:3]))
-    for i in eachindex(h.site), k in h.first[i]:h.first[i + 1]-1
-        weight(h.site[i]) == weight(h.site[h.col[k]]) && continue
-        I = place[h.site[i]]
+    cut = findfirst(i -> any(k -> weight(h.site[i]) != weight(h.site[h.col[k]]), h.first[i]:h.first[i + 1]-1), eachindex(h.site))
+    any_rank(ranks, cut !== nothing) && cut === nothing &&
+        throw(ArgumentError("EnergyLedger: a face of the box cuts the smoothed sites of an interface; move the face at least one cell away from the interface"))
+    if cut !== nothing
+        I = place[h.site[cut]]
         r = site_position(grid, :E, I[4], Tuple(I)[1:3])
         where_ = join((string(AXIS_NAMES[a], " = ", format_length(si(units, r[a], Length()))) for a in 1:N), ", ")
         throw(ArgumentError("EnergyLedger: a face of the box cuts the smoothed sites of an interface near " *

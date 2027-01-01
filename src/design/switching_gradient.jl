@@ -462,7 +462,8 @@ The models for θ ± 10⁻⁶|θ| give the changes in the sources and magnetic c
 Match the structure of θ, including field names and array sizes. The two perturbed values must be finite and distinct in Float64.
 """
 function design_gradient(f, model, θ, settings::YeeFDTD; tstop, steps = nothing, backend = CPU(), precision::PrecisionPolicy = Float64Precision(),
-                         units::OpticalUnits = OpticalUnits(), verbose::Bool = false)
+                         units::OpticalUnits = OpticalUnits(), verbose::Bool = false, ranks = nothing)
+    ranks === nothing || throw(ArgumentError("design_gradient does not run on several ranks yet"))
     return switching_gradient(f, model, θ, settings; tstop, steps, options = (; backend, precision, units, verbose))
 end
 

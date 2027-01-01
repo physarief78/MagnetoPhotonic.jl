@@ -98,6 +98,15 @@ struct PortPlane{C}
     out::ModeBand
     E::C                         # frequencies × nodes of the port × the two axes across
     H::C
+    held::NTuple{2,UnitRange{Int}}     # which nodes of the port this rank samples: all of them without ranks
+end
+
+"The nodes of a port, counted along the two axes across, that a rank samples."
+function port_nodes(s::YeePortSection, grid::YeeGrid)
+    grid.part === nothing && return map(r -> 1:length(r), s.range)
+    own, a = owned_nodes_whole(grid), s.port.axis
+    s.node - s.port.direction in own[a] || return (1:0, 1:0)
+    return map((r, t) -> max(first(r), first(own[t])) - first(r) + 1:min(last(r), last(own[t])) - first(r) + 1, s.range, s.across)
 end
 
 struct SParameterYeeState{V,P<:NamedTuple,K}
@@ -112,14 +121,14 @@ function instantiate_monitor(m::SParameterMonitor, grid::YeeGrid, ctx)
     Tacc, backend = accum_type(ctx.precision), ctx.backend
     ω = [2π / internal(ctx.units, λ, Length()) for λ in m.wavelengths]
     source, driven = driving_state(m, ctx)
-    dft(s) = device_zeros(backend, Complex{Tacc}, length(ω), length.(s.range)..., 2)
+    dft(s) = device_zeros(backend, Complex{Tacc}, length(ω), length.(port_nodes(s, grid))..., 2)
     known = Tuple{YeePortSection,NTuple{2,ModeBand}}[]                         # ports of the same guide share its modes
     ports = map(m.ports) do port
         s = port == source.section.port ? source.section : YeePortSection(port, grid, ctx)
         k = findfirst(((other, _),) -> same_guide(s, other, first(ω)), known)
         k === nothing && push!(known, (s, port_bands(s, ω)))
         (other, bands) = known[something(k, length(known))]
-        PortPlane(s, (port.direction == other.port.direction ? bands : reverse(bands))..., dft(s), dft(s))
+        PortPlane(s, (port.direction == other.port.direction ? bands : reverse(bands))..., dft(s), dft(s), port_nodes(s, grid))
     end
     # The pulse A/√2π ∫ dx e^{−x²/2} c(x) cos(ω(t − t₀)) with x = (ω − ω₀) σ has the DFT below times c.
     (; A, ω₀, σ, t₀) = source.pulse
@@ -141,21 +150,25 @@ end
 function sample!(s::SParameterYeeState, ws)
     foreach(s.ports) do p
         (; port, node, across, range) = p.section
+        isempty(p.E) && return
+        o = offset_of(ws.grid)
+        node -= o[port.axis]
         behind = node - port.direction
-        s.accumulate!(p.E, p.H, s.ω, ws.E, ws.H, port.axis, across, behind, min(node, behind), first.(range) .- 1, ws.t, ws.grid.dt; ndrange = size(p.E))
+        offset = first.(range) .+ first.(p.held) .- 2 .- map(t -> o[t], across)
+        s.accumulate!(p.E, p.H, s.ω, ws.E, ws.H, port.axis, across, behind, min(node, behind), offset, ws.t, ws.grid.dt; ndrange = size(p.E))
     end
     return nothing
 end
 
 function result(s::SParameterYeeState, ws::YeeWorkspace)
     return scattering_table(s.ports, s.ω_host, s.a, ws.units) do p
-        N, nω = size(p.section.area, 1), length(s.ω_host)
+        N, nω = length.(p.section.range), length(s.ω_host)
         map((p.E, p.H)) do dft
-            F, values = zeros(ComplexF64, N, 3, 1, nω), reshape(Array(dft), nω, N, 2)
+            F, values = zeros(ComplexF64, N..., 3, 1, nω), Array(dft)
             for (c, t) in enumerate(p.section.across), w in 1:nω
-                F[:, t, 1, w] = view(values, w, :, c)
+                F[p.held..., t, 1, w] = view(values, w, :, :, c)
             end
-            F
+            all_sum(ranks_of(ws), reshape(F, prod(N), 3, 1, nω))
         end
     end
 end
@@ -168,13 +181,15 @@ end
 
 One port of an `SParameterMonitor` on a DG mesh: its modes into and out of the device, the `surfaces` with
 the running DFTs of the fields on its faces and film edges, and for each item of the port the
-`frame` (normal and tangents, along the axes of the scene) and the `impedance` of the upwind flux.
+`frame` (normal and tangents, along the axes of the scene) and the `impedance` of the upwind flux. `items` lists the items to which the
+faces and edges of the surfaces belong: all of them without ranks.
 """
 struct PortModes{S<:Tuple}
     section::DGPortSection
     into::ModeBand
     out::ModeBand
     surfaces::S
+    items::Vector{Int}
     frame::Array{Float64,3}
     impedance::Matrix{Float64}
 end
@@ -194,7 +209,7 @@ function instantiate_monitor(m::SParameterMonitor, mesh::AbstractDGMesh, ctx)
     source, driven = driving_state(m, ctx)
     ω = [2π / internal(ctx.units, λ, Length()) for λ in m.wavelengths]
     ports = map(m.ports) do port
-        section = port == source.section.port ? source.section : DGPortSection(port, mesh, ctx)
+        section = port == source.section.port ? source.section : DGPortSection(port, whole(mesh), ctx)
         PortModes(section, port_bands(section, ω)..., port_surfaces(section, mesh, length(ω), ctx)...)
     end
     fields = FluxSpectrumDGState(to_device(backend, Tacc.(ω)), 2π / maximum(ω), device_zeros(backend, Complex{Tacc}, length(ω)),
@@ -203,18 +218,20 @@ function instantiate_monitor(m::SParameterMonitor, mesh::AbstractDGMesh, ctx)
     return SParameterState(fields, ports, source, driven, source.mode, ω, zeros(ComplexF64, length(source.jumps.signals.terms), length(ω)))
 end
 
-"The surfaces of a port for the kernels, and the frames and impedances of its items."
+"The surfaces of a port for the kernels, the items there, and the frames and impedances of all items."
 function port_surfaces(s::DGPortSection, mesh::AbstractDGMesh{D}, frequencies, ctx) where {D}
     T, Tacc, backend = field_type(ctx.precision), accum_type(ctx.precision), ctx.backend
     surface(q, faces, nodes, dim) = FluxSurface(q, faces, zeros(nodes, 0), Float64[], dim, frequencies, T, Tacc, backend)
-    faces = FaceSet(mesh, s.faces, T, backend; geometry = flat_face)
-    surfaces, frame, impedance = (surface(nothing, faces, nface_nodes(mesh.ref), D),), Float64.(Array(faces.frame)), Float64.(Array(faces.impedance))
-    s.film === nothing && return surfaces, frame, impedance
+    faces = FaceSet(mesh, own_faces(mesh, s.faces), T, backend; geometry = flat_face)
+    all_faces = mesh.part === nothing ? faces : FaceSet(whole(mesh), s.faces, T, KernelAbstractions.CPU(); geometry = flat_face)
+    surfaces, items = (surface(nothing, faces, nface_nodes(mesh.ref), D),), own_places(mesh, s.faces)
+    frame, impedance = Float64.(Array(all_faces.frame)), Float64.(Array(all_faces.impedance))
+    s.film === nothing && return surfaces, items, frame, impedance
     f = mesh.film
     edges = FaceSet(f, s.film.edges, T, backend)
     q = only(x for x in ctx.states if x isa SheetFilmState).fields.u
     to_scene = [mod1(a - f.axis + 1, 3) for a in 1:3]               # which component in the frame of the film lies along the axis a
-    return (surfaces..., surface(q, edges, nedge_nodes(f), 3)), cat(frame, Float64.(Array(edges.frame))[to_scene, :, :]; dims = 3),
+    return (surfaces..., surface(q, edges, nedge_nodes(f), 3)), [items; length(items)+1:length(items)+length(edges)], cat(frame, Float64.(Array(edges.frame))[to_scene, :, :]; dims = 3),
            hcat(impedance, Float64.(Array(edges.impedance)))
 end
 
@@ -237,23 +254,24 @@ function add_source_spectrum!(spectrum, source, ω, t, dt)
     return nothing
 end
 
-"The DFTs of E and H on the items of a port, nodes × 3 × items × frequencies."
-function port_fields(p::PortModes)
+"The DFTs of E and H on the items of a port, nodes × 3 × items × frequencies, from all ranks."
+function port_fields(p::PortModes, ranks)
     nodes, items, nω = size(p.section.mass[1], 1), length(p.section.mass), size(first(p.surfaces).dft, 1)
     E, H, before = zeros(ComplexF64, nodes, 3, items, nω), zeros(ComplexF64, nodes, 3, items, nω), 0
     for surface in p.surfaces
         u = reshape(Array(surface.dft), nω, size(surface.u)...)
         for w in 1:nω, j in axes(u, 3), l in axes(u, 2)
-            t₁, t₂ = view(p.frame, :, 2, before + j), view(p.frame, :, 3, before + j)
-            E[l, :, before + j, w] .= u[w, l, j, 1] .* t₁
-            H[l, :, before + j, w] .= u[w, l, j, 2] .* t₂
+            i = p.items[before + j]
+            t₁, t₂ = view(p.frame, :, 2, i), view(p.frame, :, 3, i)
+            E[l, :, i, w] .= u[w, l, j, 1] .* t₁
+            H[l, :, i, w] .= u[w, l, j, 2] .* t₂
             size(u, 4) == 4 || continue
-            E[l, :, before + j, w] .+= u[w, l, j, 3] .* t₂
-            H[l, :, before + j, w] .+= u[w, l, j, 4] .* t₁
+            E[l, :, i, w] .+= u[w, l, j, 3] .* t₂
+            H[l, :, i, w] .+= u[w, l, j, 4] .* t₁
         end
         before += size(u, 3)
     end
-    return E, H
+    return all_sum(ranks, E), all_sum(ranks, H)
 end
 
 # Behind the driven port there is no incident field, but the upwind flux in the running DFT took
@@ -278,7 +296,7 @@ end
 function result(s::SParameterState, ws::DGWorkspace)
     ω, driven, (U, a) = s.ω, s.ports[s.driven], entering_mode(s)
     return scattering_table(s.ports, ω, a, ws.units) do p
-        E, H = port_fields(p)
+        E, H = port_fields(p, ranks_of(ws))
         p === driven && foreach(w -> without_incident!(view(E, :, :, :, w), view(H, :, :, :, w), U[w], p), eachindex(ω))
         E, H
     end

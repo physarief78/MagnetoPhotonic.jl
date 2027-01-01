@@ -24,16 +24,16 @@ function neighbour(m::AbstractDGMesh, k, f)
     return e ≤ 0 ? e : (e - 1) ÷ (ncomponents(m) * m.npad) + 1
 end
 
-"Which elements have their centre inside the box with the opposite corners `from` and `to` (m)."
+"Which of the elements here, those of other ranks too, have their centre inside the box with the opposite corners `from` and `to` (m)."
 function inside_box(m::AbstractDGMesh{D}, units, (from, to)) where {D}
     lo, hi = (ntuple(a -> internal(units, v[a], Length()), D) for v in (from, to))
-    return [all(lo .< element_centre(m, k) .< hi) for k in 1:nelements(m)]
+    return [all(lo .< element_centre(m, k) .< hi) for k in 1:held_elements(m)]
 end
 
-"Which elements have their centre inside the sphere (a circle in 2D) of the given centre and radius (m)."
+"Which of them have their centre inside the sphere (a circle in 2D) of the given centre and radius (m)."
 function inside_sphere(m::AbstractDGMesh{D}, units, (centre, radius)) where {D}
     c, R = ntuple(a -> internal(units, centre[a], Length()), D), internal(units, radius, Length())
-    return [sum(abs2, element_centre(m, k) .- c) < R^2 for k in 1:nelements(m)]
+    return [sum(abs2, element_centre(m, k) .- c) < R^2 for k in 1:held_elements(m)]
 end
 
 """
@@ -44,7 +44,7 @@ element outside, and absorbing outer faces. Nothing passes a conductor.
 """
 function surface_faces(m::AbstractDGMesh{D}, inside) where {D}
     leaves(k, f) = (k2 = neighbour(m, k, f); k2 < 0 || (k2 > 0 && !inside[k2]))
-    return [(k, f) for k in findall(inside) for f in 1:D+1 if leaves(k, f)]
+    return [(k, f) for k in 1:nelements(m) if inside[k] for f in 1:D+1 if leaves(k, f)]
 end
 
 """

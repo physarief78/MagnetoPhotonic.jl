@@ -1,6 +1,6 @@
 """
     discretize(model, settings::YeeFDTD; backend = CPU(), precision = Float64Precision(),
-               units = OpticalUnits(), verbose = true) -> workspace
+               units = OpticalUnits(), verbose = true, ranks = nothing, split = nothing) -> workspace
 
 Put `model` on a Yee grid: build the grid, check every term and monitor, paint the scene
 onto the grid, order the terms by their couplings, instantiate them in internal units on
@@ -8,13 +8,24 @@ onto the grid, order the terms by their couplings, instantiate them in internal 
 the arrays take more than 95 % of the memory the device had free, and when a curved metal
 crosses the cells (see [`VolumeAverage`](@ref)). Nothing runs yet; see [`step!`](@ref) and
 [`solve!`](@ref).
+
+With `ranks = mpi_ranks()` several processes share the run ([`mpi_ranks`](@ref)). Every one of them calls the same functions
+in the same order, and holds and advances a part of the grid. `split = (2, 2, 1)` cuts it into 2 × 2 × 1 parts;
+without it the ranks have the least to exchange. `results` gives every rank the results of the whole run, and `fields` the fields
+in its own part.
 """
 function discretize(model::MaxwellModel{<:Scene{N}}, settings::YeeFDTD; backend = CPU(),
                     precision::PrecisionPolicy = Float64Precision(), units::OpticalUnits = OpticalUnits(),
-                    verbose::Bool = true) where {N}
+                    verbose::Bool = true, ranks::Union{Nothing,Ranks} = nothing, split = nothing) where {N}
+    return with_one_voice(() -> yee_workspace(model, settings, backend, precision, units, verbose, ranks, split), ranks)
+end
+
+function yee_workspace(model::MaxwellModel{<:Scene{N}}, settings, backend, precision, units, verbose, ranks, split) where {N}
+    split === nothing || ranks !== nothing || throw(ArgumentError("split needs ranks, for example ranks = mpi_ranks()"))
     free = free_memory(backend)           # before anything is put on the device
     grid = yee_grid(model.scene, settings, units, periodic_axes(model, Val(N)), bloch_vector(model, units))
     settings.whole_cell_metals || warn_curved_metal(model.scene, grid)
+    given = model
     scene = settings.whole_cell_metals ? whole_cell_scene(model.scene, grid) : model.scene
     model = MaxwellModel(scene, model.terms, model.sources, model.boundaries, model.monitors)
     terms = all_terms(model)
@@ -24,6 +35,10 @@ function discretize(model::MaxwellModel{<:Scene{N}}, settings::YeeFDTD; backend 
     for m in model.monitors
         validate_monitor(m, model, grid)
     end
+    if ranks !== nothing
+        check_ranks(model)
+        grid = rank_grid(grid, ranks, split, needs_upper_ghosts(settings, terms) ? 1 : 0, settings, given)
+    end
     raster = rasterize(scene, grid; normals = settings.subpixel isa AnisotropicSubpixel)
     # A shape completely outside the grid or hidden by another material has no active sites.
     if any(is_gyrotropic, raster.media) || !any(t -> t isa DispersivePoles, terms) && any(is_dispersive, raster.media)
@@ -32,6 +47,7 @@ function discretize(model::MaxwellModel{<:Scene{N}}, settings::YeeFDTD; backend 
             iszero(id) || (active[id] = true)
         end
         active[raster.mixed_id] .= true
+        active = any_rank(ranks, active)
         check_pole_terms(terms, raster.media[active])
     end
     T = field_type(precision)
@@ -62,10 +78,13 @@ function discretize(model::MaxwellModel{<:Scene{N}}, settings::YeeFDTD; backend 
     ws = YeeWorkspace(model, grid, raster, material, units, precision, backend, field(), field(),
                       Tuple(states), [term_name(t) for t in ordered], schedule, monitors, coupling, 0, 0.0)
     foreach(s -> check_time_step(s, ws), ws.states)
-    verbose && preflight(stdout, ws, settings, free)
+    verbose && preflight(is_first(ranks) ? stdout : devnull, ws, settings, free)
     warn_memory(ws, free)
     return ws
 end
+
+"Whether a rank needs a ghost cell above its own ones, for sites whose neighbours lie there: those of an ε̃∞⁻¹ or of a gyrotropy."
+needs_upper_ghosts(settings, terms) = settings.subpixel isa AnisotropicSubpixel || any(t -> t isa VoigtGyrotropy, terms)
 
 "The (state, clock) pairs of the terms that run in `phase`, in execution order."
 phase_entries(phase, terms, states) =

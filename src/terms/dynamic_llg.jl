@@ -285,7 +285,7 @@ weights of the cells in the magnetization at value s. `normal[s]` is the share o
 share of cell c in the second one, for each component. Row a + 3 (c − 1) of `reaction` holds the weights of the cells in the mean of M that
 the second case adds up over cell c. `number` lists the cells that hold some of the magnet, and `volume` how much (internal units).
 """
-struct MagnetCoupling{I,V,G}
+struct MagnetCoupling{I,V,G,R}
     number::Vector{Int}
     volume::Vector{Float64}
     site::I
@@ -295,6 +295,7 @@ struct MagnetCoupling{I,V,G}
     gather::G
     spread::G
     reaction::G
+    ranks::R                         # that share the values, or nothing: `gather` has only those which this rank owns
 end
 
 "What one cell and one value of H have to do with each other: the weight of the value in the integral over the cell, and that of the cell in the value."
@@ -306,7 +307,8 @@ struct CouplingEntry
     spread::Float64
 end
 
-function MagnetCoupling(entries::Vector{CouplingEntry}, volumes::Dict{Int,Float64}, normals::Dict{Int,Float64}, backend)
+function MagnetCoupling(entries::Vector{CouplingEntry}, volumes::Dict{Int,Float64}, normals::Dict{Int,Float64}, backend; ranks = nothing, owned = site -> true)
+    volumes = join_sums(ranks, volumes)
     isempty(volumes) && throw(ArgumentError("the magnet has no volume on this grid or mesh"))
     number = sort!(collect(keys(volumes)))
     volume = [volumes[c] for c in number]
@@ -321,16 +323,18 @@ function MagnetCoupling(entries::Vector{CouplingEntry}, volumes::Dict{Int,Float6
             push!(spread, Tuple{Int,Float64}[])
         end
         c = row[e.cell]
-        push!(gather[e.axis + 3 * (c - 1)], (length(site), e.gather / volume[c]))
+        owned(e.site) && push!(gather[e.axis + 3 * (c - 1)], (length(site), e.gather / volume[c]))
         push!(spread[end], (c, e.spread))
     end
     normal = [get(normals, s, 1.0) for s in site]
-    own = [ntuple(a -> 1 - sum(w * normal[s] for (s, w) in gather[a + 3 * (c - 1)]), 3) for c in eachindex(number)]
+    seen = all_sum(ranks, Float64[sum(w * normal[s] for (s, w) in row; init = 0.0) for row in gather])
+    own = [ntuple(a -> 1 - seen[a + 3 * (c - 1)], 3) for c in eachindex(number)]
     reaction = map(row -> merged(Tuple{Int,Float64}[(c, w * (1 - normal[s]) * f) for (s, w) in row if normal[s] < 1 for (c, f) in spread[s]]), gather)
+    ranks === nothing || (reaction = map((rows...) -> merged(reduce(vcat, rows)), share_objects(ranks, reaction)...))
     index(x) = to_device(backend, Int32.(x))
     rows(lists) = on_device(SparseRows(lists), backend, Float64)
     return MagnetCoupling(number, volume, index(site), index(axis), to_device(backend, normal), map(o -> ifelse.(abs.(o) .< 1e-12, 0.0, o), own),
-                          rows(gather), rows(spread), rows(reaction))
+                          rows(gather), rows(spread), rows(reaction), ranks)
 end
 
 # Yee grid. Component a of H sits at the node of axis a, and the two half cells beside the node have B in common. Each octant of a cell
@@ -351,7 +355,7 @@ end
 
 function MagnetCoupling(cells::MagneticCells, medium::Medium, grid::YeeGrid{N}, ctx) where {N}
     octants, ids = OctantMedia(ctx.model.scene, grid, ctx.raster), findall(==(medium), ctx.raster.media)
-    index = LinearIndices((array_size(grid)..., 3))
+    index, own = LinearIndices((array_size(grid)..., 3)), owned_cells(grid)
     shares, volumes = Dict{NTuple{2,Int},Float64}(), Dict{Int,Float64}()
     halves = Iterators.product(ntuple(a -> a ≤ N ? (0, 1) : (0,), 3)...)
     for I in Iterators.product(ntuple(a -> cells_beside(grid, cells, a), 3)...), half in halves
@@ -359,7 +363,7 @@ function MagnetCoupling(cells::MagneticCells, medium::Medium, grid::YeeGrid{N}, 
         volume > 0 || continue
         sites = ntuple(a -> index[octant_H_site(grid, a, I, half)..., a], 3)
         for (c, share) in cells_in_box(cells, octant_box(grid, I, half)...)
-            volumes[c] = get(volumes, c, 0.0) + share * volume
+            all(I .∈ own) && (volumes[c] = get(volumes, c, 0.0) + share * volume)
             for site in sites
                 shares[(site, c)] = get(shares, (site, c), 0.0) + share * volume
             end
@@ -370,9 +374,9 @@ function MagnetCoupling(cells::MagneticCells, medium::Medium, grid::YeeGrid{N}, 
     fill, normals = Dict{Int,Float64}(), Dict{Int,Float64}()
     entries = map(collect(shares)) do ((site, c), volume)
         I = Tuple(place[site])
-        whole = site_volume(grid, :H, I[4], I[1:3])
-        fill[site] = get(fill, site, 0.0) + volume / whole
-        CouplingEntry(site, I[4], c, volume, volume / whole)
+        V = site_volume(grid, :H, I[4], I[1:3])
+        fill[site] = get(fill, site, 0.0) + volume / V
+        CouplingEntry(site, I[4], c, volume, volume / V)
     end
     for (site, f) in fill
         f > 1 - 1e-6 && continue
@@ -380,7 +384,8 @@ function MagnetCoupling(cells::MagneticCells, medium::Medium, grid::YeeGrid{N}, 
         n = nearest_normal(octants, H_site_box(grid, I[4], I[1:3])...)
         all(iszero, n) || (normals[site] = n[I[4]]^2)
     end
-    return MagnetCoupling(entries, volumes, normals, ctx.backend)
+    return MagnetCoupling(entries, volumes, normals, ctx.backend; ranks = ranks_of(grid),
+                          owned = site -> (I = Tuple(place[site]); owns(grid, :H, I[4], I[1:3])))
 end
 
 "Warn about cells of a magnet in an absorbing layer without a shift, where slow waves can grow."
@@ -418,9 +423,10 @@ end
 # Nodal DGTD in 3D. With ∫φₙ over the part of an element in a cell, taken at points of the element (`cell_pairs`), the mean of B over the cell is
 # Σ Bₙ ∫φₙ/V, and the projection of M onto the polynomials of the element is M⁻¹∫φ, with its mass matrix M.
 function MagnetCoupling(cells::MagneticCells, medium::Medium, m::AbstractDGMesh{3}, ctx)
-    elements = findall(k -> m.media[m.medium[k]] == medium, 1:nelements(m))
-    isempty(elements) && throw(ArgumentError("the mesh has no element of the magnet $medium"))
-    any(k -> inside_layer(ctx.model, m, k, ctx.units), elements) && throw(ArgumentError(
+    elements, all_of_it = findall(k -> m.media[m.medium[k]] == medium, 1:nelements(m)), whole(m)
+    in_magnet = findall(k -> m.media[all_of_it.medium[k]] == medium, 1:nelements(all_of_it))
+    isempty(in_magnet) && throw(ArgumentError("the mesh has no element of the magnet $medium"))
+    any(k -> inside_layer(ctx.model, all_of_it, k, ctx.units), in_magnet) && throw(ArgumentError(
         "the magnet $medium reaches into an absorbing layer; NodalDGTD keeps magnets out of the layers so far"))
     points = VolumePoints(m, elements, cells.width, ctx.units)
     first, cell, rows, volume = cell_pairs(points, cells)
@@ -438,7 +444,7 @@ function MagnetCoupling(cells::MagneticCells, medium::Medium, m::AbstractDGMesh{
             end
         end
     end
-    return MagnetCoupling(entries, volumes, Dict{Int,Float64}(), ctx.backend)      # no element crosses the surface of the magnet
+    return MagnetCoupling(entries, volumes, Dict{Int,Float64}(), ctx.backend; ranks = ranks_of(m))      # no element crosses the surface of the magnet
 end
 
 """
@@ -461,6 +467,36 @@ Adapt.@adapt_structure LightField
 
 @inline middle_value(H, ::Nothing, site, s) = @inbounds Float64(H[site])
 @inline middle_value(H, last, site, s) = @inbounds (Float64(H[site]) + Float64(last[s])) / 2
+
+"The means of B (T) over the cells, 3 × cells, from the values of H on all ranks."
+struct MeanField{B}
+    B::B
+end
+Adapt.@adapt_structure MeanField
+@inline mean_field_of(f::MeanField, c) = @inbounds (f.B[1, c], f.B[2, c], f.B[3, c])
+
+@kernel function mean_fields!(B, light)
+    a, c = @index(Global, NTuple)
+    @inbounds B[a, c] = mean_field_of(light, c, a)
+end
+
+"What a rank needs to find a `MeanField` together with the others."
+struct FieldMeans{A,S,K}
+    B::A
+    total::S
+    mean!::K
+end
+FieldMeans(::Nothing, n, backend) = nothing
+function FieldMeans(ranks::Ranks, n, backend)
+    B = device_zeros(backend, Float64, 3, n)
+    return FieldMeans(B, rank_sum(ranks, B, backend), mean_fields!(backend))
+end
+means_on_ranks(::Nothing, light, backend) = light
+function means_on_ranks(s::FieldMeans, light, backend)
+    s.mean!(s.B, light; ndrange = size(s.B))
+    sum_on_ranks!(s.total, s.B)
+    return MeanField(device_view(backend, s.B))
+end
 
 "The mean of B (T) over cell c in the middle of a step."
 @inline mean_field_of(::Nothing, c) = (0.0, 0.0, 0.0)
@@ -644,7 +680,7 @@ end
 end
 
 function detect_uniform_yee_magnet(grid, cells::MagneticCells, coupling::MagnetCoupling)
-    grid isa YeeGrid{3} || return nothing
+    grid isa YeeGrid{3} && grid.part === nothing || return nothing
     isempty(coupling.reaction.col) || return nothing
     normal_host = Array(coupling.normal)
     all(==(1.0), normal_host) || return nothing
@@ -813,7 +849,7 @@ function check_turn(law::SpinLaw, grid::MagneticCells, joined, dt)
     return nothing
 end
 
-mutable struct DynamicLLGState{L<:DynamicLLG,S<:SpinCells,C,F,A,B,O,U,DO,KF,KFU,KR}
+mutable struct DynamicLLGState{L<:DynamicLLG,S<:SpinCells,C,F,A,B,O,U,DO,KF,KFU,KR,FM}
     const term::L
     const grid::MagneticCells
     const spins::S
@@ -829,6 +865,7 @@ mutable struct DynamicLLGState{L<:DynamicLLG,S<:SpinCells,C,F,A,B,O,U,DO,KF,KFU,
     const follow!::KF
     const follow_uniform!::KFU
     const remember!::KR
+    const means::FM                  # FieldMeans on several ranks, or nothing
     steps::Int                       # so far, with those of an earlier run
 end
 
@@ -861,14 +898,16 @@ function instantiate_term(t::DynamicLLG, grid, ctx)
                            make_kernel(follow_magnetization!, backend, wg),
                            make_kernel(follow_magnetization_uniform!, backend, wg),
                            make_kernel(remember_values!, backend, wg),
+                           FieldMeans(coupling.ranks, length(number), backend),
                            t.initial isa SpinState ? t.initial.steps : 0)
 end
 
 "The mean over each cell of the magnetization `carried` (on the host) that counts as part of B."
 function seen_magnetization(c::MagnetCoupling, carried)
     first, col, weight, normal = Array(c.gather.first), Array(c.gather.col), Array(c.gather.weight), Array(c.normal)
-    mean(r) = sum(weight[k] * normal[col[k]] * carried[col[k]] for k in first[r]:first[r + 1]-1)
-    return [ntuple(a -> mean(a + 3 * (i - 1)), 3) for i in eachindex(c.number)]
+    mean(r) = sum(weight[k] * normal[col[k]] * carried[col[k]] for k in first[r]:first[r + 1]-1; init = 0.0)
+    means = all_sum(c.ranks, [mean(r) for r in 1:length(first)-1])
+    return [ntuple(a -> means[a + 3 * (i - 1)], 3) for i in eachindex(c.number)]
 end
 
 check_time_step(s::DynamicLLGState, ws) =
@@ -892,6 +931,7 @@ runs_at(s::DynamicLLGState, ::EndStep) = s.last === nothing
 apply_term!(s::DynamicLLGState, ws, ::HStep, info) = turn_with_field!(s, ws, ws.H, ws.H, info.dt)
 function apply_term!(s::DynamicLLGState, ws, ::EndStep, info)
     turn_with_field!(s, ws, sampled_fields(ws), ws.q, info.dt)
+    ws.steps === nothing && fill_halo!(ws)                            # the elements of other ranks see the new H; ADER_LTS gets it for its next step
     forget_sample!(ws)
     return nothing
 end
@@ -908,7 +948,7 @@ function turn_with_field!(s::DynamicLLGState, ws, seen, H, dt)
             s.follow_uniform!(H, d.carried, d.last, s.spins.dev_ops.data.m, s.uniform, s.M_s; ndrange = length(s.coupling.site))
         else
             light = LightField(device_view(ws.backend, seen), d.carried, d.normal, d.last, d.site, d.gather, tesla)
-            advance!(s.spins, light, d.stray, d.optical, si(ws.units, dt, Time()), s.steps)
+            advance!(s.spins, means_on_ranks(s.means, light, ws.backend), d.stray, d.optical, si(ws.units, dt, Time()), s.steps)
             s.follow!(H, d.carried, d.last, s.spins.dev_ops.data.m, d.site, d.axis, d.spread, s.M_s; ndrange = length(s.coupling.site))
         end
     end
@@ -925,12 +965,13 @@ The energy of the magnet: that of its `energies` and of its static stray field, 
 the magnet through their fields counts as negative dissipation.
 """
 function term_energetics(s::DynamicLLGState, ws, box)
-    inside = magnet_inside(s, ws, box)
+    inside = magnet_inside(s, ws, box)                                # all ranks have the whole magnet, and the first one reports it
     inside || return (; stored = 0.0, dissipated = 0.0)
     (; law) = s.term
     V, unit = s.coupling.volume, unit_scale(ws.units, EnergyDensity())
-    m, stray, lost, links = Array(s.spins.m), Array(s.stray.field), Array(s.spins.lost), host_links(s.spins.links)
     seen, stored = seen_magnetization(s.coupling, Array(s.carried)), 0.0
+    is_first(s.coupling.ranks) || return (; stored = 0.0, dissipated = 0.0)
+    m, stray, lost, links = Array(s.spins.m), Array(s.stray.field), Array(s.spins.lost), host_links(s.spins.links)
     for c in eachindex(m)
         F = cell_energy(law, links, m, c) - law.saturation * dot3(m[c], stray[c])
         stored += V[c] * (F / unit + s.M_s * dot3(m[c], s.M_s .* (1 .- s.coupling.own[c]) .* m[c] .- seen[c]) / 2)
@@ -942,13 +983,13 @@ host_links(l::CellLinks) = CellLinks(Array(l.cell), Array(l.share), l.width)
 
 "Whether the region of a balance holds the whole magnet (true) or none of it (false)."
 function magnet_inside(s::DynamicLLGState, ws, box)
-    weights = site_weights(s, ws, box)
-    all(==(1), weights) && return true
-    all(==(0), weights) && return false
+    weights, ranks = site_weights(s, ws, box), s.coupling.ranks
+    all_ranks(ranks, all(==(1), weights)) && return true
+    all_ranks(ranks, all(==(0), weights)) && return false
     throw(ArgumentError("the region of an EnergyLedger cuts the magnet of the DynamicLLG: take all of it, with a cell around it, or leave it out"))
 end
 function site_weights(s, ws::YeeWorkspace, box)
-    place = CartesianIndices(ws.H)
+    place, box = CartesianIndices(ws.H), all_sites(box)
     return [(I = Tuple(place[i]); box_weight(box, :H, I[4], I[1:3])) for i in Array(s.coupling.site)]
 end
 function site_weights(s, ws, region)

@@ -121,8 +121,13 @@ function preflight(io::IO, ws::YeeWorkspace{N}, settings::YeeFDTD, free = nothin
     u, g, r = ws.units, ws.grid, ws.raster
     backend = nameof(typeof(ws.backend))
     println(io, "MagnetoPhotonic ", pkgversion(@__MODULE__), " · YeeFDTD $(N)D · ", backend, " · ", ws.precision)
-    println(io, "  grid      ", join((describe_axis(u, g.axes[a], AXIS_NAMES[a]) for a in 1:N), "; "),
+    println(io, "  grid      ", join((describe_axis(u, (g.part === nothing ? g.axes : g.part.axes)[a], AXIS_NAMES[a]) for a in 1:N), "; "),
             eltype(ws.E) <: Complex ? "; complex fields" : "")
+    if g.part !== nothing
+        p = g.part
+        println(io, "  ranks     ", prod(p.dims), ": the grid in ", join(p.dims[1:N], " × "), " parts, here the first one with ",
+                join(map(length, p.cells)[1:N], " × "), " cells; the numbers of sites and the memory below are its own")
+    end
     limit, reason = stability_limit(r, ws.material)
     println(io, "  time step Δt = ", format_time(si(u, g.dt, Time())), " (courant ", settings.courant,
             "); stable while courant ≤ ", @sprintf("%.4f", limit), " (", reason, ")")
@@ -197,7 +202,7 @@ function describe_films(f::FilmMesh, u)
 end
 
 function describe_time_step(ws, settings)
-    u, m, method = ws.units, ws.mesh, rk_method(ws)
+    u, m, method = ws.units, whole(ws.mesh), rk_method(ws)
     limits = dg_step_limits(ws.model, m, u, m.dt_limit, settings.courant, method)
     return "Δt = $(format_time(si(u, m.dt, Time()))) (courant $(settings.courant), limited by $(limits.reason), Maxwell estimate " *
            "$(format_time(si(u, m.dt_limit, Time())))), $(length(method.A))-stage low-storage Runge–Kutta"
@@ -222,7 +227,7 @@ function describe_refinement(r::Refinement, u, noun)
 end
 
 function preflight(io::IO, ws::DGWorkspace, settings::NodalDGTD, free = nothing)
-    u, m = ws.units, ws.mesh
+    u, m = ws.units, whole(ws.mesh)
     backend = nameof(typeof(ws.backend))
     is3d = m isa DGMesh3D
     label = is3d ? "NodalDGTD 3D (Eˣ, Eʸ, Eᶻ, Hˣ, Hʸ, Hᶻ)" : "NodalDGTD 2D (Eˣ, Eʸ, Hᶻ)"
@@ -234,6 +239,12 @@ function preflight(io::IO, ws::DGWorkspace, settings::NodalDGTD, free = nothing)
     println(io, "  mesh      ", K, " ", noun, " of degree ", m.ref.N, " (", Np, " nodes each, ", K * Np, " in all), ",
             length(m.curved) ÷ copies, " curved; inscribed radius ", format_length(minimum(sizes)), "–", format_length(maximum(sizes)),
             copies == 1 ? "" : "; twice, for complex fields")
+    part = ws.mesh.part
+    if part !== nothing
+        shares = [count(==(r), part.owners) ÷ copies for r in 1:rank_count(part.ranks)]
+        println(io, "  ranks     ", length(shares), ": parts of ", minimum(shares), " to ", maximum(shares), " elements along a curve through the mesh, here the first one with ",
+                part.owned ÷ copies, " elements and ", (length(part.elements) - part.owned) ÷ copies, " of its neighbours; the memory and the work below are its own")
+    end
     println(io, "  time step ", ws.steps === nothing ? describe_time_step(ws, settings) : describe_levels(ws, settings, noun))
     ws.refinement === nothing || println(io, "  refining  ", describe_refinement(ws.refinement, u, noun))
     nabs, npec = count(<(0), m.exterior), count(==(0), m.exterior)

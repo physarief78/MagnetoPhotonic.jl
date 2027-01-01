@@ -247,7 +247,8 @@ The magnetization must not change during the run, and the media in the region mu
 anywhere beside it. Keep the region out of the ports and of the absorbing layers.
 """
 function design_gradient(f, models::Tuple{Vararg{MaxwellModel}}, settings::YeeFDTD; tstop, backend = CPU(),
-                         precision::PrecisionPolicy = Float64Precision(), units::OpticalUnits = OpticalUnits(), tolerance = 1e-6, verbose::Bool = false)
+                         precision::PrecisionPolicy = Float64Precision(), units::OpticalUnits = OpticalUnits(), tolerance = 1e-6, verbose::Bool = false, ranks = nothing)
+    ranks === nothing || throw(ArgumentError("design_gradient does not run on several ranks yet"))
     return gradient_by_two_runs(f, models, settings; tstop, tolerance, options = (; backend, precision, units, verbose))
 end
 

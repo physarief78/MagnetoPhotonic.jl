@@ -13,15 +13,28 @@ the Yee energy in the box changes, apart from what its terms do, only by the flu
 Ē × H̄ through the faces that are not walls. Ē is the mean of E at the start and end of
 the step, and H̄ the mean of the two H values on either side of the face.
 """
-struct BalanceBox
+struct BalanceBox{O}
     lo::NTuple{3,Int}
     hi::NTuple{3,Int}
     spans::NTuple{3,Bool}
     walls::NTuple{3,NTuple{2,Bool}}
+    owned::O                       # nothing: all sites count; (; cells, nodes): only those that this rank owns
 end
+BalanceBox(lo, hi, spans, walls) = BalanceBox(lo, hi, spans, walls, nothing)
+
+"A box of the whole grid in the indices of the part of a rank, where only the sites count that the rank owns."
+function part_box(b::BalanceBox, g::YeeGrid)
+    p = g.part
+    p === nothing && return b
+    return BalanceBox(b.lo .- p.offset, b.hi .- p.offset, b.spans, b.walls, (; p.cells, p.nodes))
+end
+
+"The same box with every site counting."
+all_sites(b::BalanceBox) = BalanceBox(b.lo, b.hi, b.spans, b.walls)
 
 "The box covering the whole grid: every site counts with weight 1."
 function whole_grid(g::YeeGrid)
+    g.part === nothing || return part_box(whole_grid(whole(g)), g)
     return BalanceBox(ntuple(_ -> 1, 3), map(nsites, g.axes), periodic_axes(g),
                       ntuple(a -> (!g.axes[a].periodic, !g.axes[a].periodic), 3))
 end
@@ -34,6 +47,7 @@ moved to the nearest nodes. Along an axis that `from` and `to` cover whole, the 
 spans it.
 """
 function balance_box(g::YeeGrid{N}, from, to) where {N}
+    g.part === nothing || return part_box(balance_box(whole(g), from, to), g)
     length(from) == N && length(to) == N || throw(ArgumentError(
         "the corners of a balance box in a $(N)D scene need $N coordinates each"))
     lo, hi, spans, walls = ones(Int, 3), collect(map(nsites, g.axes)), collect(periodic_axes(g)), fill((false, false), 3)
@@ -58,6 +72,7 @@ end
 
 "Weight along axis a of a site at the index i, at a half node (i + ½) or at a node."
 @inline function axis_weight(b::BalanceBox, a, i, at_half)
+    b.owned === nothing || i in (at_half ? b.owned.cells : b.owned.nodes)[a] || return 0.0
     b.spans[a] && return 1.0
     lo, hi = b.lo[a], b.hi[a]
     at_half && return lo ≤ i < hi ? 1.0 : 0.0

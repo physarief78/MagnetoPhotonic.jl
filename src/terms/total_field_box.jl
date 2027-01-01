@@ -189,9 +189,13 @@ function face_sites(grid::YeeGrid, box::BalanceBox, field::Symbol, a, m, sign_m,
     return sites[order], sources[order], coefs[order]
 end
 
+# The sites are those of the whole grid; a rank keeps the ones that it holds, ghost cells included.
 function FaceSites(grid::YeeGrid, field::Symbol, (sites, sources, coefs), T, Tacc, backend)
-    place = CartesianIndices((array_size(grid)..., 3))
-    volume = [(I = place[s]; site_volume(grid, field, I[4], Tuple(I)[1:3])) for s in sites]
+    place = CartesianIndices((array_size(whole(grid))..., 3))
+    volume = [(I = place[s]; site_volume(whole(grid), field, I[4], Tuple(I)[1:3])) for s in sites]
+    kept, sites, phase = relocated(sites, whole(grid), grid)
+    all(==(1), phase) || throw(ArgumentError("a total-field box cannot meet the end of a Bloch-periodic axis"))
+    sources, coefs, volume = sources[kept], coefs[kept], volume[kept]
     n = length(sites)
     return FaceSites(to_device(backend, Int32.(sites)), to_device(backend, Int32.(sources)), to_device(backend, T.(coefs)),
                      device_zeros(backend, T, n), device_zeros(backend, Tacc, n), sites, volume)
@@ -201,12 +205,12 @@ function instantiate_total_field_box(p::PlaneWavePulse, grid::YeeGrid, ctx)
     u, a, e = ctx.units, p.axis, p.polarization
     h = 6 - a - e
     T, Tacc, backend = field_type(ctx.precision), accum_type(ctx.precision), ctx.backend
-    box = total_field_box(p, grid)
-    line = incident_line(grid.axes[a], box.lo[a], box.hi[a], grid.dt, Tacc, backend)
+    box = total_field_box(p, whole(grid))
+    line = incident_line(whole(grid).axes[a], box.lo[a], box.hi[a], grid.dt, Tacc, backend)
     σ = internal(u, p.duration, Time()) / (2 * sqrt(log(2)))
     x0, t₀ = internal(u, p.position, Length()), internal(u, p.delay, Time())
     warn_early_pulse((t₀ + line.x_launch - x0) / σ)
-    sites(field, m, sign_m) = FaceSites(grid, field, face_sites(grid, box, field, a, m, sign_m, line), T, Tacc, backend)
+    sites(field, m, sign_m) = FaceSites(grid, field, face_sites(whole(grid), box, field, a, m, sign_m, line), T, Tacc, backend)
     return TotalFieldBoxState(line, sites(:H, e, 1), sites(:E, h, levi_civita(h, a, e)),
                               internal(u, p.amplitude, ElectricField()), x0, 2π / internal(u, p.wavelength, Length()),
                               σ, t₀, add_incident!(backend), face_work!(backend))

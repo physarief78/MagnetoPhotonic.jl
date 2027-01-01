@@ -100,8 +100,8 @@ dg_active_elements(s::SphericalPMLDGState, K::Int) = s.elements_host
 supports_starts_stage(::SphericalPMLDGState) = true
 set_starts_stage!(s::SphericalPMLDGState, flag::Bool) = (s.starts_stage[] = flag; nothing)
 
-function instantiate_term(p::SphericalPML, m::DGMesh3D, ctx)
-    T, backend, u = field_type(ctx.precision), ctx.backend, ctx.units
+function instantiate_term(p::SphericalPML, part::DGMesh3D, ctx)
+    T, backend, u, m = field_type(ctx.precision), ctx.backend, ctx.units, whole(part)
     Np, index = nnodes(m), layer_index(p, m, u)
     elements = Int32[]
     prof_list = Float64[]
@@ -122,15 +122,16 @@ function instantiate_term(p::SphericalPML, m::DGMesh3D, ctx)
             append!(prof_list, spherical_pml_profile(p, m.x[n, k], m.y[n, k], m.z[n, k], index, u))
         end
     end
+    raw = reshape(prof_list, 5, Np, :)[:, :, own_places(part, elements)]
+    elements = Int32.(own_elements(part, elements))
     Kp = length(elements)
     prof = zeros(m.npad, Kp, 5)
     if Kp > 0
-        raw = reshape(prof_list, 5, Np, Kp)
         for c in 1:5, e in 1:Kp, n in 1:Np
             prof[n, e, c] = raw[c, n, e]
         end
     end
-    slot = zeros(Int32, nelements(m))
+    slot = zeros(Int32, nelements(part))
     for (e, k) in enumerate(elements)
         slot[k] = Int32(e)
     end

@@ -331,15 +331,18 @@ end
 """
     neighbour_columns(m, level) -> (; exterior, now, half, whole, fields, integrals)
 
-The parts of [`LocalSteps`](@ref) with these names, and the numbers of columns in the arrays of the fields and of their time integrals.
+The parts of [`LocalSteps`](@ref) with these names, and the numbers of columns in the arrays of the fields and of their time integrals. `level` lists the levels of
+all elements here, those of other ranks too.
 """
 function neighbour_columns(m::AbstractDGMesh{D}, level) where {D}
     K, Nfp, stride, columns = nelements(m), nface_nodes(m.ref), ncomponents(m) * m.npad, nelements(m) + nghosts(m)
     pairs = [(k, f, n) for k in 1:K for f in 1:D+1 for n in (neighbour(m, k, f),) if n > 0 && level[n] != level[k]]
-    longer = unique!(sort!([n for (k, f, n) in pairs if level[n] < level[k]]))
-    shorter = unique!(sort!([n for (k, f, n) in pairs if level[n] > level[k]]))
+    # Both sides of each face: beyond that of an own element there may be a ghost, and another rank reads the columns of the own one.
+    both = [[(k, n) for (k, _, n) in pairs]; [(n, k) for (k, _, n) in pairs]]
+    longer = unique!(sort!([n for (k, n) in both if level[n] < level[k]]))
+    shorter = unique!(sort!([n for (k, n) in both if level[n] > level[k]]))
     fields = columns + 2length(longer)
-    half, whole = zeros(Int, K), zeros(Int, K)
+    half, whole = zeros(Int, held_elements(m)), zeros(Int, held_elements(m))
     half[longer] = columns + 1:2:fields
     whole[shorter] = fields .+ eachindex(shorter)
     exterior, now = copy(exterior_nodes(m)), copy(exterior_nodes(m))
@@ -353,20 +356,27 @@ end
 
 "`all_kinds` keeps a place for kinds of elements that this mesh does not have, so that the type is that of the next mesh too."
 function LocalSteps(levels::StepLevels, m::AbstractDGMesh{D}, states, layout, backend, T, places, sample; all_kinds = false) where {D}
-    (; level) = levels
-    maxwell, top, K, N = first(states), maximum(level), nelements(m), m.ref.N
+    level = levels_here(m, levels.level)[1:nelements(m)]
+    maxwell, top, K, N = first(states), maximum(levels.level), nelements(m), m.ref.N
     index(x) = to_device(backend, Int32.(x))
     by_level(f) = [index(f(l)) for l in 0:top]
-    (; exterior, now, half, whole) = places
+    (; exterior, now, half) = places
 
     # The kinds of elements: without memory or with that of a term, straight or curved.
     owner = zeros(Int, K)
     memories = Any[NoMemory()]
+    overlap = false
     for s in states, (memory, elements) in series_memories(s)
-        all(k -> owner[k] == 0, elements) || error("two terms keep variables in the same element")
+        overlap |= any(k -> owner[k] != 0, elements)
         push!(memories, memory)
         owner[elements] .= length(memories) - 1
     end
+    # Only the owner sees a conflict. All ranks must reject the model before
+    # a peer can enter the next exchange. Reduce both flags once at setup.
+    blocked = any(s -> s isa PointDipoleDGState && s.element != 0 && owner[s.element] != 0, states)
+    overlap, blocked = any_rank(ranks_of(m), [overlap, blocked])
+    overlap && error("two terms keep variables in the same element")
+    blocked && throw(ArgumentError("with ADER_LTS a PointDipole must lie outside dispersive media"))
     C, NP, NN, NF = Val(ncomponents(m)), Val(m.npad), Val(nnodes(m)), Val(nface_nodes(m.ref))
     batch(curved) = curved ? curved_batch_size(N, T) : straight_batch_size(N, T)
     by_element = layout isa ElementKernels
@@ -385,7 +395,7 @@ function LocalSteps(levels::StepLevels, m::AbstractDGMesh{D}, states, layout, ba
     start, rest = map(x -> to_device(backend, T.(padded(Matrix(x'), m.npad, m.npad))), (P, I - P))
     lifts = map(x -> to_device(backend, T.(padded(x * m.ref.lift, m.npad))), (I, P, I - P))
     rough = falses(K)
-    rough[around(m, reduce(vcat, (s.elements_host for s in states if s isa PointDipoleDGState); init = Int[]))] .= true
+    rough[own_elements(m, around(whole(m), [s.whole_element for s in states if s isa PointDipoleDGState]))] .= true
     rough[touched] .= false
     faces = Any[]
     for (curved, operator) in zip((false, true), face_operators(maxwell, to_device(backend, T.(face_normals(m, metric))))), near in (false, true)
@@ -395,12 +405,12 @@ function LocalSteps(levels::StepLevels, m::AbstractDGMesh{D}, states, layout, ba
                               by_element ? rate_elements!(backend) : rate_block!(backend, m.npad * batch(curved))))
     end
 
-    dipoles = Tuple(DipoleSeries(s, m, level, places, owner, backend, T) for s in states if s isa PointDipoleDGState)
+    dipoles = Tuple(DipoleSeries(s, m, level, places, backend, T) for s in states if s isa PointDipoleDGState)
     kernels = (; second! = second_half!(backend), sources! = source_elements!(backend),
                listed! = by_element ? listed_kernel(maxwell, backend) : nothing)
     prepare_corrector!(maxwell)
-    return LocalSteps(levels, add_phases!(StepPhase[], 0, top), Tuple(series), Tuple(faces), index(exterior), index(now), index(half), index(whole),
-                      by_level(l -> half[(level .== l) .& (half .> 0)]),
+    return LocalSteps(levels, add_phases!(StepPhase[], 0, top), Tuple(series), Tuple(faces), index(exterior), index(now), index(half), index(places.whole),
+                      by_level(l -> [half[k] for k in 1:K if level[k] == l && half[k] > 0]),
                       [level_elements(maxwell, m, findall(==(l), level), index) for l in 0:top], Tuple(incident_view(s) for s in sources),
                       by_level(l -> filter(k -> level[k] == l, touched)), unit_rule(max(4, N + 1)), start, rest, dipoles, sample, Ref(false), Ref(NaN),
                       (C, NP, NN, Val(N), NF, Val(batch(false)), Val(batch(true))), kernels)
@@ -411,7 +421,7 @@ function advance!(ws, s::LocalSteps)
     for p in s.phases
         p.correct ? exchange!(ws, s, p) : predict!(ws, s, p)
     end
-    fill_halo!(ws)
+    fill_after_steps!(ws)
     return nothing
 end
 
@@ -424,7 +434,7 @@ function predict!(ws, s::LocalSteps, p::StepPhase)
         columns = s.halves[l - 1]
         isempty(columns) || s.kernels.second!(ws.q, ws.res, columns; ndrange = (size(ws.q, 1), size(ws.q, 2), length(columns)))
     end
-    fill_halo!(ws)
+    fill_level!(ws, ws.q, l, :predict)
     exchange_rates!(ws.res, ws.q, s.now, ws, s, l, Val(:start), one(T), Val(false), t, 1.0, ((0.0,), (1.0,)))
     run_series!(s.series, ws, s, l, p.second, T(dt))
     add_dipoles!(s.dipoles, ws, t, dt, p)
@@ -510,7 +520,7 @@ end
 # The second half: the elements of the level with their neighbours, q ← q + C U + F(U, U′).
 function exchange!(ws, s::LocalSteps, p::StepPhase)
     l, T = p.level + 1, eltype(ws.q)
-    fill_halo!(ws, ws.res)
+    fill_level!(ws, ws.res, l, :correct)
     exchange_elements!(first(ws.states), ws.q, ws.res, s, l, one(T))
     drive_elements!(ws.q, ws, s, l, nothing, ws.t + p.start * ws.mesh.dt, ws.mesh.dt * exp2(-p.level), s.source_rule)
     return nothing
@@ -626,16 +636,15 @@ struct DipoleSeries{S,A,Q,K}
     add!::K
 end
 
-function DipoleSeries(s::PointDipoleDGState, m::AbstractDGMesh, level, places, owner, backend, T)
-    k, N, Np = s.element, m.ref.N, nnodes(m)
-    owner[k] == 0 || throw(ArgumentError("with ADER_LTS a PointDipole must lie outside dispersive media"))
+function DipoleSeries(s::PointDipoleDGState, m::AbstractDGMesh, level, places, backend, T)
+    all_of_it, k, N, Np = whole(m), s.whole_element, m.ref.N, nnodes(m)
     response = zeros(m.npad, ncomponents(m), N + 1)
     response[:, s.component, 1] = -Array(s.rate)
-    D = element_derivatives(m, k)
+    D = element_derivatives(all_of_it, k)
     for n in 2:N+1
-        response[1:Np, :, n] = curl_of(D, view(response, 1:Np, :, n - 1), 1 / m.media[m.medium[k]].eps_inf)
+        response[1:Np, :, n] = curl_of(D, view(response, 1:Np, :, n - 1), 1 / m.media[all_of_it.medium[k]].eps_inf)
     end
-    return DipoleSeries(s, level[k], [(Int(e), places.half[e], places.whole[e]) for e in s.elements_host], to_device(backend, T.(response)),
+    return DipoleSeries(s, s.element == 0 ? -1 : level[s.element], NTuple{3,Int}[(Int(e), places.half[e], places.whole[e]) for e in s.elements_host], to_device(backend, T.(response)),
                         unit_rule(max(4, N + 1))..., add_response!(backend))
 end
 

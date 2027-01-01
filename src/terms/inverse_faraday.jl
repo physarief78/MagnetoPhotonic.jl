@@ -71,14 +71,16 @@ struct LightSpin{W,P,M}
     meter::M                         # what fills `product` after every step
 end
 
-struct InverseFaradayState{S<:Tuple,M,KA}
+struct InverseFaradayState{S<:Tuple,M,KA,T}
     number::Vector{Int}              # of the cells
     field::M                         # B_opt in them (T), 3 × cells: the mean over the steps of the light in one step of the magnet
+    own::M                           # what this rank has added to it so far; without ranks the same array
     parts::S
     scale::Float64                   # β c₀ ε₀ E₀², T
     ω₀::Float64                      # internal units
     every::Int
     average!::KA
+    total::T                         # RankSum, or nothing
 end
 
 provided(s::InverseFaradayState) = (; optomagnetic_field = s.field)
@@ -101,7 +103,10 @@ end
 function apply_term!(s::InverseFaradayState, ws, ::EndStep, info)
     T = eltype(s.field)
     scale = T(s.scale / (sin(s.ω₀ * info.dt) * s.every))
-    average_parts!(s, s.parts, ws, T(info.n % s.every != 0), scale)          # a new mean starts after each step of the magnet
+    # A new mean starts after each step of the magnet, also on a rank without a part of it, which may hold the sum of a restart file.
+    isempty(s.parts) && info.n % s.every == 0 && fill!(s.own, zero(T))
+    average_parts!(s, s.parts, ws, T(info.n % s.every != 0), scale)
+    s.total === nothing || (info.n + 1) % s.every != 0 || sum_on_ranks!(s.total, copyto!(s.field, s.own))
     return nothing
 end
 average_parts!(s, ::Tuple{}, ws, old, scale) = nothing
@@ -113,7 +118,7 @@ end
 
 function average_part!(s, meter, p, ws, old, scale)
     multiply_fields!(meter, p.product, ws)
-    s.average!(s.field, p.rows, p.product, old, scale; ndrange = length(s.number))
+    s.average!(s.own, p.rows, p.product, old, scale; ndrange = length(s.number))
     return nothing
 end
 
@@ -125,11 +130,8 @@ function instantiate_term(t::InverseFaradayTorque, grid, ctx)
     periodic = periodic_axes(model, Val(N))
     cells = MagneticCells(model.scene, t.medium, magnet.cell, ntuple(a -> a ≤ N && periodic[a], 3))
     shares, meters, sizes = light_places(cells, t.medium, grid, ctx)
-    isempty(shares) && throw(ArgumentError("the magnet has no volume on this grid or mesh"))
-    volume = Dict{Int,Float64}()
-    for s in shares
-        volume[s.cell] = get(volume, s.cell, 0.0) + s.volume
-    end
+    ranks = ranks_of(grid)
+    volume = cell_volumes(shares, ranks)
     number = sort!(collect(keys(volume)))
     row = Dict(c => i for (i, c) in enumerate(number))
     wg = gpu_linear_group(backend)
@@ -150,9 +152,10 @@ function instantiate_term(t::InverseFaradayTorque, grid, ctx)
             LightSpin(on_device(SparseRows(map(merged, rows)), backend, T), device_zeros(backend, T, 3, sizes[kind]), m)
         end
     end
-    return InverseFaradayState(number, device_zeros(backend, T, 3, length(number)), Tuple(parts),
+    field = device_zeros(backend, T, 3, length(number))
+    return InverseFaradayState(number, field, ranks === nothing ? field : zero(field), Tuple(parts),
                                t.strength * c₀ * ε₀ * unit_scale(units, ElectricField())^2, 2π * internal(units, c₀ / t.wavelength, Rate()),
-                               light_steps(magnet), make_kernel(average_product!, backend, wg))
+                               light_steps(magnet), make_kernel(average_product!, backend, wg), rank_sum(ranks, field, backend))
 end
 
 "The field (T) of an InverseFaradayTorque on cell c along the axes of the scene, zero without one."
@@ -200,12 +203,13 @@ function light_places(cells::MagneticCells, medium::Medium, grid::YeeGrid{N}, ct
     index = LinearIndices((array_size(grid)..., 3))
     at, site, corner, shares = Dict{Int,Int}(), Int[], NTuple{3,Int}[], CellShare[]
     halves = Iterators.product(ntuple(a -> a ≤ N ? (0, 1) : (0,), 3)...)
-    for I in Iterators.product(ntuple(a -> cells_beside(grid, cells, a), 3)...), half in halves
+    own, ends, joined = owned_cells(grid), ncells(whole(grid)), periodic_axes(whole(grid))
+    for I in Iterators.product(ntuple(a -> intersect(cells_beside(grid, cells, a), own[a]), 3)...), half in halves
         volume = sum(id -> octant_fraction(octants, UInt8(id), I, half), ids) * octant_volume(grid, I)
         volume > 0 || continue
         push!(corner, ntuple(3) do c
             J, _ = octant_site(grid, c, I, half)
-            is_active_E(c, J, ncells(grid), periodic_axes(grid)) || return 0
+            is_active_E(c, first(whole_index(grid, J)), ends, joined) || return 0
             get!(at, index[J..., c]) do
                 push!(site, index[J..., c])
                 length(site)
@@ -237,7 +241,7 @@ function light_places(cells::MagneticCells, medium::Medium, grid::YeeGrid{N}, ct
 end
 
 function detect_uniform_ife_box(grid, cells::MagneticCells, number::Vector{Int}, volume::Dict{Int,Float64}, m::OctantLight)
-    grid isa YeeGrid{3} || return nothing
+    grid isa YeeGrid{3} && grid.part === nothing || return nothing
     nc = prod(cells.count)
     length(number) == nc || return nothing
     for i in 1:nc
@@ -404,9 +408,9 @@ function average_part!(s, m::OctantLight, p, ws, old, scale)
     dm = m.dev_ops.data
     GC.@preserve s m p ws begin
         if m.uniform !== nothing
-            m.uniform_avg!(s.field, ws.E, dm.last, m.uniform, old, scale; ndrange = length(s.number))
+            m.uniform_avg!(s.own, ws.E, dm.last, m.uniform, old, scale; ndrange = length(s.number))
         else
-            m.fused!(s.field, p.rows, ws.E, dm.last, dm.site, dm.corner, old, scale; ndrange = length(s.number))
+            m.fused!(s.own, p.rows, ws.E, dm.last, dm.site, dm.corner, old, scale; ndrange = length(s.number))
         end
         m.keep!(dm.last, ws.E, dm.site; ndrange = length(m.site))
     end

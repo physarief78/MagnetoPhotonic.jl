@@ -59,6 +59,7 @@ struct LedgerFace{A,Acc}
     E_prev::A                  # Eᵇ and Eᶜ on the face at the last sample, two other axes × 2
     flux::Acc                  # Σ Δt Ēᵇ H̄ᶜ and Σ Δt Ēᶜ H̄ᵇ so far (Taccum)
     weight::Array{Float64,3}   # box weight × area of the sites of the two products (host)
+    number::Int                # which face of the box this is
 end
 
 "Box weight × area, on a face normal to axis a, of the site of E component `comp` at I."
@@ -73,7 +74,7 @@ function face_weight(grid::YeeGrid, box::BalanceBox, a, comp, I)
     return w
 end
 
-function ledger_face(grid::YeeGrid, box::BalanceBox, (a, g, sign), F, Tacc, backend)
+function ledger_face(grid::YeeGrid, box::BalanceBox, (a, g, sign), number, F, Tacc, backend)
     b, c = mod1(a + 1, 3), mod1(a + 2, 3)
     sizes = plane_size(map(nsites, grid.axes), a)
     weight = zeros(sizes..., 2)
@@ -82,12 +83,13 @@ function ledger_face(grid::YeeGrid, box::BalanceBox, (a, g, sign), F, Tacc, back
         weight[u, v, 1] = face_weight(grid, box, a, b, I)      # Ēᵇ H̄ᶜ sits with Eᵇ
         weight[u, v, 2] = face_weight(grid, box, a, c, I)      # Ēᶜ H̄ᵇ sits with Eᶜ
     end
-    return LedgerFace(a, g, sign, device_zeros(backend, F, sizes..., 2), device_zeros(backend, Tacc, sizes..., 2), weight)
+    return LedgerFace(a, g, sign, device_zeros(backend, F, sizes..., 2), device_zeros(backend, Tacc, sizes..., 2), weight, number)
 end
 
-struct EnergyLedgerState{F<:Tuple,K}
+struct EnergyLedgerState{F<:Tuple,K,R,B<:BalanceBox}
+    ranks::R                              # that share the grid, or nothing
     every::Int
-    box::BalanceBox
+    box::B
     reporting::Vector{Int}                # the states whose energy the ledger lists
     faces::F
     accumulate!::K
@@ -104,7 +106,7 @@ function reporting_terms(m::EnergyLedger, box, grid, ctx)
     for (i, (term, state)) in enumerate(zip(ctx.terms, ctx.states))
         if reports_energy(term)
             push!(reporting, i)
-        elseif changes_inside(state, box)
+        elseif any_rank(ranks_of(grid), changes_inside(state, box)::Bool)
             throw(ArgumentError("EnergyLedger: $(term_name(term)) changes the fields inside the balance box" *
                                 (whole ? ", here the whole scene; give box = (from, to)" : "") *
                                 box_hint(state, grid, ctx.units)))
@@ -118,8 +120,9 @@ function instantiate_monitor(m::EnergyLedger, grid::YeeGrid, ctx)
     check_tensor_box(ctx.material.tensor, box, grid, ctx.units)
     reporting = reporting_terms(m, box, grid, ctx)
     F, Tacc, backend = field_number(ctx), accum_type(ctx.precision), ctx.backend
-    faces = Tuple(ledger_face(grid, box, f, F, Tacc, backend) for f in flux_faces(box))
-    return EnergyLedgerState(m.every, box, reporting, faces, face_flux!(backend),
+    held((a, g, _)) = grid.part === nothing || g in owned_nodes(grid)[a]
+    faces = Tuple(ledger_face(grid, box, f, i, F, Tacc, backend) for (i, f) in enumerate(flux_faces(box)) if held(f))
+    return EnergyLedgerState(ranks_of(grid), m.every, box, reporting, faces, face_flux!(backend),
                              Float64[], Vector{Float64}[], Vector{Float64}[], Float64[])
 end
 
@@ -159,9 +162,9 @@ function sample!(s::EnergyLedgerState, ws)
     KernelAbstractions.synchronize(ws.backend)
     energies = [term_energetics(ws.states[i], ws, s.box) for i in s.reporting]
     push!(s.t, ws.t)
-    push!(s.stored, [Float64(e.stored) for e in energies])
-    push!(s.dissipated, [Float64(e.dissipated) for e in energies])
-    push!(s.outflow, sum(face_outflow, s.faces; init = 0.0))
+    push!(s.stored, all_sum(s.ranks, [Float64(e.stored) for e in energies]))
+    push!(s.dissipated, all_sum(s.ranks, [Float64(e.dissipated) for e in energies]))
+    push!(s.outflow, all_sum(s.ranks, Float64(sum(face_outflow, s.faces; init = 0.0))))
     return nothing
 end
 

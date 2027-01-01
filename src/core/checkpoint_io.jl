@@ -44,6 +44,8 @@ end
 Write an atomic, schema-versioned HDF5 checkpoint of a [`YeeWorkspace`](@ref),
 [`DGWorkspace`](@ref), [`HybridWorkspace`](@ref), [`MagneticState`](@ref) or
 [`SpinState`](@ref) to `path`, returning the resolved file path. Requires `using HDF5`.
+For a distributed workspace, every rank calls this function. The first rank assembles
+and writes the checkpoint. All ranks receive the path as resolved by the writer.
 
 The file records provenance, simulation clock, geometry summary, canonical unpadded fields,
 adaptive mesh refinement state (if active), all term states (including exact stochastic
@@ -52,6 +54,7 @@ are omitted and reconstructed on [`resume_from`](@ref). Optional `metadata` may 
 `Dict` or `NamedTuple` of string, numeric, boolean, or numeric-array values.
 """
 function save_checkpoint(path::AbstractString, obj::Checkpointable; metadata = nothing)
+    obj isa Union{YeeWorkspace,DGWorkspace} && ranks_of(obj) !== nothing && return save_on_ranks(String(path), obj, metadata)
     return hdf5_extension().write_checkpoint(String(path), obj, metadata)
 end
 
@@ -73,6 +76,7 @@ Read and layout checks precede field replacement. If a custom restore hook or a 
 transfer fails, discard the target and retry with a fresh workspace.
 """
 function load_checkpoint!(obj::Checkpointable, path::AbstractString; check_model::Bool = true)
+    obj isa Union{YeeWorkspace,DGWorkspace} && ranks_of(obj) !== nothing && return load_on_ranks!(obj, String(path); check_model)
     return hdf5_extension().read_checkpoint!(obj, String(path); check_model)
 end
 
@@ -91,7 +95,7 @@ end
 
 """
     resume_from(path, model, settings; backend = CPU(), precision = nothing,
-                units = nothing, verbose = false, check_model = true) -> workspace
+                units = nothing, verbose = false, check_model = true, ranks = nothing, split = nothing) -> workspace
 
 Discretize `model` with `settings` and restore the checkpoint at `path` into the resulting
 workspace, ready to continue stepping with [`step!`](@ref) or [`solve!`](@ref). Requires
@@ -99,20 +103,25 @@ workspace, ready to continue stepping with [`step!`](@ref) or [`solve!`](@ref). 
 
 When `precision` or `units` is `nothing`, it is read automatically from the checkpoint's
 `/provenance` group. Pass a different `backend` (for example `CUDABackend()` or `CPU()`) to
-migrate a run across hardware.
+migrate a run across hardware, or other `ranks` ([`mpi_ranks`](@ref)) than those that wrote it: the file is the same for any
+number of them. Only the first rank reads it.
 """
 function resume_from(path::AbstractString, model::MaxwellModel, settings;
                      backend = CPU(), precision::Union{Nothing,PrecisionPolicy} = nothing,
                      units::Union{Nothing,OpticalUnits} = nothing,
-                     verbose::Bool = false, check_model::Bool = true)
-    info = checkpoint_info(path)
+                     verbose::Bool = false, check_model::Bool = true, ranks::Union{Nothing,Ranks} = nothing, split = nothing)
+    split === nothing || ranks !== nothing || throw(ArgumentError("split needs ranks, for example ranks = mpi_ranks()"))
+    info = info_for(ranks, path)
     info.kind in ("yee", "dg", "hybrid") || throw(ArgumentError(
         "$(path) holds a $(info.kind) checkpoint, not a simulation workspace; call load_checkpoint(path) instead"))
     prec = precision === nothing ? precision_from_name(info.precision) : precision
     u = units === nothing ? OpticalUnits(L₀ = info.units_L0, E₀ = info.units_E0) : units
-    ws = discretize(model, settings; backend, precision = prec, units = u, verbose)
+    distribution = ranks === nothing ? (;) : split === nothing ? (; ranks) : (; ranks, split)
+    ws = discretize(model, settings; backend, precision = prec, units = u, verbose, distribution...)
     return load_checkpoint!(ws, path; check_model)
 end
+info_for(::Nothing, path) = checkpoint_info(path)
+info_for(ranks::Ranks, path) = from_first(() -> checkpoint_info(path), ranks)
 
 """
     checkpoint_info(path) -> NamedTuple
@@ -1010,7 +1019,7 @@ function restore_checkpoint_state!(s::DynamicLLGState, d::AbstractDict{String}, 
 end
 
 function checkpoint_state(s::InverseFaradayState, ws)
-    d = Dict{String,Any}("field" => Array(s.field))
+    d = Dict{String,Any}("field" => all_sum(ranks_of(ws), Array(s.own)))        # the part of a window that the ranks have added up
     for (i, part) in enumerate(s.parts)
         d["part_$(i)_product"] = Array(part.product)
         d["part_$(i)_last"] = Array(part.meter.last)
@@ -1020,6 +1029,7 @@ end
 
 function restore_checkpoint_state!(s::InverseFaradayState, d::AbstractDict{String}, ws)
     copy_to_device!(s.field, d["field"])
+    s.own === s.field || copy_to_device!(s.own, is_first(ranks_of(ws)) ? d["field"] : zero(d["field"]))
     for (i, part) in enumerate(s.parts)
         copy_to_device!(part.product, d["part_$(i)_product"])
         copy_to_device!(part.meter.last, d["part_$(i)_last"])
@@ -1060,12 +1070,19 @@ end
 # Built-in monitor state serialization and restoration.
 
 function checkpoint_state(s::Union{FieldTraceState,PointTraceState}, ws)
-    count = ws.n == 0 ? 0 : min(ws.n ÷ s.every + 1, length(s.values))
-    vals = Array(s.values)[1:count]
-    return Dict{String,Any}("count" => Int64(count), "values" => vals)
+    count = trace_count(s, ws)
+    return Dict{String,Any}("count" => Int64(count), "values" => shared_values(s, ws, Array(s.values)[1:count]))
 end
+shared_values(s, ws, values) = values
+shared_values(::PointTraceState, ws, values) = all_sum(ranks_of(ws), values)     # on a mesh that changes the point may have been on several ranks
+
+"Whether a trace is that of a point on another rank."
+is_elsewhere(s::FieldTraceState) = s.site == 0
+is_elsewhere(s::PointTraceState) = s.element == 0
+trace_count(s, ws) = ws.n == 0 ? 0 : min(ws.n ÷ s.every + 1, length(s.values))
 
 function restore_checkpoint_state!(s::Union{FieldTraceState,PointTraceState}, d::AbstractDict{String}, ws)
+    ranks_of(ws) !== nothing && is_elsewhere(s) && return (zero_array!(s.values); nothing)            # another rank keeps the values
     vals = d["values"]
     n = length(vals)
     n ≤ length(s.values) || throw(ArgumentError(
@@ -1081,7 +1098,8 @@ end
 
 function checkpoint_state(s::FluxSpectrumState, ws)
     d = Dict{String,Any}()
-    for (i, p) in enumerate(s.planes)
+    for p in s.planes
+        i = p.number
         d["p_$(i)_Eb"] = Array(p.Eb)
         d["p_$(i)_Ec"] = Array(p.Ec)
         d["p_$(i)_Hb"] = Array(p.Hb)
@@ -1091,7 +1109,8 @@ function checkpoint_state(s::FluxSpectrumState, ws)
 end
 
 function restore_checkpoint_state!(s::FluxSpectrumState, d::AbstractDict{String}, ws)
-    for (i, p) in enumerate(s.planes)
+    for p in s.planes
+        i = p.number
         copy_to_device!(p.Eb, d["p_$(i)_Eb"])
         copy_to_device!(p.Ec, d["p_$(i)_Ec"])
         copy_to_device!(p.Hb, d["p_$(i)_Hb"])
@@ -1190,7 +1209,8 @@ end
 
 function checkpoint_state(s::EnergyLedgerState, ws)
     d = pack_ledger_history(s)
-    for (i, f) in enumerate(s.faces)
+    for f in s.faces
+        i = f.number
         d["face_$(i)_E_prev"] = Array(f.E_prev)
         d["face_$(i)_flux"] = Array(f.flux)
     end
@@ -1199,7 +1219,8 @@ end
 
 function restore_checkpoint_state!(s::EnergyLedgerState, d::AbstractDict{String}, ws)
     unpack_ledger_history!(s, d)
-    for (i, f) in enumerate(s.faces)
+    for f in s.faces
+        i = f.number
         copy_to_device!(f.E_prev, d["face_$(i)_E_prev"])
         copy_to_device!(f.flux, d["face_$(i)_flux"])
     end
@@ -1435,15 +1456,16 @@ function restore_refinement!(restore!, ws::DGWorkspace, d::AbstractDict{String})
         isempty(rebuilt.curved) ? rebuilt :
             apply_curved_coords(rebuilt, Array{Float64,3}(d["curved_coords"]), tree, leaves, ws.units)
     end
-    whole = bloch_mesh(mesh, ws.model, ws.units)
-    levels = plan_steps(r.settings.stepper::ADER_LTS, ws.model, whole, ws.units, r.settings.courant;
-                        rates = all_copies(rates, ncopies(whole)), r.dt)
+    all_of_it = bloch_mesh(mesh, ws.model, ws.units)
+    levels = plan_steps(r.settings.stepper::ADER_LTS, ws.model, all_of_it, ws.units, r.settings.courant;
+                        rates = all_copies(rates, ncopies(all_of_it)), r.dt)
+    here = rank_mesh(with_levels(all_of_it, levels), ws.model, ws.units, ranks_of(ws); levels)
     new = Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
-        _build_dg_workspace(ws.model, with_levels(whole, levels), r.settings, ws.backend, ws.precision, ws.units,
+        _build_dg_workspace(ws.model, here, r.settings, ws.backend, ws.precision, ws.units,
                             false, nothing; report = false, levels, refinement = r,
                             place = (; tree, r.first_mesh, leaves))
     end
-    squares = similar(r.squares, 3, nelements(whole))
+    squares = similar(r.squares, 3, nelements(here))
     restore!(new)
     KernelAbstractions.synchronize(ws.backend)
 

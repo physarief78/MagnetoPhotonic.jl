@@ -31,15 +31,17 @@ struct MurBoundaryState{T,A,KS,KA}
     k::T             # (S − 1)/(S + 1) at the left and right end
     k_end::T
     saved::A         # E₁, E₂, E_end, E_end−1 of Eʸ and Eᶻ at the start of the step
+    ends::NTuple{2,Bool}      # whether this rank has the left and the right end
     save!::KS
     absorb!::KA
 end
 
 function instantiate_term(::MurBoundary, grid::YeeGrid, ctx)
     T = field_type(ctx.precision)
-    w = grid.axes[1].widths
+    w, p = whole(grid).axes[1].widths, grid.part
+    ends = p === nothing ? (true, true) : (p.place[1] == 1, p.place[1] == p.dims[1])
     S₁, S₂ = grid.dt / w[1], grid.dt / w[end]
-    return MurBoundaryState(T((S₁ - 1) / (S₁ + 1)), T((S₂ - 1) / (S₂ + 1)), device_zeros(ctx.backend, T, 4, 3),
+    return MurBoundaryState(T((S₁ - 1) / (S₁ + 1)), T((S₂ - 1) / (S₂ + 1)), device_zeros(ctx.backend, T, 4, 3), ends,
                             mur_save!(ctx.backend), mur_absorb!(ctx.backend))
 end
 
@@ -52,12 +54,12 @@ end
     end
 end
 
-@kernel function mur_absorb!(E, @Const(saved), k, k_end)
+@kernel function mur_absorb!(E, @Const(saved), k, k_end, ends)
     c = @index(Global) + 1
     n = size(E, 1)
     @inbounds begin
-        E[1, 1, 1, c] = saved[2, c] + k * (E[2, 1, 1, c] - saved[1, c])
-        E[n, 1, 1, c] = saved[4, c] + k_end * (E[n - 1, 1, 1, c] - saved[3, c])
+        ends[1] && (E[1, 1, 1, c] = saved[2, c] + k * (E[2, 1, 1, c] - saved[1, c]))
+        ends[2] && (E[n, 1, 1, c] = saved[4, c] + k_end * (E[n - 1, 1, 1, c] - saved[3, c]))
     end
 end
 
@@ -68,7 +70,7 @@ function apply_term!(s::MurBoundaryState, ws, ::HStep, info)
 end
 
 function apply_term!(s::MurBoundaryState, ws, ::EStep, info)
-    s.absorb!(ws.E, s.saved, s.k, s.k_end; ndrange = 2)
+    s.absorb!(ws.E, s.saved, s.k, s.k_end, s.ends; ndrange = 2)
     return nothing
 end
 

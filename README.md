@@ -1,6 +1,6 @@
 # MagnetoPhotonic.jl
 
-> **Branch `v1-dev` through Stop 7.3.** Use one `MaxwellModel` with `YeeFDTD` on
+> **Branch `v1-dev`, first half of Stop 7.4.** Use one `MaxwellModel` with `YeeFDTD` on
 > Cartesian grids in 1D–3D, `NodalDGTD` on supplied or generated triangles and tetrahedra,
 > or `HybridFDTD_DGTD` uniting an outer Yee grid with an embedded DG box in 2D and 3D.
 > Load Gmsh for [automatic DG meshing](test/gmsh/README.md). The
@@ -251,6 +251,45 @@
 > `MagneticState` and `SpinState` files with built-in energies reload via `load_checkpoint(path)`.
 > For a custom magnetic energy, construct the matching state and use `load_checkpoint!`.
 > See [checkpoint and resume](examples/checkpoint_and_resume.jl).
+>
+> Several processes can share a run, each with its part of the grid or mesh on its own processor or graphics card. Load `MPI`,
+> pass `ranks`, and start the script with `mpiexec -n 4 julia script.jl`:
+>
+> ```julia
+> using MagnetoPhotonic, HDF5, MPI
+>
+> MPI.Init()
+> ws = discretize(model, YeeFDTD(dx = 5e-9); ranks = mpi_ranks())       # split = (2, 2, 1) chooses the cuts
+> solve!(ws; tstop = 200e-15, checkpoint_path = "run.h5", checkpoint_every = 5000)
+> r = results(ws)                                                        # the same on every rank
+> ```
+>
+> All ranks call the same functions in the same order. `results` returns the whole results on every rank, and `fields` the part
+> of the rank. A restart file does not depend on the number of ranks: `resume_from("run.h5", model, settings; ranks = mpi_ranks())`
+> goes on with any number, and without `ranks` on one. To write it, the first rank collects the whole run in the memory of its host.
+> Every rank keeps the whole magnet of a `FourTemperatureLLB` or `DynamicLLG`. Both reading and writing require
+> enough host memory on the first rank for a full workspace and the transfer buffers. The MPI extension
+> sends each checkpoint part in chunks of up to 64 MiB. The first rank reads and writes the HDF5 file serially.
+> For CUDA, choose the device on each process before building the workspace. For example,
+>
+> ```julia
+> using CUDA
+> node = MPI.Comm_split_type(MPI.COMM_WORLD, MPI.COMM_TYPE_SHARED, MPI.Comm_rank(MPI.COMM_WORLD))
+> CUDA.device!(MPI.Comm_rank(node) % length(CUDA.devices()))
+> ws = discretize(model, settings; backend = CUDABackend(), ranks = mpi_ranks())
+> ```
+>
+> `mpi_ranks()` queries `MPI.has_cuda()`. Use `mpi_ranks(device_arrays = false)` to pass messages through host memory.
+> With `NodalDGTD` a curve through the mesh is cut into pieces with about the same work, also with `ADER_LTS`, and again after each change of a
+> `RefinementPolicy`. Every rank knows the whole mesh and stores the fields of its own part.
+> `SheetFilmGSTC`, hybrid runs, `design_gradient` and `roofline_report` run on one rank, and so do
+> custom terms and monitors by default. Define `MagnetoPhotonic.supports_ranks(::MyTerm) = true` only
+> after accounting for ownership and ghost cells. For checkpoints, entries without a `rank_layout` are
+> treated as replicated. A custom term with local history needs a layout for each partitioned array.
+> [The scaling benchmark](examples/scaling_benchmark.jl) has [Slurm jobs](examples/slurm) for both solvers.
+> Use an MPI library compatible with the cluster launcher. The jobs verify the rank count, require a distinct physical
+> GPU per rank and keep a separate CSV file per job. Set `ON=dg` for DG. Weak scaling repeats the same number
+> of cells and the same metal volume per rank. The outer absorbing layer covers only the global boundary.
 >
 > `preflight` estimates bytes, floating-point work and arithmetic intensity per step.
 > To benchmark a dedicated workspace, run

@@ -206,7 +206,7 @@ function series_terms(θ, tol)
     throw(ArgumentError("the magnetization turns the pole currents by $θ rad in one time step: use a smaller step"))
 end
 
-struct VoigtGyrotropyYeeState{I,V,A,R,W,M,P,KF,KN,KW}
+struct VoigtGyrotropyYeeState{I,V,A,R,W,M,P,KF,KN,KW,H,B}
     entry::I                              # the pole entry of each row
     medium::I                             # its medium
     first::I                              # the pairs of row r: first[r]:first[r + 1] - 1
@@ -222,6 +222,8 @@ struct VoigtGyrotropyYeeState{I,V,A,R,W,M,P,KF,KN,KW}
     first_turn!::KF
     next_turn!::KN
     set_values!::KW
+    halo::H                               # EntryHalo of the currents J (1) and of y (2) with partners on other ranks, or nothing
+    backend::B
 end
 
 function instantiate_term(t::VoigtGyrotropy, grid::YeeGrid, ctx)
@@ -233,7 +235,7 @@ function instantiate_term(t::VoigtGyrotropy, grid::YeeGrid, ctx)
     first, partner, weights = turning_pairs(entries, octants, source, F)
 
     rate = gyration_rates(r.media, ctx.units) .* grid.dt
-    largest = provider === nothing ? largest_magnetization(source) : live_bound(ctx.model)
+    largest = provider === nothing ? -least(ranks_of(grid), -largest_magnetization(source)) : live_bound(ctx.model)
     nterms = series_terms(maximum(abs, rate) * largest, max(1e-16, eps(T) / 1000))
     device(x) = to_device(backend, x)
     scratch() = device_zeros(backend, F, size(rate, 1), length(entries.entry))
@@ -248,9 +250,19 @@ function instantiate_term(t::VoigtGyrotropy, grid::YeeGrid, ctx)
     end
     s = VoigtGyrotropyYeeState(device(Int32.(entries.entry)), device(Int32.(entries.medium)), device(first), device(partner),
                                device(value), device(T.(rate)), nterms, (scratch(), scratch()), weights, live, provider,
-                               entries.place, first_turn!(backend), next_turn!(backend), sparse_product!(backend))
+                               entries.place, first_turn!(backend), next_turn!(backend), sparse_product!(backend),
+                               turn_halo(ranks_of(grid), grid, entries, size(rate, 1), F, backend), backend)
     set_values!(s)
     return s
+end
+
+"The exchange of the currents that turn together with those of another rank."
+turn_halo(::Nothing, grid, entries, poles, F, backend) = nothing
+function turn_halo(ranks::Ranks, grid, entries::PoleEntries, poles, F, backend)
+    at = [(J = whole_index(grid, I[1:3]); (J[1], I[4], J[2])) for I in entries.place]
+    owned = Bool[owns(grid, :E, I[4], I[1:3]) for I in entries.place]
+    return entry_halo(ranks, [(J..., c, id) for ((J, c, _), id) in zip(at, entries.medium)], owned, Int[owner_of(grid.part, J) for (J, _, _) in at],
+                     ComplexF64[φ for (_, _, φ) in at], [entries.entry, collect(eachindex(entries.entry))], poles, F, backend)
 end
 
 """
@@ -358,10 +370,12 @@ apply_term!(s::VoigtGyrotropyYeeState, ws, ::EStep, info) = turn_currents!(s, po
 "Turn the currents J, poles × entries, by the angles `rate`, poles × media."
 function turn_currents!(s::VoigtGyrotropyYeeState, J, rate)
     rows, T = length(s.entry), eltype(rate)
-    rows == 0 && return nothing
+    exchange_columns!(s.halo, J, 1, s.backend)
+    rows == 0 && s.halo === nothing && return nothing
     s.first_turn!(s.y[1], J, s.entry, s.medium, s.first, s.partner, s.value, rate; ndrange = rows)
     for n in 2:s.nterms
         old, new = isodd(n) ? (s.y[2], s.y[1]) : (s.y[1], s.y[2])
+        exchange_columns!(s.halo, old, 2, s.backend)
         s.next_turn!(new, J, old, s.entry, s.medium, s.first, s.partner, s.value, rate, T(n), n == s.nterms; ndrange = rows)
     end
     return nothing
@@ -378,6 +392,7 @@ pole_currents(ws) = getfield(ws.coupling, :pole_currents)
 # The turn moves energy between the components at neighbouring sites. A balance box keeps count of
 # it where all of them have the same weight.
 function changes_inside(s::VoigtGyrotropyYeeState, box::BalanceBox)
+    box = all_sites(box)
     weight(r) = (I = s.place[r]; box_weight(box, :E, I[4], I[1:3]))
     first, partner = Array(s.first), Array(s.partner)
     return any(r -> any(k -> weight(r) != weight(partner[k]), first[r]:first[r + 1]-1), eachindex(s.place))

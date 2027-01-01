@@ -124,7 +124,7 @@ end
 
 function instantiate_term(p::BlochPeriodic, grid::YeeGrid, ctx)
     T, dt = field_type(ctx.precision), grid.dt
-    ends = Tuple(map(p.axes) do a
+    ends = Tuple(map(filter(a -> grid.axes[a].periodic, p.axes)) do a       # an axis cut between ranks has ghost cells instead
         ax = grid.axes[a]
         BlochEnd{T}(a, ncells(ax), (ax.wrap - 1) * dt / ax.widths[end], (conj(ax.wrap) - 1) * dt / dual_width(ax, 1))
     end)

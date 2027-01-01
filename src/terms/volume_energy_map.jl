@@ -24,11 +24,12 @@ Where the light goes that the poles of `medium` absorb: `number` lists the [`Mag
 that hold some of the medium, and `volume` how much of it (m³). [`absorbed_energy!`](@ref) gives the
 energy per volume that each has taken so far.
 """
-struct VolumeEnergyMap{P<:Tuple,K}
+struct VolumeEnergyMap{P<:Tuple,K,S}
     number::Vector{Int}
     volume::Vector{Float64}
     parts::P
     collect!::K
+    total::S                     # RankSum: each rank has a part of the items, but all have all cells
 end
 
 "A part of item `item` of one kind that lies in a cell: its share of the energy of the item, and the volume (internal units) of the medium in it."
@@ -40,16 +41,23 @@ struct CellShare
     volume::Float64
 end
 
-"The map from its shares. `energies` and `meters` hold one entry for each kind of item; `copies` of the scene share the field."
-function VolumeEnergyMap(shares::Vector{CellShare}, cells::MagneticCells, N, energies, meters, ctx; copies = 1)
-    isempty(shares) && throw(ArgumentError("the magnet has no volume on this grid or mesh"))
-    (; units, backend) = ctx
-    number = sort!(unique(s.cell for s in shares))
-    row = Dict(c => i for (i, c) in enumerate(number))
-    volume = zeros(length(number))
+"The volume of the shares in each cell that holds some, over all ranks."
+function cell_volumes(shares::Vector{CellShare}, ranks; copies = 1)
+    volumes = Dict{Int,Float64}()
     for s in shares
-        volume[row[s.cell]] += s.volume / copies
+        volumes[s.cell] = get(volumes, s.cell, 0.0) + s.volume / copies
     end
+    volumes = join_sums(ranks, volumes)
+    isempty(volumes) && throw(ArgumentError("the magnet has no volume on this grid or mesh"))
+    return volumes
+end
+
+"The map from its shares. `energies` and `meters` hold one entry for each kind of item; `copies` of the scene share the field."
+function VolumeEnergyMap(shares::Vector{CellShare}, cells::MagneticCells, N, energies, meters, ctx; copies = 1, ranks = nothing)
+    (; units, backend) = ctx
+    volumes = cell_volumes(shares, ranks; copies)
+    number = sort!(collect(keys(volumes)))
+    row, volume = Dict(c => i for (i, c) in enumerate(number)), [volumes[c] for c in number]
     unit = unit_scale(units, energy_dimension(N)) / unit_scale(units, Length())^N        # J/m³
     parts = map(eachindex(energies)) do kind
         rows = [Tuple{Int,Float64}[] for _ in number]
@@ -59,7 +67,7 @@ function VolumeEnergyMap(shares::Vector{CellShare}, cells::MagneticCells, N, ene
         EnergyShares(on_device(SparseRows(map(merged, rows)), backend, Float64), energies[kind], meters[kind])
     end
     across = prod(ntuple(a -> a > N ? cells.width[a] : unit_scale(units, Length()), 3))
-    return VolumeEnergyMap(number, volume .* across, Tuple(parts), collect_energy!(backend))
+    return VolumeEnergyMap(number, volume .* across, Tuple(parts), collect_energy!(backend), rank_sum(ranks, zeros(length(number)), backend))
 end
 
 @kernel function collect_energy!(u, rows, @Const(energy), add)
@@ -75,8 +83,9 @@ end
 
 "The energy per volume (J/m³) that each cell has absorbed so far, into `u`."
 function absorbed_energy!(u, map::VolumeEnergyMap)
+    isempty(map.parts) && fill!(u, 0)                                 # a rank without any of the magnet
     collect_parts!(u, map.collect!, map.parts, false)
-    return u
+    return sum_on_ranks!(map.total, u)
 end
 collect_parts!(u, collect!, ::Tuple{}, add) = nothing
 function collect_parts!(u, collect!, parts::Tuple, add)
@@ -104,6 +113,7 @@ function VolumeEnergyMap(cells::MagneticCells, medium::Medium, grid::YeeGrid{N},
     shares = CellShare[]
     for i in eachindex(entries.entry)
         I, V = entries.place[i], entries.volume[i]
+        owns(grid, :E, I[4], I[1:3]) || continue
         here = Tuple{Int,Float64}[]
         for (cell, half, volume) in medium_octants(octants, entries.medium[i], I[4], I[1:3])
             lo, hi = octant_box(grid, cell, half)
@@ -115,7 +125,7 @@ function VolumeEnergyMap(cells::MagneticCells, medium::Medium, grid::YeeGrid{N},
             push!(shares, CellShare(1, entries.entry[i], c, volume / total * V / fill[entries.entry[i]], volume / total * V / 3))
         end
     end
-    return VolumeEnergyMap(shares, cells, N, (poles.q,), (nothing,), ctx)
+    return VolumeEnergyMap(shares, cells, N, (poles.q,), (nothing,), ctx; ranks = ranks_of(grid))
 end
 
 # Nodal DGTD: the items are the pairs of an element (or a film element) and a cell. After every step the
@@ -228,7 +238,7 @@ function VolumeEnergyMap(cells::MagneticCells, medium::Medium, m::AbstractDGMesh
                                     to_device(backend, T.(f.ref.mass)), f.area[items], (Val(nface_nodes(m.ref)),),
                                     film_density!(backend), film_power!(backend, element_group(backend)))
     end
-    return VolumeEnergyMap(shares, cells, D, map(p -> p.integral.work, meters), meters, ctx; copies = ncopies(m))
+    return VolumeEnergyMap(shares, cells, D, map(p -> p.integral.work, meters), meters, ctx; copies = ncopies(m), ranks = ranks_of(m))
 end
 
 "The coefficients of the poles in element d of a list."

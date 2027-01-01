@@ -122,12 +122,12 @@ mutable struct Refinement{M<:AbstractDGMesh,T<:ElementTree,S,A,V,K}
     squares::V
 end
 
-function Refinement(model, settings, tree, first_mesh::AbstractDGMesh{D}, rates, dt, units, T, backend, copies) where {D}
+function Refinement(model, settings, tree, first_mesh::AbstractDGMesh{D}, rates, dt, units, T, backend, own_elements) where {D}
     policy, K = settings.refinement, nelements(first_mesh)
     amplitude = internal(units, something(policy.amplitude, wave_amplitude(model)), ElectricField())
     period = maximum(t -> source_wavelength(t, units), all_terms(model); init = 0.0)            # c = 1
     window = max(4, ceil(Int, period / 2 / (policy.every * dt)))
-    modes, squares = to_device(backend, T.(padded(highest_modes(first_mesh.ref), first_mesh.npad))), device_zeros(backend, T, 3, copies * K)
+    modes, squares = to_device(backend, T.(padded(highest_modes(first_mesh.ref), first_mesh.npad))), device_zeros(backend, T, 3, own_elements)
     kernel, volumes = sum_of_squares!(backend, element_group(backend)), [simplex_volume(node.places) for node in view(tree.nodes, 1:tree.roots)]
     return Refinement{typeof(first_mesh),typeof(tree),typeof(settings),typeof(modes),typeof(squares),typeof(kernel)}(
         policy, settings, tree, halving_matrices(first_mesh.ref, Val(D)), first_mesh, dt, modes, kernel, zeros(Bool, D + 1, K), MeshRecord[],
@@ -165,7 +165,7 @@ waves in them.
 function estimates(ws, r::Refinement)
     K, Np, (; medium, media) = length(r.leaves), nnodes(ws.mesh), r.mesh
     r.sum_squares!(r.squares, ws.q, r.modes, Val(size(ws.q, 2)), Val(size(ws.q, 1)); ndrange = size(r.squares, 2))
-    squares = host64(r.squares)
+    squares = of_all_elements(host64(r.squares), ws.mesh)
     both(row, k) = squares[row, k] + (size(squares, 2) > K ? squares[row, k + K] : 0.0)        # the two parts of complex fields
     η, travels = zeros(K), zeros(K)
     for k in 1:K
@@ -176,6 +176,14 @@ function estimates(ws, r::Refinement)
         travels[k] = sqrt(smaller / larger)
     end
     return η, travels
+end
+
+"One column for each element of the whole mesh from the columns of the elements that each rank has."
+function of_all_elements(own::Matrix, m::AbstractDGMesh)
+    m.part === nothing && return own
+    all_of_them = zeros(eltype(own), size(own, 1), nelements(whole(m)))
+    all_of_them[:, view(m.part.elements, 1:nelements(m))] = own
+    return all_sum(ranks_of(m), all_of_them)
 end
 
 "The volume of a simplex with these corners, times D!."
@@ -216,19 +224,21 @@ end
 
 The workspace of a [`NodalDGTD`](@ref) with a [`RefinementPolicy`](@ref) on its first mesh, see [`discretize`](@ref).
 """
-function adaptive_workspace(model, settings, units, backend, precision, verbose, free, periodic)
+function adaptive_workspace(model, settings, units, backend, precision, verbose, free, periodic, ranks)
     check_refinement(model, settings)
     same = joined_points(settings.mesh, model.scene.size, periodic)
     settings = with_mesh(settings, turned(settings.mesh, same))
     tree = ElementTree(settings.mesh; same)
     first_mesh = first_dg_mesh(model.scene, settings, units, backend, periodic)
     set_outer_boundary!(first_mesh, model, settings, units)
-    whole = bloch_mesh(first_mesh, model, units)
-    check_dg_model(model, whole)
-    rates, copies = element_rates(model, first_mesh, units), ncopies(whole)
-    levels = plan_steps(settings.stepper::ADER_LTS, model, whole, units, settings.courant; rates = all_copies(rates, copies))
-    refinement = Refinement(model, settings, tree, first_mesh, rates, levels.dt, units, field_type(precision), backend, copies)
-    return _build_dg_workspace(model, with_levels(whole, levels), settings, backend, precision, units, verbose, free;
+    mesh = bloch_mesh(first_mesh, model, units)
+    check_mesh_ranks(ranks, model, mesh)
+    check_dg_model(model, mesh)
+    rates, copies = element_rates(model, first_mesh, units), ncopies(mesh)
+    levels = plan_steps(settings.stepper::ADER_LTS, model, mesh, units, settings.courant; rates = all_copies(rates, copies))
+    mesh = rank_mesh(with_levels(mesh, levels), model, units, ranks; levels)
+    refinement = Refinement(model, settings, tree, first_mesh, rates, levels.dt, units, field_type(precision), backend, nelements(mesh))
+    return _build_dg_workspace(model, mesh, settings, backend, precision, units, verbose, free;
                                levels, refinement, place = (; tree, first_mesh, refinement.leaves))
 end
 first_dg_mesh(scene::Scene{2}, settings, units, backend, periodic) = dg_mesh(scene, settings, units; periodic)
@@ -248,29 +258,32 @@ end
 "What a [`Refinement`](@ref) has to know of the first workspace: the faces with recorded spectra, and how much of the `free` memory its elements take."
 prepare_refinement!(::Nothing, ws, free) = nothing
 function prepare_refinement!(r::Refinement, ws, free)
-    for monitor in Tuple(ws.monitors), (k, f) in recorded_faces(monitor)
+    for monitor in Tuple(ws.monitors), (k, f) in recorded_faces(monitor, ws.mesh)
         k ≤ length(r.leaves) && (r.recorded[f, k] = true)
     end
-    r.bytes, r.memory = element_bytes(ws, length(r.leaves)), free === nothing ? Inf : 0.9 * free
+    ranks = ranks_of(ws)
+    r.recorded .= any_rank(ranks, r.recorded)
+    # Every rank takes about the same part of the elements, so all can use as much memory as the one with the least.
+    r.bytes, r.memory = element_bytes(ws, length(r.leaves)), free === nothing ? Inf : 0.9 * least(ranks, free) * (ranks === nothing ? 1 : rank_count(ranks))
     return nothing
 end
 
 """
     element_bytes(ws, K) -> Vector
 
-The memory (bytes) that goes with each of the K elements of a workspace: its share of what all elements have, its own operators if it is curved, and the
+The memory (bytes) that goes with each of the K elements of a workspace, on all ranks: its share of what all elements have, its own operators if it is curved, and the
 variables of the terms that act on it. Every part of an element that is split takes as much.
 """
 function element_bytes(ws, K)
-    bytes = zeros(K)
-    share!(total, list) = foreach(k -> bytes[mod1(Int(k), K)] += total / length(list), list)       # from K + 1 on they are copies
-    share!(held_bytes((ws.q, ws.res, ws.steps, Tuple(ws.monitors))), 1:K)
+    bytes, own = zeros(K), 1:nelements(ws.mesh)
+    share!(total, list) = foreach(k -> bytes[mod1(whole_element(ws.mesh, k), K)] += total / length(list), list)       # from K + 1 on they are copies
+    share!(held_bytes((ws.q, ws.res, ws.steps, Tuple(ws.monitors))), own)
     for s in ws.states
-        own = own_operators(s)
-        share!(held_bytes(own), ws.mesh.curved)
-        share!(held_bytes(s) - held_bytes(own), hasproperty(s, :elements_host) ? s.elements_host : hasproperty(s, :elements) ? Array(s.elements) : 1:K)
+        operators = own_operators(s)
+        share!(held_bytes(operators), ws.mesh.curved)
+        share!(held_bytes(s) - held_bytes(operators), hasproperty(s, :elements_host) ? s.elements_host : hasproperty(s, :elements) ? Array(s.elements) : own)
     end
-    return bytes
+    return all_sum(ranks_of(ws), bytes)
 end
 own_operators(state) = ()
 own_operators(s::LinearMaxwellDGState) = (s.Gq, s.Wk, s.nq, s.sJq, s.vol, s.fluxq, s.rhsJ)
@@ -294,16 +307,16 @@ function fits(r::Refinement, now, copies = _ -> 1)
     return true
 end
 
-recorded_faces(monitor) = ()
-recorded_faces(s::NearToFarState) = recorded_faces(s.near)
-recorded_faces(s::FluxSpectrumDGState) = listed_faces(first(s.surfaces))
+recorded_faces(monitor, m) = ()
+recorded_faces(s::NearToFarState, m) = recorded_faces(s.near, m)
+recorded_faces(s::FluxSpectrumDGState, m) = listed_faces(first(s.surfaces), m)
 
 "Refine the mesh for the initial field in the workspace; whether it changed."
 refine_start!(ws, ::Nothing) = false
 function refine_start!(ws, r::Refinement)
     known = something(r.policy.amplitude, wave_amplitude(ws.model)) > 0
     previous = r.amplitude
-    known || (r.amplitude = maximum(abs, view(host64(ws.q), 1:nnodes(ws.mesh), :, 1:nelements(ws.mesh))))       # of E and Z₀H
+    known || (r.amplitude = -least(ranks_of(ws), -maximum(abs, view(host64(ws.q), 1:nnodes(ws.mesh), :, 1:nelements(ws.mesh)))))       # of E and Z₀H
     try
         return refine!(ws, r; start = true)
     catch
@@ -401,19 +414,20 @@ function change_mesh!(ws, r::Refinement, now; own = r.own, peaks = r.peaks)
     before = r.leaves
     (; mesh, moves, fresh) = leaf_mesh(r.mesh, r.first_mesh, r.tree, before, now, r.halving, units)
     rates = ElementRates(r.rates, element_rates(model, mesh, units, fresh), moves, fresh)
-    whole = bloch_mesh(mesh, model, units)
-    levels = plan_steps(r.settings.stepper::ADER_LTS, model, whole, units, r.settings.courant; rates = all_copies(rates, ncopies(whole)), r.dt)
+    all_of_it = bloch_mesh(mesh, model, units)
+    levels = plan_steps(r.settings.stepper::ADER_LTS, model, all_of_it, units, r.settings.courant; rates = all_copies(rates, ncopies(all_of_it)), r.dt)
+    here = rank_mesh(with_levels(all_of_it, levels), model, units, ranks_of(ws); levels)
     new = Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do          # the terms have said what they had to say about the first mesh
-        _build_dg_workspace(model, with_levels(whole, levels), r.settings, backend, precision, units, false, nothing;
+        _build_dg_workspace(model, here, r.settings, backend, precision, units, false, nothing;
                             report = false, levels, refinement = r, place = (; r.tree, r.first_mesh, leaves = now))
     end
-    change = MeshChange(r.tree, before, now, r.halving, moves, whole, eltype(ws.q), backend)
+    change = MeshChange(r.tree, before, now, r.halving, moves, here, ws.mesh, eltype(ws.q), backend)
     carry_columns!(field_columns(new), field_columns(ws), change)
     fill_halo!(new)
     foreach((a, b) -> carry_over!(a, b, new, ws, change), new.states, ws.states)
     new.n, new.t = ws.n, ws.t
     foreach((a, b) -> carry_over!(a, b, new, ws, change), Tuple(new.monitors), Tuple(ws.monitors))
-    squares, own, peaks = similar(r.squares, 3, nelements(whole)), carried(r, own, moves, now), carried(r, peaks, moves, now)
+    squares, own, peaks = similar(r.squares, 3, nelements(here)), carried(r, own, moves, now), carried(r, peaks, moves, now)
     KernelAbstractions.synchronize(backend)
 
     old = map(f -> getfield(ws, f), REPLACED)
@@ -446,5 +460,6 @@ end
 each_array(f, x::AbstractArray) = isbitstype(eltype(x)) ? f(x) : foreach(y -> each_array(f, y), x)
 each_array(f, x::Union{PermutedDimsArray,Base.ReshapedArray}) = each_array(f, parent(x))
 each_array(f, x::Union{Tuple,NamedTuple}) = foreach(y -> each_array(f, y), x)
-each_array(f, x::Union{AbstractDGMesh,AbstractString,Symbol,Number,Function,Nothing,Val,AbstractMonitor,AbstractTerm}) = nothing
+each_array(f, x::Union{AbstractDGMesh,AbstractString,Symbol,Number,Function,Nothing,Val,AbstractMonitor,AbstractTerm,Ranks}) = nothing
+each_array(f, h::SiteHalo) = each_array(f, (h.out, h.into, h.sent, h.got))
 each_array(f, x) = foreach(name -> isdefined(x, name) && each_array(f, getfield(x, name)), fieldnames(typeof(x)))

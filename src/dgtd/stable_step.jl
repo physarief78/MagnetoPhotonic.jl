@@ -142,7 +142,7 @@ absorbing layers are handled separately by `dg_step_limits`.
 The fields and the Runge–Kutta register of `ws` are zero afterwards.
 """
 function stable_time_step(ws::DGWorkspace{DGMesh3D}; krylov::Int = 40)
-    m = ws.mesh
+    m, ranks = ws.mesh, ranks_of(ws)
     Np, K = nnodes(m), nelements(m)
     film = film_state(ws)
     nq = Np * 6 * K
@@ -211,10 +211,11 @@ function stable_time_step(ws::DGWorkspace{DGMesh3D}; krylov::Int = 40)
     V = Matrix{Float32}(undef, n, krylov + 1)
     H = zeros(krylov + 1, krylov)
     y = zeros(Float32, n)
-    for i in 1:n    # a fixed pseudo-random start, the same on every backend
-        y[i] = Float32(mod(sin(12.9898 * i) * 43758.5453, 1.0) - 0.5)
+    for i in 1:n    # a fixed pseudo-random start, the same on every backend and with any number of ranks
+        place = i > nq ? i : i + 6Np * (whole_element(m, (i - 1) ÷ 6Np + 1) - 1 - (i - 1) ÷ 6Np)
+        y[i] = Float32(mod(sin(12.9898 * place) * 43758.5453, 1.0) - 0.5)
     end
-    V[:, 1] .= y ./ norm(y)
+    V[:, 1] .= y ./ norm_on(ranks, y)
     steps = krylov
     for j in 1:krylov
         to_fields!(view(V, 1:nq, j))
@@ -225,11 +226,11 @@ function stable_time_step(ws::DGWorkspace{DGMesh3D}; krylov::Int = 40)
         film === nothing || film_to_energy!(view(y, nq+1:n), film)
         Vj = view(V, :, 1:j)
         for _ in 1:2    # classical Gram–Schmidt, twice
-            h = Vj' * y
+            h = all_sum(ranks, Vj' * y)
             H[1:j, j] .+= h
             mul!(y, Vj, h, -1.0f0, 1.0f0)
         end
-        H[j + 1, j] = norm(y)
+        H[j + 1, j] = norm_on(ranks, y)
         if H[j + 1, j] == 0
             steps = j
             break
@@ -239,7 +240,9 @@ function stable_time_step(ws::DGWorkspace{DGMesh3D}; krylov::Int = 40)
     θ = eigvals(H[1:steps, 1:steps])
     ρ = maximum(abs, θ)
     method = rk_method(ws)
-    limit = minimum(lsrk_reach(complex(min(real(t), 0.0), imag(t)) / abs(t), method) / abs(t) for t in θ if abs(t) > 0.3ρ)
+    limit = from_first(ranks) do                                                    # the same on all ranks to the last digit
+        minimum(lsrk_reach(complex(min(real(t), 0.0), imag(t)) / abs(t), method) / abs(t) for t in θ if abs(t) > 0.3ρ)
+    end
 
     fill!(ws.q, 0)
     fill!(ws.res, 0)
@@ -247,6 +250,10 @@ function stable_time_step(ws::DGWorkspace{DGMesh3D}; krylov::Int = 40)
     film === nothing || foreach(a -> fill!(a, 0), film.fields)
     return floor(limit; sigdigits = 3)
 end
+
+"The norm of a vector of which each rank has a part."
+norm_on(::Nothing, y) = norm(y)
+norm_on(ranks::Ranks, y) = sqrt(all_sum(ranks, Float64(norm(y))^2))
 
 "Highest significant angular frequency ω₀ + 4/σ of a source with a pulse (internal units); 0 for other terms."
 pulse_top_frequency(t, units) = 0.0

@@ -601,6 +601,8 @@ function roofline_report(ws::Union{YeeWorkspace,DGWorkspace,HybridWorkspace};
                          measure_stream::Bool = false,
                          measure_peak::Bool = false,
                          io::Union{Nothing,IO} = nothing)
+    ranks_of(ws) === nothing || throw(ArgumentError(
+        "roofline_report steps until enough time has passed, which differs between ranks: use examples/scaling_benchmark.jl"))
     backend = _ws_backend(ws)
     is_cpu = backend isa typeof(KernelAbstractions.CPU())
     min_warm, min_batch = _timing_parameters(is_cpu, warmup_seconds, batch_seconds, batches)

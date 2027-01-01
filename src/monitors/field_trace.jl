@@ -54,6 +54,7 @@ validate_monitor(m::FieldTrace, model, ::YeeGrid{N}) where {N} = check_position(
 struct FieldTraceState{A,K}
     field::Symbol
     site::Int
+    whole_site::Int    # its index in the whole grid; `site` is 0 on a rank that does not own it
     twin::Int          # on a DG mesh with complex fields the same site in the copy for the imaginary part, else 0
     every::Int
     values::A
@@ -61,9 +62,11 @@ struct FieldTraceState{A,K}
 end
 
 function instantiate_monitor(m::FieldTrace, grid::YeeGrid, ctx)
-    I = trace_site(m, grid)
-    site = LinearIndices((array_size(grid)..., 3))[I..., m.component]
-    return FieldTraceState(m.field, site, 0, m.every, device_zeros(ctx.backend, field_number(ctx), m.capacity),
+    place = trace_site(m, whole(grid))
+    whole_site = LinearIndices((array_size(whole(grid))..., 3))[place..., m.component]
+    I = part_index(grid, place)
+    site = all(>(0), I) && owns(grid, m.field, m.component, I) ? LinearIndices((array_size(grid)..., 3))[I..., m.component] : 0
+    return FieldTraceState(m.field, site, whole_site, 0, m.every, device_zeros(ctx.backend, field_number(ctx), m.capacity),
                            record_site!(ctx.backend))
 end
 
@@ -79,21 +82,22 @@ function sample!(s::FieldTraceState, ws)
     ws.n % s.every == 0 || return nothing
     k = ws.n ÷ s.every + 1
     1 ≤ k ≤ length(s.values) || return nothing
-    s.record!(s.values, s.field === :E ? ws.E : ws.H, s.site, s.twin, k; ndrange = 1)
+    s.site == 0 || s.record!(s.values, s.field === :E ? ws.E : ws.H, s.site, s.twin, k; ndrange = 1)
     return nothing
 end
 
 function result(s::FieldTraceState, ws::YeeWorkspace{N}) where {N}
-    u = ws.units
+    u, g = ws.units, whole(ws.grid)
     count = min(ws.n ÷ s.every + 1, length(s.values))
     shift = s.field === :E ? 0.0 : ws.grid.dt / 2
     t = [si(u, (k - 1) * s.every * ws.grid.dt - shift, Time()) for k in 1:count]
     scale = unit_scale(u, s.field === :E ? ElectricField() : MagneticField())
-    index = Tuple(CartesianIndices((array_size(ws.grid)..., 3))[s.site])
-    r = site_position(ws.grid, s.field, index[4], index)
+    index = Tuple(CartesianIndices((array_size(g)..., 3))[s.whole_site])
+    r = site_position(g, s.field, index[4], index)
     position = ntuple(a -> si(u, r[a], Length()), N)
     truncated = ws.n ÷ s.every ≥ length(s.values)
-    return (; t, values = host64(s.values)[1:count] .* scale, position, truncated)
+    values = all_sum(ranks_of(ws.grid), host64(s.values)[1:count])         # zeros except on the owner
+    return (; t, values = values .* scale, position, truncated)
 end
 
 # Nodal DGTD: the node nearest to the position, of the first element that has it. E and H
@@ -110,11 +114,16 @@ function instantiate_monitor(m::FieldTrace, mesh::DGMesh, ctx)
     ctx.place === nothing || return PointTraceState(m, mesh, ctx)
     check_film_gap(mesh, ctx.units, m.position, "the FieldTrace")
     x, y = (internal(ctx.units, v, Length()) for v in m.position)
-    _, i = findmin(@. (mesh.x - x)^2 + (mesh.y - y)^2)
-    n, k = Tuple(i)
-    Np = mesh.npad
-    site = n + Np * (m.component - 1) + 3Np * (k - 1)
-    return FieldTraceState(m.field, site, twin_site(mesh, site), m.every, device_zeros(ctx.backend, field_number(ctx), m.capacity),
+    all_of_it = whole(mesh)
+    _, i = findmin(@. (all_of_it.x - x)^2 + (all_of_it.y - y)^2)
+    return trace_node(m, mesh, Tuple(i)..., m.component, ctx)
+end
+
+"The state of a trace of the component c at node n of element k of the whole mesh."
+function trace_node(m::FieldTrace, mesh, n, k, c, ctx)
+    site(k) = k == 0 ? 0 : n + mesh.npad * (c - 1) + ncomponents(mesh) * mesh.npad * (k - 1)
+    own = site(own_element(mesh, k))
+    return FieldTraceState(m.field, own, site(k), own == 0 ? 0 : twin_site(mesh, own), m.every, device_zeros(ctx.backend, field_number(ctx), m.capacity),
                            record_site!(ctx.backend))
 end
 
@@ -124,20 +133,16 @@ function instantiate_monitor(m::FieldTrace, mesh::DGMesh3D, ctx)
     ctx.place === nothing || return PointTraceState(m, mesh, ctx)
     check_film_gap(mesh, ctx.units, m.position, "the FieldTrace")
     x, y, z = (internal(ctx.units, v, Length()) for v in m.position)
-    _, i = findmin(@. (mesh.x - x)^2 + (mesh.y - y)^2 + (mesh.z - z)^2)
-    n, k = Tuple(i)
-    Np = mesh.npad
-    comp = m.field === :E ? m.component : m.component + 3
-    site = n + Np * (comp - 1) + 6Np * (k - 1)
-    return FieldTraceState(m.field, site, twin_site(mesh, site), m.every, device_zeros(ctx.backend, field_number(ctx), m.capacity),
-                           record_site!(ctx.backend))
+    all_of_it = whole(mesh)
+    _, i = findmin(@. (all_of_it.x - x)^2 + (all_of_it.y - y)^2 + (all_of_it.z - z)^2)
+    return trace_node(m, mesh, Tuple(i)..., m.field === :E ? m.component : m.component + 3, ctx)
 end
 
 function sample!(s::FieldTraceState, ws::DGWorkspace)
     ws.n % s.every == 0 || return nothing
     k = ws.n ÷ s.every + 1
     1 ≤ k ≤ length(s.values) || return nothing
-    s.record!(s.values, ws.q, s.site, s.twin, k; ndrange = 1)
+    s.site == 0 || s.record!(s.values, ws.q, s.site, s.twin, k; ndrange = 1)
     return nothing
 end
 
@@ -150,7 +155,8 @@ At a node of the first mesh it is in the first element that has it, as on a fixe
 struct PointTraceState{A,V,K}
     field::Symbol
     component::Int             # of the field array
-    element::Int
+    element::Int               # 0 on a rank that does not own it
+    whole_element::Int         # its number in the whole mesh
     twin::Int                  # the element in the copy for the imaginary part of complex fields, else 0
     position::Vector{Float64}  # internal units
     every::Int
@@ -173,9 +179,10 @@ function PointTraceState(m::FieldTrace, mesh::AbstractDGMesh{D}, ctx) where {D}
         at = nodes' * φ
     end
     leaf, λ = leaf_at(tree, root, Tuple(at))
-    element, basis = something(findfirst(==(leaf), leaves)), vec(basis_at(mesh.ref, reduce(hcat, λ)))
-    return PointTraceState(m.field, m.field === :E || D == 2 ? m.component : m.component + 3, element,
-                           ncopies(mesh) == 1 ? 0 : element + nelements(mesh) ÷ 2, r, m.every, to_device(backend, T.(basis)),
+    in_whole, basis = something(findfirst(==(leaf), leaves)), vec(basis_at(mesh.ref, reduce(hcat, λ)))
+    element = own_element(mesh, in_whole)
+    return PointTraceState(m.field, m.field === :E || D == 2 ? m.component : m.component + 3, element, in_whole,
+                           ncopies(mesh) == 1 || element == 0 ? 0 : element + nelements(mesh) ÷ 2, r, m.every, to_device(backend, T.(basis)),
                            device_zeros(backend, field_number(ctx), m.capacity), record_point!(backend))
 end
 
@@ -196,16 +203,16 @@ function sample!(s::PointTraceState, ws)
     ws.n % s.every == 0 || return nothing
     k = ws.n ÷ s.every + 1
     1 ≤ k ≤ length(s.values) || return nothing
-    s.record!(s.values, ws.q, s.basis, s.component, s.element, s.twin, k; ndrange = 1)
+    s.element == 0 || s.record!(s.values, ws.q, s.basis, s.component, s.element, s.twin, k; ndrange = 1)
     return nothing
 end
 
 function result(s::PointTraceState, ws)
-    u, m = ws.units, ws.mesh
+    u, m = ws.units, whole(ws.mesh)
     count = min(ws.n ÷ s.every + 1, length(s.values))
     scale = unit_scale(u, s.field === :E ? ElectricField() : MagneticField())
-    return (; t = [si(u, (k - 1) * s.every * m.dt, Time()) for k in 1:count], values = host64(s.values)[1:count] .* scale,
-            position = Tuple(si(u, x, Length()) for x in s.position), s.element, medium = m.media[m.medium[s.element]].name,
+    return (; t = [si(u, (k - 1) * s.every * m.dt, Time()) for k in 1:count], values = all_sum(ranks_of(ws), host64(s.values)[1:count]) .* scale,
+            position = Tuple(si(u, x, Length()) for x in s.position), element = s.whole_element, medium = m.media[m.medium[s.whole_element]].name,
             truncated = ws.n ÷ s.every ≥ length(s.values))
 end
 
@@ -214,13 +221,13 @@ function result(s::FieldTraceState, ws::DGWorkspace)
     count = min(ws.n ÷ s.every + 1, length(s.values))
     t = [si(u, (k - 1) * s.every * ws.mesh.dt, Time()) for k in 1:count]
     scale = unit_scale(u, s.field === :E ? ElectricField() : MagneticField())
-    m = ws.mesh
-    n = mod1(s.site, m.npad)
-    element = cld(s.site, m.npad * ncomponents(m))
+    m = whole(ws.mesh)
+    n = mod1(s.whole_site, m.npad)
+    element = cld(s.whole_site, m.npad * ncomponents(m))
     medium = m.media[m.medium[element]].name
     r = m isa DGMesh ? (m.x[n, element], m.y[n, element]) :
                        (m.x[n, element], m.y[n, element], m.z[n, element])
     position = map(x -> si(u, x, Length()), r)
     truncated = ws.n ÷ s.every ≥ length(s.values)
-    return (; t, values = host64(s.values)[1:count] .* scale, position, element, medium, truncated)
+    return (; t, values = all_sum(ranks_of(ws), host64(s.values)[1:count]) .* scale, position, element, medium, truncated)
 end

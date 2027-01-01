@@ -81,7 +81,7 @@ end
 field_scale(ws) = unit_scale(ws.units, ElectricField()) * unit_scale(ws.units, Time()) * sqrt(spectral_weight(ws.model))
 
 result(s::FieldSpectrumState, ws) =
-    (; wavelength = [si(ws.units, 2π / ω, Length()) for ω in Array(s.spectra.ω)], E = point_spectrum(s) .* field_scale(ws))
+    (; wavelength = [si(ws.units, 2π / ω, Length()) for ω in Array(s.spectra.ω)], E = all_sum(ranks_of(ws), point_spectrum(s)) .* field_scale(ws))
 
 # Yee grid: every component from the sites around the point.
 
@@ -110,7 +110,8 @@ function sites_around(ax::YeeAxis, x, at_half)
     return wrapped(i, 1 - part), wrapped(i + 1, part)
 end
 
-function instantiate_monitor(m::FieldSpectrum, grid::YeeGrid{N}, ctx) where {N}
+function instantiate_monitor(m::FieldSpectrum, part::YeeGrid{N}, ctx) where {N}
+    grid = whole(part)
     linear, n, periodic = LinearIndices((array_size(grid)..., 3)), ncells(grid), periodic_axes(grid)
     list = Tuple{Int,Int,ComplexF64}[]                               # (place, component, weight)
     for c in 1:3
@@ -119,6 +120,11 @@ function instantiate_monitor(m::FieldSpectrum, grid::YeeGrid{N}, ctx) where {N}
             I, w = map(first, corner), prod(map(last, corner))
             iszero(w) || !is_active_E(c, I, n, periodic) || push!(list, (linear[I..., c], c, w))
         end
+    end
+    if part.part !== nothing                                         # the sites that this rank owns
+        kept, sites, _ = relocated(map(x -> x[1], list), grid, part)
+        own = owned_sites(part, :E, sites)
+        list = Tuple{Int,Int,ComplexF64}[(s, list[k][2:3]...) for (k, s) in zip(kept[own], sites[own])]
     end
     ω = [2π / internal(ctx.units, λ, Length()) for λ in m.wavelengths]
     return FieldSpectrumState(SiteSpectra(map(x -> x[1], list), ω, 0, ctx), map(x -> x[2], list), map(x -> x[3], list))
@@ -136,12 +142,12 @@ end
 
 function instantiate_monitor(m::FieldSpectrum, mesh::AbstractDGMesh{D}, ctx) where {D}
     check_film_gap(mesh, ctx.units, m.position, "the FieldSpectrum")
-    found = locate(mesh, [internal(ctx.units, x, Length()) for x in m.position])
+    found = locate(whole(mesh), [internal(ctx.units, x, Length()) for x in m.position])
     found === nothing && throw(ArgumentError("the FieldSpectrum at $(m.position) m is outside the DG mesh"))
-    k, φ = found
+    k, φ = own_element(mesh, found[1]), found[2]                      # 0 on a rank that does not own the element
     ω = [2π / internal(ctx.units, λ, Length()) for λ in m.wavelengths]
     linear = LinearIndices((mesh.npad, D == 2 ? 3 : 6, nelements(mesh)))
-    copies = ncopies(mesh) == 1 ? ((k, complex(1.0)),) : ((k, complex(1.0)), (k + nelements(mesh) ÷ 2, 1.0im))
+    copies = k == 0 ? () : ncopies(mesh) == 1 ? ((k, complex(1.0)),) : ((k, complex(1.0)), (k + nelements(mesh) ÷ 2, 1.0im))
     list = Tuple{Int,Int,ComplexF64}[(linear[i, c, e], c, w * φ[i]) for (e, w) in copies for c in 1:D for i in eachindex(φ)]
     return FieldSpectrumState(SiteSpectra(map(x -> x[1], list), ω, FLUX_SAMPLES, ctx), map(x -> x[2], list), map(x -> x[3], list))
 end

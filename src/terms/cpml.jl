@@ -66,7 +66,7 @@ acts_on(::CPML) = ()
 "The axes that a CPML covers: its own list, or every axis of the scene that is not periodic."
 covered_axes(p::CPML, periodic::NTuple{N,Bool}) where {N} =
     isempty(p.axes) ? [a for a in 1:N if !periodic[a]] : p.axes
-covered_axes(p::CPML, grid::YeeGrid{N}) where {N} = covered_axes(p, ntuple(a -> grid.axes[a].periodic, N))
+covered_axes(p::CPML, grid::YeeGrid{N}) where {N} = covered_axes(p, periodic_axes(whole(grid))[1:N])
 
 "Whether the coordinate x (m) along axis a lies inside a CPML layer of the model on a `grid` or a DG mesh."
 function inside_cpml(model, grid, a, x)
@@ -124,19 +124,20 @@ function layer_index(p::CPML, grid::YeeGrid, raster::Raster, units)
     covered, place = covered_axes(p, grid), CartesianIndices(raster.pure)
     return ntuple(3) do a
         a in covered || return (1.0, 1.0)
-        ax, found = grid.axes[a], falses(length(raster.media), 2)
-        site(c, i) = c == a ? (i ≤ ncells(ax) ? half_node(ax, i) : ax.nodes[end] / 2) : ax.nodes[i]     # padding: not in a layer
+        ax, found, L = grid.axes[a], falses(length(raster.media), 2), axis_length(grid, a)
+        site(c, i) = c == a ? (i ≤ ncells(ax) ? half_node(ax, i) : L / 2) : ax.nodes[i]     # padding: not in a layer
         for c in 1:3, i in 1:nsites(ax)
-            side, ρ = layer_depth(p, site(c, i), ax.nodes[end], units)
+            side, ρ = layer_depth(p, site(c, i), L, units)
             ρ > 0 || continue
             for id in selectdim(selectdim(raster.pure, 4, c), a, i)
                 iszero(id) || (found[id, side] = true)
             end
         end
         for (m, s) in enumerate(raster.mixed_site)
-            side, ρ = layer_depth(p, site(place[s][4], place[s][a]), ax.nodes[end], units)
+            side, ρ = layer_depth(p, site(place[s][4], place[s][a]), L, units)
             ρ > 0 && (found[raster.mixed_id[raster.mixed_first[m]:raster.mixed_first[m + 1]-1], side] .= true)
         end
+        found = any_rank(ranks_of(grid), found)
         return ntuple(side -> layer_index(raster.media[found[:, side]]), 2)
     end
 end
@@ -173,10 +174,10 @@ end
 
 # H sites sit at half nodes along an axis and stretch the derivatives of E there; E sites
 # sit at nodes and stretch the derivatives of H. The walls (nodes 1 and n + 1) never move.
-layer_slices(p::CPML, ax::YeeAxis, ::Val{:H}, units) =
-    [i for i in 1:ncells(ax) if last(layer_depth(p, half_node(ax, i), ax.nodes[end], units)) > 0]
-layer_slices(p::CPML, ax::YeeAxis, ::Val{:E}, units) =
-    [j for j in 2:ncells(ax) if last(layer_depth(p, ax.nodes[j], ax.nodes[end], units)) > 0]
+layer_slices(p::CPML, grid::YeeGrid, a::Int, ::Val{:H}, units) = (ax = grid.axes[a];
+    [i for i in 1:ncells(ax) if last(layer_depth(p, half_node(ax, i), axis_length(grid, a), units)) > 0])
+layer_slices(p::CPML, grid::YeeGrid, a::Int, ::Val{:E}, units) = (ax = grid.axes[a];
+    [j for j in 2:ncells(ax) if last(layer_depth(p, ax.nodes[j], axis_length(grid, a), units)) > 0])
 
 """
     curl_stretching(cpmls, grid, ctx) -> (; H, E)
@@ -195,12 +196,12 @@ function curl_stretching(cpmls, grid::YeeGrid, ctx)
     function stretching(a, kind, position)
         ax = grid.axes[a]
         k = findfirst(p -> a in covered_axes(p, grid), cpmls)
-        slices = k === nothing ? Int[] : layer_slices(cpmls[k], ax, kind, u)
+        slices = k === nothing ? Int[] : layer_slices(cpmls[k], grid, a, kind, u)
         slot = zeros(Int32, nsites(ax))
         coeff = zeros(Float64, 3, length(slices))
         for (w, i) in enumerate(slices)
             slot[i] = w
-            coeff[:, w] .= cpml_profile(cpmls[k], position(ax, i), ax.nodes[end], index[k][a], dt, u)
+            coeff[:, w] .= cpml_profile(cpmls[k], position(ax, i), axis_length(grid, a), index[k][a], dt, u)
         end
         layout = ntuple(b -> b == a ? length(slices) : sizes[b], 3)
         return (slot = to_device(backend, slot), coeff = to_device(backend, T.(coeff)),
@@ -217,8 +218,8 @@ struct CPMLState
 end
 
 function instantiate_term(p::CPML, grid::YeeGrid, ctx)
-    layers = [(axis = a, h_index = layer_slices(p, grid.axes[a], Val(:H), ctx.units),
-               e_index = layer_slices(p, grid.axes[a], Val(:E), ctx.units)) for a in covered_axes(p, grid)]
+    layers = [(axis = a, h_index = layer_slices(p, grid, a, Val(:H), ctx.units),
+               e_index = layer_slices(p, grid, a, Val(:E), ctx.units)) for a in covered_axes(p, grid)]
     return CPMLState(layers, ncells(grid))
 end
 
@@ -247,6 +248,7 @@ function free_nodes(s::CPMLState)
 end
 
 function box_hint(s::CPMLState, grid, units)
+    ranks_of(grid) === nothing || return "; keep the box clear of the absorbing layers"
     ranges = String["$(AXIS_NAMES[a]) from $(format_length(grid.axes[a].nodes_si[f])) to $(format_length(grid.axes[a].nodes_si[l]))"
               for (a, f, l) in free_nodes(s)]
     return string("; keep the box within ", join(ranges, ", "))
@@ -366,8 +368,8 @@ struct CPMLDGState{L,I,V,K,F}
     update!::K
 end
 
-function instantiate_term(p::CPML, m::DGMesh, ctx)
-    T, backend, u = field_type(ctx.precision), ctx.backend, ctx.units
+function instantiate_term(p::CPML, part::DGMesh, ctx)
+    T, backend, u, m = field_type(ctx.precision), ctx.backend, ctx.units, whole(part)
     L = [internal(u, ctx.model.scene.size[a], Length()) for a in 1:2]
     axes_, index = covered_axes(p, m), layer_index(p, m, L, u)
     σ(a, v) = a in axes_ ? pml_sigma(p, v, L[a], index[a], u) : 0.0
@@ -383,10 +385,12 @@ function instantiate_term(p::CPML, m::DGMesh, ctx)
     end
     check_layer_resolution(p, m, (m.x, m.y), axes_, L, u)
     shift = cartesian_shift(p, u, T, length(axes_) > 1)
+    profile = reshape(profile, nnodes(m), 2, :)[:, :, own_places(part, elements)]
+    elements = own_elements(part, elements)
     Kp = length(elements)
     σ = zeros(m.npad, 2, Kp)
-    σ[1:nnodes(m), :, :] .= reshape(profile, nnodes(m), 2, Kp)
-    slot = zeros(Int32, nelements(m))
+    σ[1:nnodes(m), :, :] .= profile
+    slot = zeros(Int32, nelements(part))
     slot[elements] = eachindex(elements)
     naux = p.alpha > 0 && length(axes_) > 1 ? 4 : 3
     kernel = isnothing(shift) ? dg_pml!(backend) : dg_cfs!(backend)
@@ -514,8 +518,8 @@ dg_active_elements(s::CPMLDG3DState, K::Int) = s.elements_host
 supports_starts_stage(::CPMLDG3DState) = true
 set_starts_stage!(s::CPMLDG3DState, flag::Bool) = (s.starts_stage[] = flag; nothing)
 
-function instantiate_term(p::CPML, m::DGMesh3D, ctx)
-    T, backend, u = field_type(ctx.precision), ctx.backend, ctx.units
+function instantiate_term(p::CPML, part::DGMesh3D, ctx)
+    T, backend, u, m = field_type(ctx.precision), ctx.backend, ctx.units, whole(part)
     L = (internal(u, ctx.model.scene.size[1], Length()),
          internal(u, ctx.model.scene.size[2], Length()),
          internal(u, ctx.model.scene.size[3], Length()))
@@ -544,15 +548,16 @@ function instantiate_term(p::CPML, m::DGMesh3D, ctx)
     coords = (m.x, m.y, m.z)
     check_layer_resolution(p, m, coords, axes_, L, u) || check_layer_strength(p, m, coords, axes_, L, index, u)
     shift = cartesian_shift(p, u, T, length(axes_) > 1)
+    raw = reshape(profile, 3, Np, :)[:, :, own_places(part, elements)]
+    elements = Int32.(own_elements(part, elements))
     Kp = length(elements)
     σ = zeros(m.npad, Kp, 3)
     if Kp > 0
-        raw = reshape(profile, 3, Np, Kp)
         for a in 1:3, e in 1:Kp, n in 1:Np
             σ[n, e, a] = raw[a, n, e]
         end
     end
-    slot = zeros(Int32, nelements(m))
+    slot = zeros(Int32, nelements(part))
     for (e, k) in enumerate(elements)
         slot[k] = Int32(e)
     end

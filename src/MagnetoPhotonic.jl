@@ -35,6 +35,7 @@ export HybridFDTD_DGTD
 export SheetFilmGSTC, VolumetricFilm, RungeKutta, ADER_LTS, RefinementPolicy
 export discretize, step!, solve!, results, fields, set_initial_field!, design_gradient, moved_mesh
 export save_checkpoint, load_checkpoint!, load_checkpoint, resume_from, checkpoint_info
+export mpi_ranks
 export roofline_report, RooflineReport, step_work, stream_bandwidth
 
 # The protocol for writing new terms and monitors.
@@ -66,7 +67,10 @@ include("terms/protocol.jl")
 include("monitors/protocol.jl")
 include("model.jl")
 include("ports/guided_modes.jl")
+include("parallel/ranks.jl")
 include("fdtd/grid.jl")
+include("parallel/grid_part.jl")
+include("parallel/halo.jl")
 include("fdtd/balance_box.jl")
 include("fdtd/raster.jl")
 include("fdtd/whole_cells.jl")
@@ -77,6 +81,7 @@ include("fdtd/ports.jl")
 include("dgtd/reference_triangle.jl")
 include("dgtd/reference_tetrahedron.jl")
 include("dgtd/meshing.jl")
+include("parallel/mesh_part.jl")
 include("dgtd/validation.jl")
 include("dgtd/periodic.jl")
 include("dgtd/film_mesh.jl")
@@ -124,11 +129,13 @@ include("monitors/magnet_snapshot.jl")
 include("monitors/energy_ledger.jl")
 include("monitors/energy_ledger_dg.jl")
 include("dgtd/bloch.jl")
+include("parallel/mesh_halo.jl")
 include("dgtd/stable_step.jl")
 include("dgtd/local_steps.jl")
 include("dgtd/carry_over.jl")
 include("dgtd/refinement.jl")
 include("dgtd/moved_mesh.jl")
+include("parallel/support.jl")
 include("fdtd/discretize.jl")
 include("core/run_state.jl")
 include("design/spectral_currents.jl")
@@ -149,6 +156,7 @@ include("design/source_slopes.jl")
 include("design/mesh_light_back.jl")
 include("design/switching_gradient.jl")
 include("core/checkpoint_io.jl")
+include("parallel/restart.jl")
 include("preflight.jl")
 include("core/roofline.jl")
 

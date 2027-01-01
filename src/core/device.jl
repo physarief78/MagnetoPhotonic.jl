@@ -79,6 +79,25 @@ function time_device(backend, f::F) where {F}
     return (time_ns() - t0) * 1e-9
 end
 
+"A copy of A in the memory of the host, from which a device can read quickly."
+host_buffer(backend, A) = Array(A)
+
+"""
+    side_lane(backend, host_sent, sent, got, host_got) -> lane
+
+A second queue of a card, on which copies run beside the kernels, or nothing for a backend without one. The functions for it:
+
+- `send_beside!(lane)`: once all work so far is done, copy `sent` to `host_sent`; later kernels do not wait for that;
+- `wait_beside(lane)`: the host waits for this copy;
+- `bring_beside!(lane)`: copy `host_got` to `got`; the kernels launched from now on wait for that.
+
+Where the two arrays of a pair are the same one there is nothing to copy.
+"""
+side_lane(backend, host_sent, sent, got, host_got) = nothing
+send_beside!(::Nothing) = nothing
+wait_beside(::Nothing) = nothing
+bring_beside!(::Nothing) = nothing
+
 "Zero-initialized array of type `T` on `backend`."
 device_zeros(backend, ::Type{T}, dims...) where {T} = KernelAbstractions.zeros(backend, T, dims...)
 

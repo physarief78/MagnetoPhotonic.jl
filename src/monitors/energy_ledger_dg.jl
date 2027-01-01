@@ -16,7 +16,7 @@
 # The ledger evaluates the powers after every step and integrates them over time to fourth
 # order, the order of the Runge–Kutta methods.
 
-"The elements whose energy an [`EnergyLedger`](@ref) balances on a DG mesh."
+"The elements whose energy an [`EnergyLedger`](@ref) balances on a DG mesh: which of all held here are `inside`, and a list of those that this rank owns."
 struct ElementRegion
     inside::Vector{Bool}
     elements::Vector{Int}
@@ -25,8 +25,8 @@ end
 function ElementRegion(m::EnergyLedger, mesh::AbstractDGMesh, units)
     (; box, sphere) = m
     inside = box !== nothing ? inside_box(mesh, units, box) :
-             sphere !== nothing ? inside_sphere(mesh, units, sphere) : fill(true, nelements(mesh))
-    return ElementRegion(inside, findall(inside))
+             sphere !== nothing ? inside_sphere(mesh, units, sphere) : fill(true, held_elements(mesh))
+    return ElementRegion(inside, findall(view(inside, 1:nelements(mesh))))
 end
 
 "How to integrate a power over one step from its last four samples, newest first: their weights and places in a ring."
@@ -507,12 +507,13 @@ end
 function energy_meter(s::ModeSourceDGState, region, m::AbstractDGMesh{D}, ctx) where {D}
     T, Tacc, backend = field_type(ctx.precision), accum_type(ctx.precision), ctx.backend
     (; inner, order, mass, film) = s.section
-    chosen = [j for (j, (k, f)) in enumerate(inner) if region.inside[k] && region.inside[neighbour(m, k, f)]]
+    here = [(own_element(m, k), f) for (k, f) in inner]
+    chosen = [j for (j, (k, f)) in enumerate(here) if k > 0 && region.inside[k] && region.inside[neighbour(m, k, f)]]
     masses = zeros(size(mass[1])..., length(chosen))
     for (i, j) in enumerate(chosen)
         masses[:, :, i] = mass[j][order[:, j], order[:, j]]
     end
-    faces = PulseMeter(nothing, FaceSet(m, inner[chosen], T, backend; geometry = flat_face), incident_view(s), incident_views(ctx), masses,
+    faces = PulseMeter(nothing, FaceSet(m, here[chosen], T, backend; geometry = flat_face), incident_view(s), incident_views(ctx), masses,
                        (Val(D), Val(nface_nodes(m.ref))), T, Tacc, backend)
     film === nothing && return ModeMeter(faces, nothing)
     f = m.film
@@ -573,8 +574,10 @@ struct DipoleMeter{S,P,K}
     power!::K
 end
 
+# Of several ranks only the one with the dipole counts its power.
 energy_meter(s::PointDipoleDGState, region, m, ctx) =
-    DipoleMeter(s, region.inside[s.element], PowerIntegral(ncopies(m), accum_type(ctx.precision), ctx.backend), dg_dipole_power!(ctx.backend))
+    DipoleMeter(s, s.element > 0 && region.inside[s.element], PowerIntegral(s.element > 0 ? ncopies(m) : 0, accum_type(ctx.precision), ctx.backend),
+                dg_dipole_power!(ctx.backend))
 
 @kernel function dg_dipole_power!(injected, @Const(q), @Const(basis), elements, c, J, rule)
     i = @index(Global)
@@ -608,7 +611,8 @@ box_hint(::Union{CPMLDGState,CPMLDG3DState,SphericalPMLDGState}, ::AbstractDGMes
 
 # Store the ledger once by reference. With a large tuple of meters, passing
 # an inline ledger from the monitor tuple to sample! can box it on every step.
-mutable struct EnergyLedgerDGState{M<:Tuple}
+mutable struct EnergyLedgerDGState{R,M<:Tuple}
+    const ranks::R                   # that share the mesh, or nothing
     const every::Int
     const reporting::Vector{Int}
     const meters::M                  # one for each term in `reporting`
@@ -620,10 +624,10 @@ end
 
 function instantiate_monitor(m::EnergyLedger, mesh::AbstractDGMesh, ctx)
     region = ElementRegion(m, mesh, ctx.units)
-    isempty(region.elements) && throw(ArgumentError("the EnergyLedger finds no element in $(describe_region(m))"))
+    any_rank(ranks_of(mesh), !isempty(region.elements)) || throw(ArgumentError("the EnergyLedger finds no element in $(describe_region(m))"))
     reporting = reporting_terms(m, region, mesh, ctx)
     meters = Tuple(energy_meter(ctx.states[i], region, mesh, ctx) for i in reporting)
-    return EnergyLedgerDGState(m.every, reporting, meters, Float64[], Vector{Float64}[], Vector{Float64}[], Float64[])
+    return EnergyLedgerDGState(ranks_of(mesh), m.every, reporting, meters, Float64[], Vector{Float64}[], Vector{Float64}[], Float64[])
 end
 
 surface_outflow(m) = 0.0
@@ -635,9 +639,9 @@ function sample!(s::EnergyLedgerDGState, ws)
     ws.n % s.every == 0 || return nothing
     energies = map(m -> energetics(m, ws), s.meters)
     push!(s.t, ws.t)
-    push!(s.stored, Float64[e.stored for e in energies])
-    push!(s.dissipated, Float64[e.dissipated for e in energies])
-    push!(s.outflow, sum(surface_outflow, s.meters))
+    push!(s.stored, all_sum(s.ranks, Float64[e.stored for e in energies]))
+    push!(s.dissipated, all_sum(s.ranks, Float64[e.dissipated for e in energies]))
+    push!(s.outflow, all_sum(s.ranks, sum(surface_outflow, s.meters)))
     return nothing
 end
 

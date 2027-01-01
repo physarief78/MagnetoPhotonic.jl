@@ -95,6 +95,12 @@ const PARTS = (
     checkpoint = (
         "checkpoint.jl",        # checks 7.2-A to 7.2-F: persistent HDF5 checkpointing and restart
     ),
+    ranks_dg = (
+        "ranks_dg.jl",          # checks 7.4-E to 7.4-G: DG meshes shared by several ranks
+    ),
+    ranks = (
+        "ranks.jl",             # checks 7.4-A to 7.4-D: Yee grids shared by several ranks
+    ),
     roofline = (
         "roofline.jl",          # checks 7.3-A to 7.3-F: Roofline telemetry and performance engineering
     ),
@@ -119,7 +125,7 @@ without_tests(ex) = Meta.isexpr(ex, :macrocall) && ex.args[1] === Symbol("@tests
                 println("Finished $file (process peak RSS $(cld(Sys.maxrss(), 2^20)) MiB)")
                 flush(stdout)
             end
-        elseif part !== :checkpoint  # Other suites need no HDF5 or checkpoint test helpers.
+        elseif !(part in (:checkpoint, :ranks, :ranks_dg))  # Other suites need no HDF5 or checkpoint test helpers.
             include(without_tests, file)
         end
     end

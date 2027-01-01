@@ -146,8 +146,10 @@ end
 "Discretize a 2D or 3D MaxwellModel onto a two-way HybridFDTD_DGTD workspace."
 function discretize(model::MaxwellModel{<:Scene{N}}, settings::HybridFDTD_DGTD{<:YeeFDTD,<:NodalDGTD,N};
                     backend = CPU(), precision::PrecisionPolicy = Float64Precision(),
-                    units::OpticalUnits = OpticalUnits(), verbose::Bool = true) where {N}
+                    units::OpticalUnits = OpticalUnits(), verbose::Bool = true, ranks = nothing, split = nothing) where {N}
     refuse_design_region(model.scene)
+    refuse_ranks(ranks, settings)
+    split === nothing || throw(ArgumentError("split needs ranks and a YeeFDTD grid"))
     check_hybrid_2d_polarization(model)
     free = free_memory(backend)
 

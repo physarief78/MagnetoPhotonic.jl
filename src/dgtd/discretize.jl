@@ -50,7 +50,8 @@ end
 
 """
 A workspace for a model on its mesh. With a [`RefinementPolicy`](@ref) `refinement` is its [`Refinement`](@ref) and `place` has the `tree`, the `first_mesh`
-and the `leaves` that are the elements of `mesh`. `transposed` layers are for the second run of [`design_gradient`](@ref).
+and the `leaves` that are the elements of `mesh`. `transposed` layers are for the second run of [`design_gradient`](@ref). On several ranks `mesh` is the
+part of this one.
 """
 function _build_dg_workspace(model, mesh, settings, backend, precision, units, verbose, free; report = true, levels = nothing,
                              refinement = nothing, place = nothing, transposed = false)
@@ -85,8 +86,9 @@ function _build_dg_workspace(model, mesh, settings, backend, precision, units, v
     T = field_type(precision)
     K = nelements(mesh)
     field(columns = K + nghosts(mesh)) = device_zeros(backend, T, mesh.npad, ncomponents(mesh), columns)
+    started = falses(K)                                    # the elements in which another term runs before the Maxwell term
     pingpong = mesh isa DGMesh3D && layout isa NodeKernels && levels === nothing
-    places = levels === nothing ? (; fields = K + nghosts(mesh), integrals = K) : neighbour_columns(mesh, levels.level)
+    places = levels === nothing ? (; fields = K + nghosts(mesh), integrals = K) : neighbour_columns(mesh, levels_here(mesh, levels.level))
     q, res = field(places.fields), field(places.integrals)
     steps = levels === nothing ? nothing :
             LocalSteps(levels, mesh, states, layout, backend, T, places, any(samples_fields, monitors) || !isempty(ends) ? field() : similar(q, 0, 0, 0);
@@ -114,6 +116,7 @@ function _build_dg_workspace(model, mesh, settings, backend, precision, units, v
             end
             states[1].fused_local[] = true
             copyto!(states[1].has_local, mask_host)
+            started .= mask_host .!= 0
             foreach(s -> s.fused[] = true, films)          # a film adds its share to `res` and `q_next`
             schedule = Tuple(vcat(non_maxwell, Any[states[1]], films))
             local_elems_host = Int32[]
@@ -132,13 +135,15 @@ function _build_dg_workspace(model, mesh, settings, backend, precision, units, v
         local_elements = Int32[]
         update! = rk_update!(backend)
     end
+    ghosts = mesh_halo(mesh, levels === nothing ? nothing : levels.level, places, T, backend)
+    levels === nothing && layout isa NodeKernels && (ghosts = with_side_work(ghosts, states[1], mesh, started, backend))
     ws = DGWorkspace(model, mesh, units, precision, backend, layout, q, q_next, res, local_elements,
                      Tuple(states), [term_name(t) for t in ordered], schedule, ends, locals, monitors,
-                     coupling, update!, ghost_fill(mesh, T, backend), steps, refinement, 0, 0.0)
+                     coupling, update!, ghosts, steps, refinement, 0, 0.0)
     if report
         prepare_refinement!(refinement, ws, free)
         foreach(s -> check_time_step(s, ws), ws.states)
-        verbose && preflight(stdout, ws, settings, free)
+        verbose && preflight(is_first(ranks_of(ws)) ? stdout : devnull, ws, settings, free)
         warn_memory(ws, free)
     end
     return ws
@@ -146,30 +151,51 @@ end
 
 """
     discretize(model, settings::NodalDGTD; backend = CPU(), precision = Float64Precision(),
-               units = OpticalUnits(), verbose = true) -> workspace
+               units = OpticalUnits(), verbose = true, ranks = nothing) -> workspace
 
 Put a 2D `model` on a [`TriangleMesh`](@ref) or a 3D `model` on a [`TetrahedronMesh`](@ref):
 curve sphere interfaces, check conformity and media, validate and instantiate every term
 and monitor on `backend`, and print a preflight summary. In 3D the time step of [`RungeKutta`](@ref) is measured
 on the assembled operator ([`stable_time_step`](@ref)), which takes a few seconds to a minute.
+
+With `ranks = mpi_ranks()` several processes share the run ([`mpi_ranks`](@ref)). Every one of them calls the same functions in the same order. A Hilbert
+curve through the elements is cut into pieces with about the same work, one for each rank, and a rank keeps the fields of its own elements only. All of them
+know the whole mesh. `results` gives every rank the results of the whole run, and `fields` the fields in its own elements.
 """
-function discretize(model::MaxwellModel{<:Scene{2}}, settings::NodalDGTD{TriangleMesh}; backend = CPU(),
-                    precision::PrecisionPolicy = Float64Precision(), units::OpticalUnits = OpticalUnits(),
-                    verbose::Bool = true)
+discretize(model::MaxwellModel{<:Scene{2}}, settings::NodalDGTD{TriangleMesh}; kwargs...) = dg_discretize(model, settings; kwargs...)
+discretize(model::MaxwellModel{<:Scene{3}}, settings::NodalDGTD{TetrahedronMesh}; kwargs...) = dg_discretize(model, settings; kwargs...)
+
+function dg_discretize(model, settings; backend = CPU(), precision::PrecisionPolicy = Float64Precision(), units::OpticalUnits = OpticalUnits(),
+                       verbose::Bool = true, ranks::Union{Nothing,Ranks} = nothing, split = nothing)
+    split === nothing || throw(ArgumentError("split cuts a Yee grid into parts; NodalDGTD finds the parts of its mesh by itself"))
+    return with_one_voice(() -> dg_workspace(model, settings, backend, precision, units, verbose, ranks), ranks)
+end
+
+"Check that several ranks can share a run on this mesh."
+function check_mesh_ranks(::Ranks, model, mesh)
+    check_ranks(model)
+    mesh.film === nothing || throw(ArgumentError("SheetFilmGSTC does not run on several ranks yet: use VolumetricFilm"))
+    return nothing
+end
+check_mesh_ranks(::Nothing, model, mesh) = nothing
+
+function dg_workspace(model::MaxwellModel{<:Scene{2}}, settings::NodalDGTD{TriangleMesh}, backend, precision, units, verbose, ranks)
     refuse_design_region(model.scene)
     free = free_memory(backend)
     periodic = periodic_axes(model, Val(2))
     settings = resolve_films(settings, model.scene, periodic)
-    settings.refinement === nothing || return adaptive_workspace(model, settings, units, backend, precision, verbose, free, periodic)
+    settings.refinement === nothing || return adaptive_workspace(model, settings, units, backend, precision, verbose, free, periodic, ranks)
     mesh = dg_mesh(model.scene, settings, units; periodic)
     set_outer_boundary!(mesh, model, settings, units)
     mesh = bloch_mesh(mesh, model, units)
+    check_mesh_ranks(ranks, model, mesh)
     check_dg_model(model, mesh)
     levels = plan_steps(settings.stepper, model, mesh, units, settings.courant)
-    levels === nothing || return _build_dg_workspace(model, with_levels(mesh, levels), settings, backend, precision, units, verbose, free; levels)
+    levels === nothing || return _build_dg_workspace(model, rank_mesh(with_levels(mesh, levels), model, units, ranks; levels), settings, backend, precision,
+                                                     units, verbose, free; levels)
     limit = maxwell_step_limit(mesh)
     limits = dg_step_limits(model, mesh, units, limit, settings.courant, rk_method(mesh, precision))
-    mesh = with_time_step(mesh, limit, limits.dt)
+    mesh = rank_mesh(with_time_step(mesh, limit, limits.dt), model, units, ranks)
     return _build_dg_workspace(model, mesh, settings, backend, precision, units, verbose, free)
 end
 
@@ -244,26 +270,27 @@ function pml_sigma_peak(model, m::AbstractDGMesh, units::OpticalUnits)
     return smax
 end
 
-function discretize(model::MaxwellModel{<:Scene{3}}, settings::NodalDGTD{TetrahedronMesh}; backend = CPU(),
-                    precision::PrecisionPolicy = Float64Precision(), units::OpticalUnits = OpticalUnits(),
-                    verbose::Bool = true)
+function dg_workspace(model::MaxwellModel{<:Scene{3}}, settings::NodalDGTD{TetrahedronMesh}, backend, precision, units, verbose, ranks)
     refuse_design_region(model.scene)
     free = free_memory(backend)
     periodic = periodic_axes(model, Val(3))
     settings = resolve_films(settings, model.scene, periodic)
-    settings.refinement === nothing || return adaptive_workspace(model, settings, units, backend, precision, verbose, free, periodic)
+    settings.refinement === nothing || return adaptive_workspace(model, settings, units, backend, precision, verbose, free, periodic, ranks)
     mesh = dg_mesh(model.scene, settings, units; pad = dg_layout(backend) isa ElementKernels, periodic)
     set_outer_boundary!(mesh, model, settings, units)
     mesh = bloch_mesh(mesh, model, units)
+    check_mesh_ranks(ranks, model, mesh)
     check_dg_model(model, mesh)
     levels = plan_steps(settings.stepper, model, mesh, units, settings.courant)
-    levels === nothing || return _build_dg_workspace(model, with_levels(mesh, levels), settings, backend, precision, units, verbose, free; levels)
+    levels === nothing || return _build_dg_workspace(model, rank_mesh(with_levels(mesh, levels), model, units, ranks; levels), settings, backend, precision,
+                                                     units, verbose, free; levels)
+    mesh = rank_mesh(mesh, model, units, ranks)
     ws = _build_dg_workspace(model, mesh, settings, backend, precision, units, verbose, free; report = false)
     limit = stable_time_step(ws)
-    limits = dg_step_limits(model, mesh, units, limit, settings.courant, rk_method(ws))
+    limits = dg_step_limits(model, whole(mesh), units, limit, settings.courant, rk_method(ws))
     ws = with_mesh(ws, with_time_step(mesh, limit, limits.dt))
     foreach(s -> check_time_step(s, ws), ws.states)
-    verbose && preflight(stdout, ws, settings, free)
+    verbose && preflight(is_first(ranks) ? stdout : devnull, ws, settings, free)
     warn_memory(ws, free)
     return ws
 end
@@ -290,12 +317,12 @@ supports_dg(::NearToFarMonitor) = true
 supports_dg(::EnergyLedger) = true
 supports_dg(::SParameterMonitor) = true
 
-function discretize(model::MaxwellModel{<:Scene{N}}, settings::NodalDGTD{GmshMesher}; kwargs...) where {N}
+function discretize(model::MaxwellModel{<:Scene{N}}, settings::NodalDGTD{GmshMesher}; ranks = nothing, kwargs...) where {N}
     # The mesher puts a vertex at the point of a FieldTrace. A mesh that changes takes the trace there without one, and vertices close to a
     # surface would make its first elements small.
     seen = settings.refinement === nothing ? model : MaxwellModel(model.scene; model.terms, model.sources, model.boundaries, monitors = without_traces(model.monitors))
-    mesh = generate_mesh(seen, settings.mesh; degree = settings.degree, film = settings.film)
-    return discretize(model, with_mesh(settings, mesh); kwargs...)
+    mesh = from_first(() -> generate_mesh(seen, settings.mesh; degree = settings.degree, film = settings.film), ranks)
+    return discretize(model, with_mesh(settings, mesh); ranks, kwargs...)
 end
 without_traces(monitors::Tuple) = filter(m -> !(m isa FieldTrace), monitors)
 without_traces(monitors::NamedTuple) = (; (name => m for (name, m) in pairs(monitors) if !(m isa FieldTrace))...)

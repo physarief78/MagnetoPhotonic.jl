@@ -212,11 +212,11 @@ function result(s::NearToFarState, ws, offset = ())
         surface.r[a, :] .+= offset[a]
     end
     if monitor.directions !== nothing
-        E = reshape(far_amplitudes(waves.far, currents, ω, index), 3, size(monitor.directions)..., length(ω))
+        E = reshape(all_sum(ranks_of(ws), far_amplitudes(waves.far, currents, ω, index)), 3, size(monitor.directions)..., length(ω))
         return (; wavelength, monitor.directions, E, intensity = far_intensity(s, model, u, E), flux)
     end
     sides = map(waves) do side
-        directions, E = [w.d[c] for c in 1:3, w in side], far_amplitudes(side, currents, ω, index)
+        directions, E = [w.d[c] for c in 1:3, w in side], all_sum(ranks_of(ws), far_amplitudes(side, currents, ω, index))
         (; directions, E, flux = order_flux(s, model, u, directions, E))
     end
     orders = diffraction_orders(monitor, map(l -> internal(u, l, Length()), model.scene.size), bloch_vector(model, u), index * maximum(ω))
@@ -240,7 +240,8 @@ end
 # Yee grid: with the normal ±â and the cyclic axes (a, b, c), E_b and the mean H_c of the two sides sit
 # at the same places of a plane, and E_c and H_b at others.
 
-function surface_media(m::FluxSpectrum, grid::YeeGrid{N}, ctx) where {N}
+function surface_media(m::FluxSpectrum, part::YeeGrid{N}, ctx) where {N}
+    grid = whole(part)
     scene, media = with_images(ctx.model.scene, periodic_axes(grid)[1:N]), Medium[]
     for (_, _, _, lo, hi) in flux_planes(m, grid)
         x(a, i) = (ax = grid.axes[a]; ax.nodes_si[clamp(i, 1, length(ax.nodes_si))])
@@ -250,7 +251,7 @@ function surface_media(m::FluxSpectrum, grid::YeeGrid{N}, ctx) where {N}
 end
 
 function surface_currents(s::FluxSpectrumState, ws, w)
-    points = sum(p -> 2length(p.weight_bc), s.planes)
+    points = sum(p -> 2length(p.weight_bc), s.planes; init = 0)
     out = SurfaceCurrents(zeros(3, points), zeros(ComplexF64, 3, points), zeros(ComplexF64, 3, points))
     j = 0
     for p in s.planes
@@ -269,7 +270,8 @@ end
 # =======================================================================================
 # Nodal DGTD: the fields of the upwind flux on straight faces of elements, at the points of the face rule.
 
-function surface_media(m::FluxSpectrum, mesh::AbstractDGMesh, ctx)
+function surface_media(m::FluxSpectrum, part::AbstractDGMesh, ctx)
+    mesh = whole(part)
     isempty(flux_edges(m, mesh, ctx)) || throw(ArgumentError("the surface of the NearToFarMonitor crosses a film; move it off"))
     elements = Int[]
     for (k, f) in flux_faces(m, mesh, ctx)

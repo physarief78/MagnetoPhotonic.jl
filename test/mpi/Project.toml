@@ -1,0 +1,13 @@
+[deps]
+HDF5 = "f67ccb44-e63f-5c2f-98bd-6dc0ccc4ba2f"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+MPI = "da04e1cc-30fd-572f-bb4f-1f8673147195"
+MagnetoPhotonic = "2f962f6e-6fd8-4fd2-a1e1-6c5d1a65d8a2"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[sources]
+MagnetoPhotonic = {path = "../.."}
+
+[compat]
+HDF5 = "0.17"
+MPI = "0.20"

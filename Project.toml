@@ -16,12 +16,14 @@ StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
 Gmsh = "705231aa-382f-11e9-3f0c-b7cb4346fdeb"
 CUDA = "052768ef-5323-5732-b1bb-66c8b64840ba"
 HDF5 = "f67ccb44-e63f-5c2f-98bd-6dc0ccc4ba2f"
+MPI = "da04e1cc-30fd-572f-bb4f-1f8673147195"
 Unitful = "1986cc42-f94f-5a68-af5c-568840ba703d"
 
 [extensions]
 MagnetoPhotonicGmshExt = "Gmsh"
 MagnetoPhotonicCUDAExt = "CUDA"
 MagnetoPhotonicHDF5Ext = "HDF5"
+MagnetoPhotonicMPIExt = "MPI"
 MagnetoPhotonicUnitfulExt = "Unitful"
 
 [compat]
@@ -34,6 +36,7 @@ HDF5 = "0.17"
 JET = "0.13"
 KernelAbstractions = "0.9, 0.10"
 LinearAlgebra = "1"
+MPI = "0.20"
 Printf = "1"
 SparseArrays = "1"
 StaticArrays = "1"

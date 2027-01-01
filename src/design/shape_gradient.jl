@@ -220,7 +220,8 @@ The `FourTemperatureLLB` products use trapezoidal time integration. Check conver
 Both parameter perturbations must preserve the DG time step. A pulse can set this step on a coarse 3D mesh.
 """
 function design_gradient(f, model, θ, settings::NodalDGTD; tstop, steps = nothing, backend = CPU(), precision::PrecisionPolicy = Float64Precision(),
-                         units::OpticalUnits = OpticalUnits(), tolerance = 1e-6, verbose::Bool = false)
+                         units::OpticalUnits = OpticalUnits(), tolerance = 1e-6, verbose::Bool = false, ranks = nothing)
+    ranks === nothing || throw(ArgumentError("design_gradient does not run on several ranks yet"))
     options = (; backend, precision, units, verbose)
     any(changes_magnet, design_models(model, θ)(parameters(θ))) && return switching_gradient(f, model, θ, settings; tstop, steps, options)
     steps === nothing || throw(ArgumentError("the `steps` of design_gradient belong to the numbers of the light and of a magnet that it changes. For shapes it finds them itself"))

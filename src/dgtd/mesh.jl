@@ -262,7 +262,8 @@ of factors; curved ones carry their factors at the quadrature points of the
 - `film`: the film elements ([`FilmMesh`](@ref)) of a model with [`SheetFilmGSTC`](@ref), or
   nothing. The film acts on the faces they join, where `exterior` holds the nodes themselves;
 - `bloch`: with a [`BlochPeriodic`](@ref) the mesh holds two copies of the scene, one after the
-  other, for the real and the imaginary part of the fields, and this [`BlochHalo`](@ref); else nothing.
+  other, for the real and the imaginary part of the fields, and this [`BlochHalo`](@ref); else nothing;
+- `part`: on several ranks, which part of the whole mesh this is ([`MeshPart`](@ref)). Ghost elements then stand behind the own ones.
 """
 struct DGMesh <: AbstractDGMesh{2}
     ref::ReferenceTriangle
@@ -294,13 +295,17 @@ struct DGMesh <: AbstractDGMesh{2}
     periodic::NTuple{2,Bool}
     film::Union{Nothing,FilmMesh}
     bloch::Union{Nothing,BlochHalo}
+    part::Union{Nothing,MeshPart}
 end
 
 "The same mesh, or state of a term, with other values of the named fields."
 remade(m::M; changes...) where {M} = M((get(changes, f, getfield(m, f)) for f in fieldnames(M))...)
 
 "The same mesh with the measured limit `dt_limit` and the time step `dt` set."
-with_time_step(m::AbstractDGMesh, dt_limit, dt) = remade(m; dt_limit = Float64(dt_limit), dt = Float64(dt))
+with_time_step(m::AbstractDGMesh, dt_limit, dt) =
+    remade(m; dt_limit = Float64(dt_limit), dt = Float64(dt), part = with_time_step(m.part, dt_limit, dt))
+with_time_step(::Nothing, dt_limit, dt) = nothing
+with_time_step(p::MeshPart, dt_limit, dt) = remade(p; whole = with_time_step(p.whole, dt_limit, dt))
 with_film(m::AbstractDGMesh, film) = remade(m; film)
 
 """
@@ -311,7 +316,6 @@ degree 1), so that loops over the nodes of an element fill whole SIMD vectors.
 """
 padded_nodes(Np) = Np ≤ 4 ? 4 : 8cld(Np, 8)
 
-nelements(m::DGMesh) = size(m.x, 2)
 nnodes(m::DGMesh) = size(m.x, 1)
 ncomponents(::DGMesh) = 3
 
@@ -497,7 +501,7 @@ function dg_mesh(scene::Scene{2}, settings::NodalDGTD, units::OpticalUnits; peri
     ε_min = minimum(m.eps_inf for m in media)
     limit = 2 / 3 * (lobatto[2] - lobatto[1]) * minimum(factors.size) * sqrt(min(1.0, ε_min))
     m = DGMesh(ref, mesh, npad, x, y, medium, media, exterior, factors..., mean_positions(ref, (x, y)),
-               limit, settings.courant * limit, periodic, nothing, nothing)
+               limit, settings.courant * limit, periodic, nothing, nothing, nothing)
     isempty(sheets) && return m
     return with_film(m, film_mesh!(m, scene, layers, sheets, owners, units))
 end

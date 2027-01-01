@@ -150,7 +150,7 @@ function VolumePoints(m::AbstractDGMesh{D}, elements, width, units) where {D}
     nodes, rule = map(x -> x[1:nnodes(m), elements] .* L₀, coordinates(m)), volume_rule(ref)
     λ, w = parts_rule(rule, D, parts_for(cells_across(nodes, width), rule))
     basis = basis_at(ref, λ)
-    volume = sum(rule[2]) .* w .* jacobians(m, elements, basis)
+    volume = isempty(elements) ? zeros(length(w), 0) : sum(rule[2]) .* w .* jacobians(m, elements, basis)
     at_corners = basis_at(ref, Matrix(1.0I, D + 1, D + 1))
     return VolumePoints(basis, barycentric(λ, Val(D + 1)), zeros(length(w)), volume, map(x -> basis * x, nodes),
                         ((ntuple(identity, Val(D)), map(x -> at_corners * x, nodes)),), Vector{Bool}(m.curved_id[elements] .> 0))
