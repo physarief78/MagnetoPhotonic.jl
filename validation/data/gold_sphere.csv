@@ -1,0 +1,6 @@
+solver,resolution,setup_seconds,seconds,scattering_error_percent,absorption_error_percent
+Yee averaged cells,5 nm,9,159,13.076,58.101
+Yee whole cells,5 nm,6,147,39.198,43.715
+DG,16 elements around,22,551,0.076,0.051
+DG,24 elements around,15,692,0.061,0.049
+Hybrid,20 nm and 24 elements around,9,50,1.847,0.368

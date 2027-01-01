@@ -32,10 +32,10 @@ earth (RE, here Gd). A pair of values belongs to (TM, RE). The defaults describe
 | `optical_weight` | ``w_i`` | (1, 0.3) | the shares of the sublattices in the magneto-optic response |
 | `switching` | | `true` | the calibrated switching rule |
 
-The heat constants are those of J. Gorchon et al., Phys. Rev. B 94, 184406 (2016), the times and
-moments those of I. Radu et al., Nature 472, 205 (2011). The recovery times and the switching
-rule are calibrated to the switching sequence of GdFeCo and do not follow from a microscopic
-theory: `switching = false` leaves the rule out.
+The heat constants are taken from J. Gorchon et al., Phys. Rev. B 94, 184406 (2016), and the
+times and moments from I. Radu et al., Nature 472, 205 (2011). The recovery times and the
+switching rule are calibrated to the switching sequence of GdFeCo and do not follow from a
+microscopic theory; `switching = false` disables the rule.
 """
 Base.@kwdef struct Ferrimagnet
     curie_temperature::Float64 = 540.0

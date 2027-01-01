@@ -10,8 +10,8 @@ struct RKStage end
 """
     StageInfo(n, t, dt, a, b)
 
-What `apply_term!` learns about a Runge–Kutta stage: the step index `n`, the time `t` of
-the stage, the time step and the coefficients of the low-storage update
+The information that `apply_term!` receives about a Runge–Kutta stage: the step index `n`,
+the time `t` of the stage, the time step and the coefficients of the low-storage update
 
     r ← a r + Δt f(t, u),    u ← u + b r,
 
@@ -73,9 +73,9 @@ struct NodeKernels end
 """
     dg_layout(backend)
 
-How the DG kernels share out the work. On the CPU (KernelAbstractions' POCL backend) one
-work-item per element, with the nodes in SIMD lanes and the node-local terms fused in. On
-a GPU, parallel work-groups over nodes/blocks.
+The distribution of work in the DG kernels. On the CPU (the POCL backend of
+KernelAbstractions), each element is one work-item, with the nodes in SIMD lanes and the
+node-local terms included. On a GPU, parallel work-groups cover nodes or blocks.
 """
 dg_layout(backend) = backend isa typeof(KernelAbstractions.CPU()) ? ElementKernels() : NodeKernels()
 
@@ -85,9 +85,10 @@ element_group(backend) = dg_layout(backend) isa ElementKernels ? 1 : 64
 """
     DGWorkspace
 
-Everything a [`NodalDGTD`](@ref) simulation needs at run time: the 2D or 3D mesh, the
+The complete run-time state of a [`NodalDGTD`](@ref) simulation: the 2D or 3D mesh, the
 fields in internal units on the backend, the Runge–Kutta register, the term states in
-execution order, the monitors and the coupling quantities. Made by [`discretize`](@ref).
+execution order, the monitors and the coupling quantities. It is created by
+[`discretize`](@ref).
 
 In 2D, `q` has size `(npad, 3, K)` for `(Eˣ, Eʸ, Hᶻ)`. In 3D, `q` has size `(npad, 6, K)`
 for `(Eˣ, Eʸ, Eᶻ, Hˣ, Hʸ, Hᶻ)`. The nodal values sit in the first Np of the `npad` rows
@@ -179,11 +180,12 @@ rk_method(ws::DGWorkspace) = rk_method(ws.mesh, ws.precision)
 """
     step!(ws::DGWorkspace)
 
-Advance by one time step: the stages of the low-storage Runge–Kutta method (14 in 3D with
-Float64 fields, 5 otherwise; `rk_method`), each running the terms in execution order and
-updating the fields; then the terms that wait for the end of the step; then the monitors sample.
-With [`ADER_LTS`](@ref) it is the longest of the local steps, after which all elements meet again.
-Allocates nothing on the CPU, except where a [`RefinementPolicy`](@ref) looks at the fields before the step.
+Advance the simulation by one time step. The step consists of the stages of the low-storage Runge–Kutta
+method (14 in 3D with Float64 fields, 5 otherwise; `rk_method`), each of which runs the terms in execution
+order and updates the fields, followed by the terms that wait for the end of the step and by the sampling of
+the monitors. With [`ADER_LTS`](@ref), it is the longest of the local steps, after which all elements are
+synchronized. The function allocates nothing on the CPU, except when a [`RefinementPolicy`](@ref) examines
+the fields before the step.
 """
 step!(ws::DGWorkspace) = step_with_stages!(ws, nothing)
 
@@ -239,8 +241,9 @@ end
 """
     solve!(ws::DGWorkspace; tstop, checkpoint_path = nothing, checkpoint_every = 0)
 
-Step until the time reaches `tstop` (s) and return the monitor results in SI units. Every
-1024 steps, and at the end, the fields are checked for values that are not finite.
+Advance the simulation until the time reaches `tstop` (s) and return the results of the
+monitors in SI units. Every 1024 steps, and at the end, the fields are checked for values
+that are not finite.
 
 If `checkpoint_path` is given (requires `using HDF5`), an atomic HDF5 checkpoint is saved
 every `checkpoint_every` steps (when `checkpoint_every > 0`) and at the end of the run.
@@ -340,19 +343,20 @@ end
 """
     set_initial_field!(ws::DGWorkspace, E; H = nothing, pml_initialization = :zero)
 
-Set the fields before the first step: `E(r...)` returns `(Eˣ, Eʸ, Eᶻ)` in V/m and `H(r...)`
+Set the fields before the first step. `E(r...)` returns `(Eˣ, Eʸ, Eᶻ)` in V/m and `H(r...)`
 returns `(Hˣ, Hʸ, Hᶻ)` in A/m, both at time 0 and evaluated at every node. In 2D, `r` is
-`(x, y)` and only Eˣ, Eʸ and Hᶻ exist: the other components must be zero. In 3D, `r` is
-`(x, y, z)`. On an interface between two media the elements on both sides get the same
-value, so a field that jumps there, such as a guided mode, starts with a small error.
+`(x, y)` and only Eˣ, Eʸ and Hᶻ exist, so the other components have to be zero. In 3D, `r`
+is `(x, y, z)`. On an interface between two media, the elements on both sides receive the
+same value. A field that is discontinuous there, such as a guided mode, therefore starts
+with a small error.
 
 With a [`BlochPeriodic`](@ref) both functions may return complex amplitudes.
 
-By default the absorber starts with zero memory. For a pre-existing field that extends
-into a single-axis Cartesian CPML with `alpha > 0`, `pml_initialization = :normal`
-initializes its normal memory to U/(σ + α) wherever σ > 0. This cancels the local
-zero-curl startup drive and leaves tangential memories at zero. It does not project
-the initial field onto a divergence-free space or fix under-resolved layers.
+By default, the absorbing layer starts with zero memory. For an initial field that extends
+into a single-axis Cartesian CPML with `alpha > 0`, `pml_initialization = :normal` sets its
+normal memory to U/(σ + α) wherever σ > 0. This cancels the local zero-curl drive at the
+start and leaves the tangential memories at zero. It neither projects the initial field onto
+a divergence-free space nor corrects under-resolved layers.
 """
 function set_initial_field!(ws::DGWorkspace{DGMesh}, Efun; H = nothing, pml_initialization = :zero)
     ws.n == 0 || throw(ArgumentError("set_initial_field! works only before the first step"))

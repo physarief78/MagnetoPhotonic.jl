@@ -1,32 +1,33 @@
 @doc raw"""
     VoigtGyrotropy(; magnetization = nothing)
 
-The magneto-optic response of a magnetized medium: the magnetization m turns the current of
-every [`Drude`](@ref) and [`Lorentz`](@ref) pole that has an `omega_c` about itself,
+The magneto-optic response of a magnetized medium. The magnetization m rotates the current
+of every [`Drude`](@ref) and [`Lorentz`](@ref) pole that has an `omega_c` about itself,
 
 ```math
 ∂_t P = J, \qquad ∂_t J = S E - ω_0^2 P - γ J + ω_c\, m × J .
 ```
 
-m × J does no work, so the poles keep the energy and the loss they have without it
-([`DispersivePoles`](@ref)), and no choice of `omega_c` lets a medium give energy to the
-field. In the plane normal to a unit vector m = ẑ, the circular components
-``E_± = E_x ± i E_y`` of fields varying as ``e^{-iωt}`` see
-``χ_± = S / (ω_0^2 - ω^2 - iγω ∓ ω ω_c)``; [`permittivity`](@ref)`(medium, ω, m)` is the whole
-tensor.
+Since m × J does no work, the energy and the loss of the poles are the same as without it
+([`DispersivePoles`](@ref)), and no choice of `omega_c` allows a medium to supply energy to
+the field. In the plane normal to a unit vector m = ẑ, the circular components
+``E_± = E_x ± i E_y`` of fields varying as ``e^{-iωt}`` experience
+``χ_± = S / (ω_0^2 - ω^2 - iγω ∓ ω ω_c)``. The complete tensor is given by
+[`permittivity`](@ref)`(medium, ω, m)`.
 
-`magnetization` is in units of the one that `omega_c` belongs to. It is one of
+`magnetization` is expressed in units of the magnetization to which `omega_c` refers. It is
+one of the following:
 
 - `(mˣ, mʸ, mᶻ)`, the same everywhere;
 - a function of the position (m, one argument for each axis of the scene) that returns such a tuple;
-- a [`MagneticState`](@ref) or [`SpinState`](@ref) that another run has left, held fixed;
+- a [`MagneticState`](@ref) or [`SpinState`](@ref) from a previous run, held fixed;
 - `nothing`: the changing magnetization of the term that provides it, [`FourTemperatureLLB`](@ref) or [`DynamicLLG`](@ref).
 
-The components of J do not share their places on a Yee grid. There each octant of a cell turns the
-currents of the three sites whose boxes hold it, so the energy ``\sum f J^2/2S`` of the whole grid
-stays the same to rounding. In each element of a [`NodalDGTD`](@ref) mesh m is the quadratic polynomial
-nearest to the given one, and it turns the currents at the points of a quadrature rule, which takes no
-energy either; in 2D it must point along z.
+On a Yee grid, the components of J are located at different positions. Each octant of a cell therefore
+rotates the currents of the three sites whose boxes contain it, which conserves the energy
+``\sum f J^2/2S`` of the whole grid to rounding error. In each element of a [`NodalDGTD`](@ref) mesh, m
+is the quadratic polynomial nearest to the given one, and it rotates the currents at the points of a
+quadrature rule, which also conserves the energy. In 2D, m has to point along z.
 """
 struct VoigtGyrotropy{M} <: AbstractTerm
     magnetization::M

@@ -1,7 +1,8 @@
-# A pattern that lets light through from the left and stops it from the right. A strip of a magnet, magnetized out of the plane, joins two silicon guides in glass.
-# Above and below it lies a pattern with 3,600 cells, and `design_gradient` gives the derivatives by all of them from two runs for each port.
-# The magnet is a model, far stronger than garnets at this wavelength, so that a pattern of 3 µm is enough.
-#     julia -t auto --project examples/isolator_design.jl
+# Design of a pattern that transmits light from the left and blocks it from the right. A strip of a magnet, magnetized out of the plane, connects two
+# silicon guides in glass. The pattern above and below it consists of 3,600 cells, and `design_gradient` returns the derivatives with respect to all
+# of them from two runs for each port. The magnet is a model material whose response is far stronger than that of garnets at this wavelength, so that
+# a pattern of 3 µm is sufficient.
+#     julia -t auto --project=examples examples/isolator_design.jl
 using MagnetoPhotonic, Printf
 
 glass, silicon = Medium("SiO2"; eps_inf = 2.085), Medium("Si"; eps_inf = 12.1)

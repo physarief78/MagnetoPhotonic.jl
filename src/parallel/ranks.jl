@@ -42,12 +42,13 @@ takes_device_arrays(::Ranks) = false
 """
     mpi_ranks(comm = MPI.COMM_WORLD; device_arrays = nothing)
 
-The processes of an MPI communicator, for `discretize(model, settings; ranks = mpi_ranks())`. Requires `using MPI`; initialize
-MPI first with `MPI.Init()`. Start the script with `mpiexec -n 4 julia script.jl`. Each rank takes the device that its `backend` stands for: with
-several GPUs in a node, choose one with `CUDA.device!(MPI.Comm_rank(node) % length(CUDA.devices()))` before that.
+The processes of an MPI communicator, for `discretize(model, settings; ranks = mpi_ranks())`. Requires `using MPI`, and MPI has to be initialized
+first with `MPI.Init()`. The script is started with `mpiexec -n 4 julia script.jl`. Each rank uses the device represented by its `backend`. On a
+node with several GPUs, select one beforehand with `CUDA.device!(MPI.Comm_rank(node) % length(CUDA.devices()))`.
 
-The default uses `MPI.has_cuda()` to select direct device transfers. Set `device_arrays = false`
-to stage messages in host memory. Use `true` only with an MPI library that accepts device buffers.
+By default, `MPI.has_cuda()` determines whether messages are transferred directly from the device.
+`device_arrays = false` routes them through host memory. `true` should be set only for an MPI
+library that accepts device buffers.
 """
 function mpi_ranks(args...; kwargs...)
     ext = Base.get_extension(@__MODULE__, :MagnetoPhotonicMPIExt)

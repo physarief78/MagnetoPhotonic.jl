@@ -348,19 +348,19 @@ end
 """
     step_work(ws)
 
-Estimate field and material work for one step without advancing `ws`. Returns
-`bytes`, `bytes_with_exterior` (adds uncached DG neighbour reads), `flops`, `dofs`,
-`cells`, `stages` and `arithmetic_intensity`. Counts are models, not hardware
-counters. They omit cache effects, sources, monitors and terms without a cost model.
-Yee uses the stored grid dimensions including boundary planes. DG counts padded
-operator sizes for traffic and work, and unpadded nodes for `dofs`. For straight
-tetrahedra, the model charges one read of the geometry per stage, with eight
+Estimate the field and material work of one step without advancing `ws`. The result contains
+`bytes`, `bytes_with_exterior` (which adds uncached DG neighbour reads), `flops`, `dofs`,
+`cells`, `stages` and `arithmetic_intensity`. The counts derive from a model rather than
+from hardware counters, and they omit cache effects, sources, monitors and terms without a
+cost model. For Yee grids, the stored dimensions include the boundary planes. For DG,
+traffic and work are based on the padded operator sizes and `dofs` on the unpadded nodes.
+For straight tetrahedra, the model assumes one read of the geometry per stage, with eight
 scalars per face for the packed GPU frames and six for the original flux.
 
-Magnetic updates, films, hybrid transfers and ADER local stepping use approximations.
-ADER scales representative Maxwell work by the local update count and Taylor order,
-excluding material-specific memory recurrences. Its `stages` counts the substeps of
-the finest level. Hybrid work includes all DG subcycles per Yee step.
+Magnetic updates, films, hybrid transfers and ADER local stepping are approximated. For
+ADER, representative Maxwell work is scaled by the number of local updates and the Taylor
+order, without material-specific memory recurrences, and `stages` counts the substeps of the
+finest level. Hybrid work includes all DG subcycles of a Yee step.
 """
 function step_work(ws::YeeWorkspace{N}) where {N}
     bytes = 0.0
@@ -578,20 +578,21 @@ Benchmark `ws` on its active backend (`CPU()` or `CUDABackend()`) and return a
 (GFLOP/s), Roofline bound (`:memory`, `:compute`, or `:unknown`), host allocations, and
 workspace/device memory footprint.
 
-The harness warms up for at least `warmup_seconds` (default `0.25 s` on GPU so clocks boost
-out of idle P-states, `0.05 s` on CPU) and targets `batch_seconds` per batch using
-a timing probe and `time_device` (hardware events on CUDA). STREAM alone gives a
-bandwidth fraction. Classifying the bound requires a compute ceiling as well.
+The benchmark warms up for at least `warmup_seconds` (by default `0.25 s` on a GPU, so that
+the clocks leave the idle P-states, and `0.05 s` on a CPU). It then targets `batch_seconds`
+per batch, based on a timing probe and `time_device` (hardware events on CUDA). STREAM alone
+yields a bandwidth fraction, whereas the classification of the bound also requires a compute
+ceiling.
 
-On CUDA, `measure_peak = true` resets the active pool's used-memory high water mark.
-The peak includes existing allocations, warmup and other work sharing the pool. It
-excludes the subsequent finite-field check and STREAM benchmark. The default leaves
-pool statistics intact. A disabled pool or an unsupported backend returns `nothing`.
+On CUDA, `measure_peak = true` resets the high water mark of used memory in the active pool.
+The peak includes existing allocations, the warmup and other work that shares the pool, but
+excludes the subsequent finite-field check and the STREAM benchmark. By default the pool
+statistics remain unchanged. A disabled pool or an unsupported backend returns `nothing`.
 
-`roofline_report` advances `ws` in place (`step_unwatched!` by default, or `step!`
-when `include_monitors = true`). Adaptive DG workspaces require the default to
-keep the mesh fixed. Use a dedicated benchmark workspace or save/restore with
-[`save_checkpoint`](@ref) if you need to preserve simulation state.
+`roofline_report` advances `ws` in place (`step_unwatched!` by default, or `step!` when
+`include_monitors = true`). Adaptive DG workspaces require the default, which keeps the mesh
+fixed. To preserve the state of a simulation, use a separate workspace for the benchmark or
+save and restore it with [`save_checkpoint`](@ref).
 """
 function roofline_report(ws::Union{YeeWorkspace,DGWorkspace,HybridWorkspace};
                          warmup_seconds::Union{Nothing,Real} = nothing,

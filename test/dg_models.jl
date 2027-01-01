@@ -201,3 +201,14 @@ function lit_guide(D, solver, backend = BACKEND; every = 1000, precision = Float
     ledger = EnergyLedger(; every, box = ((1e-6, 0.0, 0.0)[1:D], (4e-6, 2.508e-6, 0.4e-6)[1:D]))
     return driven_guide(D, layers; film = thin ? nothing : SheetFilmGSTC(), modes = D - 1, degree = 3, more = (; more..., ledger), stepper, common...), 110e-15
 end
+
+"Puts numbers without any order between -1 and 1 at the nodes of a workspace."
+function set_noise!(ws)
+    q = zeros(size(ws.q))
+    for k in 1:MP.nelements(ws.mesh), c in axes(q, 2), i in 1:MP.nnodes(ws.mesh)
+        q[i, c, k] = 2mod(sin(12.9898i + 78.233c + 37.719k) * 43758.5453, 1) - 1
+    end
+    copyto!(ws.q, eltype(ws.q).(q))
+    MP.fill_halo!(ws)
+    return ws
+end

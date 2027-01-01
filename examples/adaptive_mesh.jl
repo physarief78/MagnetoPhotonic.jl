@@ -1,6 +1,7 @@
-# Light on a row of square gold rods, on a mesh that follows the fields. The field has no limit at the edges of the rods, so with elements of one size
-# the results converge slowly. A `RefinementPolicy` makes elements small where the fields need it and as long as they do.
-#     julia --project=test/gmsh examples/adaptive_mesh.jl
+# Light incident on a row of square gold rods, computed on a mesh that follows the fields. The field is unbounded at the edges of the rods, so results
+# obtained with elements of a single size converge slowly. A `RefinementPolicy` introduces small elements only where and for as long as the fields
+# require them.
+#     julia --project=examples examples/adaptive_mesh.jl
 using MagnetoPhotonic, Gmsh, Printf
 
 const c0, Z0 = 299792458.0, 376.730313412

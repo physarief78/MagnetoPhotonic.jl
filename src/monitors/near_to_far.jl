@@ -3,8 +3,8 @@
     NearToFarMonitor(; sphere, wavelengths, directions, field_domain = :total)
     NearToFarMonitor(; position, axis = :x, wavelengths, orders = nothing, field_domain = :total)
 
-The light that leaves a structure, seen from far away. The spectra of the fields along a surface with
-the outward normal **n**, taken as a [`FluxSpectrum`](@ref) takes them, are equivalent currents. Their
+The far field of the light that leaves a structure. The spectra of the fields along a surface with the
+outward normal **n**, recorded as in a [`FluxSpectrum`](@ref), are equivalent currents. Their
 radiation integrals (J. A. Stratton and L. J. Chu, Phys. Rev. 56, 99 (1939)),
 
 ```math
@@ -12,11 +12,11 @@ radiation integrals (J. A. Stratton and L. J. Chu, Phys. Rev. 56, 99 (1939)),
 \mathbf L = -\oint \mathbf n × \tilde{\mathbf E}\, e^{-i \mathbf k·\mathbf r'} dA, \qquad \mathbf k = \frac{nω}{c_0} \hat{\mathbf d},
 ```
 
-give the far field in the direction **d̂**. The medium on the surface, without poles, is taken to fill
-everything outside it.
+determine the far field in the direction **d̂**. The medium on the surface, which has to be free of
+poles, is assumed to fill the entire space outside it.
 
-**A closed surface**, a `box = (from, to)` or with [`NodalDGTD`](@ref) a `sphere = (center, radius)`, around
-all that radiates or scatters. With Z = Z₀/n,
+**A closed surface**, which is a `box = (from, to)` or, with [`NodalDGTD`](@ref), a
+`sphere = (center, radius)`, has to enclose everything that radiates or scatters. With Z = Z₀/n,
 
 ```math
 \tilde{\mathbf E}(r\hat{\mathbf d}) → \frac{e^{ikr}}{r} \mathbf f(\hat{\mathbf d}), \qquad
@@ -33,18 +33,19 @@ The result has
   cross section, which takes `field_domain = :scattered`;
 - `flux`: the energy through the surface, which is the integral of the `intensity` over all directions.
 
-**A plane** at `position` on `axis`, across a cell with [`Periodic`](@ref) or [`BlochPeriodic`](@ref) boundaries
-along all other axes. There the far field consists of the diffraction orders: plane waves with the
-wavevectors k_a + 2πm_a/L_a along the periodic axes. `orders` lists the integers m, `[0, -1, 1]` in 2D and
-`[(0, 0), (1, 0)]` in 3D; by default all that travel at any of the wavelengths. Order 0 leaves a flat
-structure as the reflected or the transmitted wave. The result has the `orders`, the `flux` through the
-plane, `forward`, the waves that travel towards +`axis`, and `backward`, each with
+**A plane** at `position` on `axis` spans a cell with [`Periodic`](@ref) or [`BlochPeriodic`](@ref) boundaries
+along all other axes. In this case the far field consists of the diffraction orders, which are plane waves with
+the wavevectors ``k_a + 2πm_a/L_a`` along the periodic axes. `orders` lists the integers m, `[0, -1, 1]` in 2D and
+`[(0, 0), (1, 0)]` in 3D; by default, all orders that propagate at any of the wavelengths are included. Order 0
+leaves a flat structure as the reflected or the transmitted wave. The result contains the `orders`, the `flux`
+through the plane, `forward`, the waves that travel towards +`axis`, and `backward`, each with
 
 - `E`: the complex amplitudes at the origin of the scene (V s/m), of the size (3, orders, wavelengths);
 - `flux`: the energy per cell in each order, of the size (orders, wavelengths);
-- `directions`: **d̂**, of the size of `E`; NaN, with a zero `E` and `flux`, where an order does not travel.
+- `directions`: **d̂**, of the size of `E`; NaN, with a zero `E` and `flux`, where an order does not
+  propagate.
 
-The ratios of the components of `E` in order 0 are the Faraday and Kerr rotations.
+The ratios of the components of `E` in order 0 yield the Faraday and Kerr rotations.
 """
 struct NearToFarMonitor{A<:Union{Nothing,AbstractArray{NTuple{3,Float64}}}} <: AbstractMonitor
     near::FluxSpectrum

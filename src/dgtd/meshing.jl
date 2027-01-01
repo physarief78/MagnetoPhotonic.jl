@@ -15,16 +15,15 @@ end
 """
     GmshMesher(; h_max = nothing, h_min = 0, h_media = (), curvature_grading = nothing, growth = 0.3, refine_pml = true)
 
-Host meshing options for [`NodalDGTD`](@ref). Lengths are in metres. The default
-maximum target is one eighth of the shortest side. `h_media = (nitride => 0.12e-6,)` gives a
-smaller target h to the elements of some media, such as the core of a guide, where light has a shorter
-wavelength. At the distance d from them the target is min(h_max, h + growth d). Curvature grading requests
-elements per full circle on curved material interfaces, by default 64 in 2D and 48
-in 3D. Set it to zero to disable curvature sizing. Away from such an interface of
-radius R the target grows with the distance d as
-min(h_max, 2πR / curvature_grading + growth d). A small `growth` resolves the near
-field with more elements. A large one makes poorly shaped elements.
-The PML target depends on the polynomial degree and layer grading order.
+Settings of the mesh generator for [`NodalDGTD`](@ref), with lengths in metres. By default, the maximum
+element size is one eighth of the shortest side. `h_media = (nitride => 0.12e-6,)` assigns a smaller size
+h to the elements of certain media, such as the core of a guide, where light has a shorter wavelength. At
+the distance d from them, the target is `min(h_max, h + growth * d)`. `curvature_grading` specifies the number
+of elements per full circle on curved material interfaces, by default 64 in 2D and 48 in 3D, and a value
+of zero disables this criterion. Away from such an interface of radius R, the target increases with the
+distance d as `min(h_max, 2πR / curvature_grading + growth * d)`. A small `growth` resolves the near field
+with more elements, whereas a large one produces poorly shaped elements. The target size in the PML
+depends on the polynomial degree and the grading order of the layer.
 """
 struct GmshMesher <: DGGeometryMesh
     h_max::Union{Nothing,Float64}
@@ -61,11 +60,11 @@ end
 """
     generate_mesh(model, options = GmshMesher(); degree = 4, film = nothing, save = nothing)
 
-Generate a linear triangle or tetrahedron mesh with physical groups. The optional
-`save` path writes a .msh file in metres. The solver elevates curved interfaces
-when discretizing. Load Gmsh first. Use the same `degree` and `film` for meshing and
-solving: with a `film` setting of [`NodalDGTD`](@ref) the mesh leaves the layers of the thin
-films empty and is the same on both sides of each layer.
+Generate a linear mesh of triangles or tetrahedra with physical groups. The optional `save`
+path writes a .msh file in metres. Curved interfaces are elevated by the solver during
+discretization. Gmsh has to be loaded first. The same `degree` and `film` should be used for
+meshing and solving: with a `film` setting of [`NodalDGTD`](@ref), the mesh leaves the
+layers of the thin films empty and is identical on both sides of each layer.
 """
 function generate_mesh(model::MaxwellModel, options::GmshMesher = GmshMesher();
                        degree::Integer = 4, film = nothing, save = nothing)
@@ -77,9 +76,9 @@ end
 """
     read_msh(path; scale = 1.0, regions = Dict{Int,String}())
 
-Read a first-order .msh simplex mesh with Gmsh. Multiply coordinates by `scale`
-to convert to metres. Supply physical ID => medium name pairs in `regions` for
-unnamed groups or overrides. Discretization checks the names against the scene.
+Read a first-order .msh simplex mesh with Gmsh. The coordinates are multiplied by `scale` to
+convert them to metres. Unnamed groups and overrides require pairs of physical ID => medium
+name in `regions`. The names are compared with the scene during discretization.
 """
 read_msh(path::AbstractString; scale = 1.0, regions = Dict{Int,String}()) =
     gmsh_extension().read_mesh(path, scale, regions)

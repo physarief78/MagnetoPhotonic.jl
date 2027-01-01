@@ -1,7 +1,8 @@
-# A gold rod beside a magnet. Light comes from the left, and there is a direction into which the rods scatter almost nothing. A magnetization along the rods
-# makes this direction different above and below them. Which radii and which gap make it dark at 120° above, while light still goes to 120° below?
-# `design_gradient` gives the derivatives by all three sizes in the time of three runs, and the mesh follows the round surfaces. Takes some minutes.
-#     julia -t auto --project=test/gmsh examples/dimer_design.jl
+# Design of a gold rod beside a magnet. Light arrives from the left, and in one direction the rods scatter almost nothing. A magnetization along the
+# rods makes this direction different above and below them. The script determines the radii and the gap for which the direction at 120° above is dark
+# while light still reaches 120° below. `design_gradient` returns the derivatives with respect to all three dimensions in the time of three runs, and
+# the mesh follows the curved surfaces. The script takes several minutes.
+#     julia -t auto --project=examples examples/dimer_design.jl
 using MagnetoPhotonic, Gmsh, Printf
 
 gold = Medium("Au"; eps_inf = 9.5, poles = (Drude(omega_p = 1.36e16, gamma = 1.05e14),))

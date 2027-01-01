@@ -7,28 +7,31 @@
 """
     SheetFilmGSTC(; max_thickness = 20e-9)
 
-Thin films as sheets, for `NodalDGTD(film = SheetFilmGSTC())`: every [`Box`](@ref), [`Slab`](@ref)
-and [`Polygon`](@ref) of the scene at most `max_thickness` (m) thick along one axis. The mesh leaves
-the layer of the film empty, and a film element joins each pair of opposite faces. It holds
-the mean E and H of the film and its pole currents, and the fields of the elements on its two
-sides set how the fields vary across it (a generalized sheet transition condition). The film
-needs no element across its thickness, which therefore hardly limits the time step.
+Thin films treated as sheets, for `NodalDGTD(film = SheetFilmGSTC())`. The setting applies to every
+[`Box`](@ref), [`Slab`](@ref) and [`Polygon`](@ref) of the scene that is at most `max_thickness` (m)
+thick along one axis. The mesh leaves the layer of the film empty, and a film element joins each
+pair of opposite faces. This element contains the mean E and H of the film and its pole currents,
+while the fields of the elements on its two sides determine the variation across it (a generalized
+sheet transition condition). Since the film needs no element across its thickness, it hardly limits
+the time step.
 
-The error is that of a field that varies linearly across the film. On a fine mesh, light at
-normal incidence on 8 nm of GdFeCo has its transmittance and reflectance right to 1e-5 and its
-Faraday and Kerr angles to 2e-5 degrees at 800 and 532 nm; at 20 nm, to 2e-4 and 1e-3 degrees.
-One layer of flat elements ([`VolumetricFilm`](@ref)) is as accurate. In 3D its time step is 1
-to 3 times shorter at 8 nm and 3 to 11 times at 2 nm. The fields are singular where a metal
-film ends, so both need small elements there for an error well below 1e-3.
+The error is that of a field that varies linearly across the film. For light at normal
+incidence on 8 nm of GdFeCo at 800 and 532 nm, a fine mesh reproduces the transmittance and
+reflectance to 1e-5 and the Faraday and Kerr angles to 2e-5 degrees; at 20 nm, the
+corresponding errors are 2e-4 and 1e-3 degrees. One layer of flat elements
+([`VolumetricFilm`](@ref)) is equally accurate, but in 3D its time step is 1 to 3 times
+shorter at 8 nm and 3 to 11 times at 2 nm. Because the fields are singular where a metal film
+ends, both treatments need small elements there for an error well below 1e-3.
 
-All films of a scene share one normal, keep at least one element between each other, and are of
-one medium across their thickness. A film of a dispersive medium must end before the absorbing
-layers. [`GmshMesher`](@ref) leaves the layers of the films empty by itself. A
-[`TriangleMesh`](@ref) or [`TetrahedronMesh`](@ref) of your own must do so over the whole
-cross-section of the scene.
+All films of a scene share one normal, are separated by at least one element, and consist of
+one medium across their thickness. A film of a dispersive medium has to end before the
+absorbing layers. [`GmshMesher`](@ref) leaves the layers of the films empty automatically. A
+user-supplied [`TriangleMesh`](@ref) or [`TetrahedronMesh`](@ref) has to do the same over the
+whole cross-section of the scene.
 
-To divide by a run without the film, keep its shape and give it the medium around it. Both
-runs then have the same mesh, and the errors of the mesh and of the source cancel.
+For normalization by a run without the film, retain its shape and assign it the surrounding
+medium. Both runs then use the same mesh, and the errors of the mesh and of the source
+cancel.
 """
 struct SheetFilmGSTC <: AbstractTerm
     max_thickness::Float64
@@ -39,8 +42,9 @@ end
     VolumetricFilm(; layers = 1, max_thickness = 20e-9)
 
 Thin films resolved by `layers` layers of flat elements across their thickness, for
-`NodalDGTD(film = VolumetricFilm(layers = 2))`: the reference for [`SheetFilmGSTC`](@ref) on
-the same mesh outside the films. The flat elements limit the time step.
+`NodalDGTD(film = VolumetricFilm(layers = 2))`. This treatment serves as the reference for
+[`SheetFilmGSTC`](@ref) on the same mesh outside the films. The flat elements limit the time
+step.
 """
 struct VolumetricFilm
     layers::Int

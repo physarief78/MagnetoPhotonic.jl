@@ -2,8 +2,8 @@
     DynamicLLG(medium; saturation, damping, cell, energies = (), initial = (0, 0, 1), demagnetization = (0, 0, 0),
                temperature = 0, gyromagnetic_ratio = 1.76085963023e11, seed = 1)
 
-The magnetization M of a ferromagnet, which moves in the field of the simulation and acts back on it. The unit vector
-m = M/M_s obeys the Landau–Lifshitz–Gilbert (LLG) equation
+The magnetization M of a ferromagnet, which evolves in the field of the simulation and acts back on it. The unit
+vector ``m = M/M_s`` obeys the Landau–Lifshitz–Gilbert (LLG) equation
 
 ```math
 ∂_t m = -γ\, m × B + α\, m × ∂_t m, \qquad B = μ_0 H - \frac{1}{M_s} \frac{∂F}{∂m} ,
@@ -15,34 +15,34 @@ and its change drives the field through Maxwell's equations,
 μ_0\, ∂_t H = -∇ × E - μ_0\, ∂_t M .
 ```
 
-- `saturation`: M_s (A/m). `damping`: α. `gyromagnetic_ratio`: γ in rad/(s T), by default that of the electron.
-- `cell`: the size (m, one number or three) of the boxes that divide the magnet, the same for every grid and mesh. M is
-  constant in each of them.
-- `energies`: a tuple of the energies F of the magnet, such as `(Zeeman((0, 0, 0.1)), Exchange(1.3e-11))`. See
-  [`MagneticEnergy`](@ref) for the ones there are and for adding your own.
-- `initial`: the direction of M at the start: three numbers, a function of the position (m) that returns them, or a
-  [`SpinState`](@ref) that another run has left.
-- `demagnetization`: the demagnetizing factors (Nˣ, Nʸ, Nᶻ) of the magnet. The field H of a simulation starts at zero, so
-  it holds the stray field only of the *change* of M. The one of the initial magnetization M₀ is static, and the term adds it as
-  −N M₀: N = 1 along the normal of a wide film, 1/3 along each axis of a sphere, 0 along an axis on which the magnet fills
-  the scene.
-- `temperature` (K): with T > 0 a random field turns every cell, with the strength at which the magnet comes to
-  thermal equilibrium. Its numbers belong to the `seed`, the cell and the step, on every backend.
+- `saturation`: ``M_s`` (A/m). `damping`: α. `gyromagnetic_ratio`: γ in rad/(s T), by default that of the electron.
+- `cell`: the size (m, one number or three) of the boxes that divide the magnet, the same for every grid and mesh. M is constant
+  in each of them.
+- `energies`: a tuple of the energies F of the magnet, such as `(Zeeman((0, 0, 0.1)), Exchange(1.3e-11))`.
+  [`MagneticEnergy`](@ref) lists the available energies and explains how new ones are defined.
+- `initial`: the direction of M at the start, given by three numbers, by a function of the position (m) that returns them, or by
+  a [`SpinState`](@ref) from a previous run.
+- `demagnetization`: the demagnetizing factors (Nˣ, Nʸ, Nᶻ) of the magnet. The field H of a simulation starts at zero and
+  therefore contains only the stray field of the *change* of M. The stray field of the initial magnetization M₀ is static, and
+  the term adds it as −N M₀, where N = 1 along the normal of a wide film, 1/3 along each axis of a sphere, and 0 along an axis
+  on which the magnet fills the scene.
+- `temperature` (K): for T > 0, a random field acts on every cell, with the strength at which the magnet reaches thermal
+  equilibrium. Its values are determined by the `seed`, the cell and the step, on every backend.
 
-Each step turns m by the implicit midpoint rule, whose equation has an exact solution (a Cayley transform). So |m| = 1 to
-rounding, and what the damping takes in a step is exactly α M_s |Δm|²/(γ Δt) ≥ 0. A cell takes the mean of B over its own
-volume and returns its M to the same places of H, so the magnet and the field exchange energy without loss, which the
-[`EnergyLedger`](@ref) confirms.
+Each step rotates m by the implicit midpoint rule, whose equation has an exact solution (a Cayley transform).
+Consequently |m| = 1 to rounding error, and the energy dissipated by the damping in a step is exactly ``α M_s |Δm|^2/(γ Δt) ≥ 0``. A cell uses the mean of B over its own volume and returns its M to the same positions of H. The magnet and the field
+therefore exchange energy without loss, which the [`EnergyLedger`](@ref) confirms.
 
-The term provides the magnetization for a [`VoigtGyrotropy`](@ref)`()`, and it takes the field of an
-[`InverseFaradayTorque`](@ref) of the same medium. [`magnetic_state`](@ref) gives the state of the magnet, and the monitor
-[`MagnetTrace`](@ref) its history.
+The term provides the magnetization for a [`VoigtGyrotropy`](@ref)`()` and responds to the field of an
+[`InverseFaradayTorque`](@ref) of the same medium. [`magnetic_state`](@ref) returns the state of the magnet, and the
+monitor [`MagnetTrace`](@ref) records its history.
 
-It runs on Yee grids in 1D, 2D and 3D and on 3D meshes of [`NodalDGTD`](@ref). A 2D mesh holds Eˣ, Eʸ and Hᶻ only, too few for
-the precession. Not with a [`BlochPeriodic`](@ref), whose fields are complex.
+It is available on Yee grids in 1D, 2D and 3D and on 3D meshes of [`NodalDGTD`](@ref). A 2D mesh contains only Eˣ, Eʸ and Hᶻ,
+which is insufficient for the precession. A [`BlochPeriodic`](@ref) is not supported, since its fields are complex.
 
-On a Yee grid the magnet may reach through a [`CPML`](@ref). Slow waves of a strong magnet can grow there in a long run, which a
-shift above their frequencies prevents, such as `CPML(thickness = d, alpha_max = 1e13)`. A mesh keeps magnets out of its layers.
+On a Yee grid the magnet may extend through a [`CPML`](@ref). In a long run, slow waves of a strong magnet can grow there. A
+shift above their frequencies, such as `CPML(thickness = d, alpha_max = 1e13)`, prevents this growth. On a mesh, magnets have to
+remain outside the layers.
 """
 struct DynamicLLG{L,I} <: AbstractTerm
     medium::Medium

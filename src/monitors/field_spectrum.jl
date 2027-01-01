@@ -7,11 +7,11 @@ The spectrum of E at the point `position` (m), at the given `wavelengths` (m):
 \tilde{\mathbf E}(ω) = \sum_n \mathbf E(t_n)\, e^{+iω t_n}\, Δt .
 ```
 
-The result has the `wavelength` and `E`, the three complex components × wavelengths in V s/m. They are interpolated to the
-point: linearly between the nearest sites of a Yee grid, with the polynomials of the element on a DG mesh. With a
-[`BlochPeriodic`](@ref) it is the spectrum of the physical field, as for a [`FluxSpectrum`](@ref). Divide ``n|\tilde{\mathbf E}|^2/Z_0`` by
-[`incident_spectrum`](@ref) for the enhancement of the intensity. Keep the point off the interfaces, where the
-component across them jumps.
+The result contains the `wavelength` and `E`, the three complex components × wavelengths in V s/m. The components are interpolated to the
+point: linearly between the nearest sites of a Yee grid, and with the polynomials of the element on a DG mesh. With a
+[`BlochPeriodic`](@ref), the result is the spectrum of the physical field, as for a [`FluxSpectrum`](@ref). Division of
+``n|\tilde{\mathbf E}|^2/Z_0`` by [`incident_spectrum`](@ref) yields the enhancement of the intensity. The point should not lie on an
+interface, where the component across it is discontinuous.
 """
 struct FieldSpectrum <: AbstractMonitor
     position::Vector{Float64}

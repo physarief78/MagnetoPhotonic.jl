@@ -153,7 +153,13 @@ end
 refuse_ranks(::Nothing, settings) = nothing
 refuse_ranks(ranks, settings) = throw(ArgumentError("$(nameof(typeof(settings))) does not run on several ranks yet: use YeeFDTD or NodalDGTD"))
 
-"Whether a term or monitor works on a grid that several ranks share."
+"""
+    supports_ranks(x) -> Bool
+
+Whether the term, source, boundary or monitor `x` works when several processes share a run. The default is `false`, in which case
+[`discretize`](@ref) rejects it in combination with `ranks`. A state has access only to its part of the grid or mesh, which is
+surrounded by ghost cells.
+"""
 supports_ranks(x) = false
 
 "The layer of cells around the node g along axis a of the whole grid, whole along the other axes, for work that every rank does by itself."

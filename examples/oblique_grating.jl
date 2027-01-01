@@ -1,6 +1,7 @@
-# Light at 25° on a grating of GdFeCo bars: the power in each diffraction order from both solvers, and how the
-# reflection changes when the magnetization of the bars flips (the transverse Kerr effect).
-#     julia --project=test/gmsh examples/oblique_grating.jl
+# Light incident at 25° on a grating of GdFeCo bars. The script computes the power in each diffraction order
+# with both solvers, and the change of the reflection when the magnetization of the bars is reversed (the
+# transverse Kerr effect).
+#     julia --project=examples examples/oblique_grating.jl
 using MagnetoPhotonic, Gmsh, Printf
 
 gdfeco = Medium("GdFeCo"; eps_inf = 4.545, poles = (              # a fit to the index of Gd26Fe65Co9

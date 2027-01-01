@@ -1,12 +1,12 @@
 """
     MagnetoPhotonic
 
-Time-domain electromagnetics for magneto-photonics. One physical model, written as a set
-of terms, is discretized by Yee FDTD in 1D, 2D or 3D (and, from stop 2, by nodal DGTD) and
-solved on the CPU or GPU through KernelAbstractions.
+MagnetoPhotonic simulates light in structures that contain magnets, in the time domain. A
+[`MaxwellModel`](@ref) lists the physics as terms, sources, boundaries and monitors, in SI units.
+[`discretize`](@ref) places it on a Yee grid ([`YeeFDTD`](@ref)), on a mesh ([`NodalDGTD`](@ref)) or on
+both ([`HybridFDTD_DGTD`](@ref)), and [`solve!`](@ref) runs it on the processor or on a graphics card.
 
-This is version 1 under development (branch `v1-dev`). Version 0.3.0, used in the paper,
-is at tag `v0.3.0`.
+Exported names and those marked `public` follow semantic versioning. All other names may change in any release.
 """
 module MagnetoPhotonic
 
@@ -38,7 +38,7 @@ export save_checkpoint, load_checkpoint!, load_checkpoint, resume_from, checkpoi
 export mpi_ranks
 export roofline_report, RooflineReport, step_work, stream_bandwidth
 
-# The protocol for writing new terms and monitors.
+# The protocol for writing new terms and monitors. Extend these names with the module in front.
 public AbstractTerm, validate_term, instantiate_term, apply_term!, term_energetics
 public acts_on, runs_at, runs_in_stages, clock, provides, needs, uses, provided, just_updated, Lagged, EveryStep, Every
 public refresh_term!, reports_energy, changes_inside, check_time_step, box_weight
@@ -46,7 +46,13 @@ public MagneticEnergy, energy_density, couples_cells
 public HStep, EStep, EndStep, StepInfo, RKStage, StageInfo
 public AbstractMonitor, validate_monitor, instantiate_monitor, sample!, result
 public checkpoint_state, restore_checkpoint_state!
+public supports_ranks
+public YeeWorkspace, DGWorkspace, HybridWorkspace
 public internal, si, to_si, unit_scale
+public Dimension, Length, Time, Rate, Wavenumber, ElectricField, MagneticField, FluxDensity, EnergyDensity, PowerDensity
+public EnergyPerArea, EnergyPerLength, Energy, HeatCapacity, DipoleMoment
+public field_type, geometry_type, accum_type, time_type, to_device, device_zeros
+public c₀, μ₀, ε₀, Z₀
 
 include("core/physical_constants.jl")
 include("core/units.jl")

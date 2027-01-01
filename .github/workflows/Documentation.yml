@@ -2,7 +2,7 @@ name: Documentation
 
 on:
   push:
-    branches: [main]
+    branches: [main, v1-dev]   # v1-dev builds the site without publishing it
     tags: ['*']
   pull_request:
     branches: [main]
@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/v1-dev'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -25,18 +25,14 @@ jobs:
           version: '1'
       - uses: julia-actions/cache@v2
       - name: Install docs environment
-        run: |
-          julia --project=docs -e '
-            using Pkg
-            Pkg.develop(PackageSpec(path=pwd()))
-            Pkg.instantiate()'
+        run: julia --project=docs -e 'using Pkg; Pkg.instantiate()'
       - name: Build documentation
         env:
           DOCS_DEPLOY: 'false'
         run: julia --project=docs docs/make.jl
 
   deploy:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.ref != 'refs/heads/v1-dev'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -49,11 +45,7 @@ jobs:
           version: '1'
       - uses: julia-actions/cache@v2
       - name: Install docs environment
-        run: |
-          julia --project=docs -e '
-            using Pkg
-            Pkg.develop(PackageSpec(path=pwd()))
-            Pkg.instantiate()'
+        run: julia --project=docs -e 'using Pkg; Pkg.instantiate()'
       - name: Build and deploy documentation
         env:
           DOCS_DEPLOY: 'true'

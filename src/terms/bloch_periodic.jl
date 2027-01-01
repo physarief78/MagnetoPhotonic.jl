@@ -2,16 +2,16 @@
     BlochPeriodic(; x, y, z)
     BlochPeriodic(wave::PlaneWave, axes...; index = 1)
 
-Periodic boundaries for fields that change their phase from one cell to the next: along each axis a
-given by its keyword, with the size L_a of the scene,
+Periodic boundaries for fields whose phase changes from one cell to the next. Along each axis a
+specified by its keyword, with the size ``L_a`` of the scene,
 
 ```math
 \mathbf E(\mathbf r + L_a \hat{\mathbf a}) = e^{i k_a L_a}\, \mathbf E(\mathbf r), \qquad
 \mathbf H(\mathbf r + L_a \hat{\mathbf a}) = e^{i k_a L_a}\, \mathbf H(\mathbf r) .
 ```
 
-The keywords are the components k_a (rad/m) of the Bloch wavevector. The second form takes them from
-a [`PlaneWave`](@ref) in a medium of the refractive `index`, k = 2π `index`/λ **d̂**, for the axes that the
+The keywords are the components ``k_a`` (rad/m) of the Bloch wavevector. The second form obtains them from a
+[`PlaneWave`](@ref) in a medium of the refractive `index`, k = 2π `index`/λ **d̂**, for the axes that the
 wave crosses at an angle:
 
 ```julia
@@ -20,17 +20,18 @@ MaxwellModel(scene; terms, sources = (HuygensSurfaceSource(wave; position = 0.4e
              boundaries = (BlochPeriodic(wave, :x), Periodic(:y), CPML(thickness = 300e-9)))
 ```
 
-Shapes repeat as with [`Periodic`](@ref), which is the same with k = 0 and real fields. An oblique lattice
-fits in as its rectangular supercell.
+Shapes repeat as with [`Periodic`](@ref), which corresponds to k = 0 and real fields. An oblique lattice
+can be represented by its rectangular supercell.
 
-The fields are complex, and the real part is the physical field. Sources drive them with e^(−iω₀t) in
-place of cos ω₀t. [`FieldTrace`](@ref) and `fields` return the complex values. A [`FluxSpectrum`](@ref) gives
-the spectrum of the physical field, and an [`EnergyLedger`](@ref) its energies averaged over the phase of
-the source. A run takes twice the memory and about twice the time of one with real fields.
+The fields are complex, and their real part is the physical field. Sources drive them with e^(−iω₀t) in place
+of cos ω₀t. [`FieldTrace`](@ref) and `fields` return the complex values. A [`FluxSpectrum`](@ref) returns the
+spectrum of the physical field, and an [`EnergyLedger`](@ref) its energies averaged over the phase of the
+source. Compared with real fields, a run requires twice the memory and about twice the time.
 
-Sources are [`HuygensSurfaceSource`](@ref) and [`PointDipole`](@ref); a dipole stands for a whole lattice of
-them with the phases of k. Guided modes, their ports and [`SheetFilmGSTC`](@ref) do not take
-Bloch-periodic boundaries; use a [`VolumetricFilm`](@ref) for thin films.
+The available sources are [`HuygensSurfaceSource`](@ref) and [`PointDipole`](@ref), where a dipole
+represents an entire lattice of dipoles with the phases of k. Guided modes, their ports and
+[`SheetFilmGSTC`](@ref) are not compatible with Bloch-periodic boundaries; thin films require a
+[`VolumetricFilm`](@ref).
 """
 struct BlochPeriodic <: AbstractTerm
     axes::Vector{Int}

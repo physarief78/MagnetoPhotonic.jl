@@ -7,8 +7,7 @@
 # 4. Persist and reload a standalone `MagneticState` via `save_checkpoint` / `load_checkpoint`
 #    and verify bit-exact continuation of noisy dark evolution (`evolve!`).
 #
-#     julia --project=test/hdf5 examples/checkpoint_and_resume.jl
-#   or from any environment with MagnetoPhotonic and HDF5 installed.
+#     julia --project=examples examples/checkpoint_and_resume.jl
 using MagnetoPhotonic, HDF5, Printf
 
 gdfeco = Medium("GdFeCo"; eps_inf = 1.0,

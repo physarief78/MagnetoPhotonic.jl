@@ -46,7 +46,7 @@ either stay clear of both ends or span the axis.
 
 A `SphericalPML` makes its outer sphere the mesh domain. It must fit inside the
 scene. A Cartesian layer covers both ends of each requested axis. Refinement
-checks projected vertex widths against the empirical Stop 2.2 guideline.
+checks projected vertex widths against the rule of eight nodes across a layer.
 The mesher makes up to six attempts, refining the layer or the curved interfaces
 when needed. A tiny change of a size can add an attempt: a 60 nm gold sphere in a
 `SphericalPML` got 32,364 or 40,333 tetrahedra when `h_max` changed in its last digit.
@@ -125,4 +125,4 @@ For CUDA, activate an environment with this checkout, Gmsh and CUDA. Run
 `test/gmsh/energy.jl sphere ball` (`ball` takes about 25 minutes on an RTX 3050).
 The energy checks sample fields every 100
 steps. The guide and the ball check bounded field energy because a PML has memory.
-See [the Stop 2.2 TODO](../../TODO.md) for outstanding absorption measurements.
+See [the roadmap](../../TODO.md) for outstanding absorption measurements.

@@ -1,11 +1,11 @@
 """
     Periodic(axes...)
 
-Periodic boundaries along the given axes, for example `Periodic(:x, :y)`: the scene
-repeats along them, and fields leaving one end enter at the other. Shapes that cross an
-end also appear at the other one. Axes not listed end on perfect conductors unless a
-[`CPML`](@ref) or another boundary covers them. A DG mesh must have the same faces at both
-ends of a periodic axis; [`GmshMesher`](@ref) sees to it. For waves at an angle to such an axis see
+Periodic boundaries along the given axes, for example `Periodic(:x, :y)`. The scene repeats along
+these axes, and fields that leave at one end enter at the other. Shapes that cross an end also
+appear at the opposite one. Axes that are not listed end on perfect conductors unless a
+[`CPML`](@ref) or another boundary covers them. A DG mesh has to have the same faces at both ends
+of a periodic axis, which [`GmshMesher`](@ref) ensures. Waves at an angle to such an axis require
 [`BlochPeriodic`](@ref).
 """
 struct Periodic <: AbstractTerm

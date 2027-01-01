@@ -4,9 +4,9 @@
 A material: its instantaneous permittivity ε∞ and its pole laws (see [`Drude`](@ref),
 [`Lorentz`](@ref)).
 
-The name identifies the medium. Two media with the same name must be identical, and media
-are ordered by name in every internal table, so results do not depend on the order in
-which shapes are added to a scene. Poles with zero drive are omitted. They contribute
+The name identifies the medium, and two media with the same name have to be identical. All
+internal tables are ordered by name, so the results do not depend on the order in which
+shapes are added to a scene. Poles with zero drive are omitted, since they contribute
 neither current nor stored energy.
 """
 struct Medium
@@ -55,8 +55,8 @@ end
     permittivity(medium, ω, m) -> 3×3 matrix
 
 The permittivity tensor under the magnetization m = (mˣ, mʸ, mᶻ) of a
-[`VoigtGyrotropy`](@ref), for fields varying as e^(−iωt): a pole with the `omega_c` ω_c has
-the susceptibility S [ω₀² − ω² − iγω + iω ω_c m×]⁻¹.
+[`VoigtGyrotropy`](@ref), for fields varying as e^(−iωt): a pole with the `omega_c` ``ω_c`` has
+the susceptibility S [ω₀² − ω² − iγω + iω ``ω_c`` m×]⁻¹.
 """
 function permittivity(md::Medium, ω::Real, m)
     turn = [0 -m[3] m[2]; m[3] 0 -m[1]; -m[2] m[1] 0]          # m× as a matrix

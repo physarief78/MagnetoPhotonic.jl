@@ -1,6 +1,10 @@
 # Moving setup data to the backend, reductions that work on every backend, and work arrays of kernels.
 
-"Copy a host array to `backend`."
+"""
+    to_device(backend, x)
+
+Copy the host array `x` to `backend`.
+"""
 function to_device(backend, x::AbstractArray)
     y = KernelAbstractions.allocate(backend, eltype(x), size(x))
     copyto!(y, x)
@@ -49,8 +53,11 @@ const Vec4{T} = NTuple{4,VecElement{T}}
 "Convert an immutable bundle of arrays to device kernel views once at setup (no-op on CPU)."
 device_view(backend, x) = x
 
+"The name of a backend for printed summaries. The processor is a `POCLBackend` inside KernelAbstractions."
+backend_name(backend) = backend isa typeof(KernelAbstractions.CPU()) ? "CPU" : string(nameof(typeof(backend)))
+
 "Human-readable hardware name for `backend`."
-device_name(backend) = backend isa typeof(KernelAbstractions.CPU()) ? "CPU ($(Threads.nthreads()) threads)" : string(nameof(typeof(backend)))
+device_name(backend) = backend isa typeof(KernelAbstractions.CPU()) ? "CPU ($(Threads.nthreads()) threads)" : backend_name(backend)
 
 "Theoretical peak global memory bandwidth of `backend` in bytes/s, or `nothing` when unavailable."
 device_peak_bandwidth(backend) = nothing
@@ -98,7 +105,11 @@ send_beside!(::Nothing) = nothing
 wait_beside(::Nothing) = nothing
 bring_beside!(::Nothing) = nothing
 
-"Zero-initialized array of type `T` on `backend`."
+"""
+    device_zeros(backend, T, dims...)
+
+An array of zeros of type `T` on `backend`.
+"""
 device_zeros(backend, ::Type{T}, dims...) where {T} = KernelAbstractions.zeros(backend, T, dims...)
 
 """

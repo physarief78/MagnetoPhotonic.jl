@@ -43,9 +43,9 @@ end
 
 Write an atomic, schema-versioned HDF5 checkpoint of a [`YeeWorkspace`](@ref),
 [`DGWorkspace`](@ref), [`HybridWorkspace`](@ref), [`MagneticState`](@ref) or
-[`SpinState`](@ref) to `path`, returning the resolved file path. Requires `using HDF5`.
-For a distributed workspace, every rank calls this function. The first rank assembles
-and writes the checkpoint. All ranks receive the path as resolved by the writer.
+[`SpinState`](@ref) to `path` and return the resolved file path. Requires `using HDF5`. In a
+distributed workspace, every rank calls this function; the first rank assembles and writes
+the checkpoint, and all ranks receive the path as resolved by the writer.
 
 The file records provenance, simulation clock, geometry summary, canonical unpadded fields,
 adaptive mesh refinement state (if active), all term states (including exact stochastic
@@ -65,15 +65,16 @@ Restore a checkpoint written by [`save_checkpoint`](@ref) in place into an exist
 [`YeeWorkspace`](@ref), [`DGWorkspace`](@ref), [`HybridWorkspace`](@ref),
 [`MagneticState`](@ref) or [`SpinState`](@ref). Requires `using HDF5`.
 
-The default compares model parameters, precision and the grid or root mesh. CPU and
-CUDA workspaces may exchange files without relaxing `check_model`. The manifest digest
-is informational. Configuration checks cannot identify changes in user function bodies.
+By default, the model parameters, the precision and the grid or root mesh are compared. CPU
+and CUDA workspaces may exchange files without relaxing `check_model`. The manifest digest
+is informational. Changes inside user-defined functions cannot be detected.
 
-Only use `check_model = false` after independently verifying compatibility, for example
-when migrating early schema-v1 files without a mesh hash. For workspaces, solver kind,
-dimension, units, time step, real/complex mode and field shapes must still agree.
-Read and layout checks precede field replacement. If a custom restore hook or a device
-transfer fails, discard the target and retry with a fresh workspace.
+`check_model = false` should be used only after compatibility has been verified
+independently, for example when early schema-v1 files without a mesh hash are migrated. For
+workspaces, the solver kind, dimension, units, time step, real or complex mode and field
+shapes still have to agree. All reading and layout checks precede the replacement of the
+fields. If a custom restore hook or a device transfer fails, discard the target and repeat
+the operation with a new workspace.
 """
 function load_checkpoint!(obj::Checkpointable, path::AbstractString; check_model::Bool = true)
     obj isa Union{YeeWorkspace,DGWorkspace} && ranks_of(obj) !== nothing && return load_on_ranks!(obj, String(path); check_model)
@@ -83,8 +84,8 @@ end
 """
     load_checkpoint(path) -> MagneticState or SpinState
 
-Load a self-contained [`MagneticState`](@ref) or [`SpinState`](@ref) checkpoint directly
-from `path` without reconstructing a workspace. Requires `using HDF5`.
+Load a self-contained [`MagneticState`](@ref) or [`SpinState`](@ref) checkpoint from `path`
+without reconstructing a workspace. Requires `using HDF5`.
 
 For workspace checkpoints (`yee`, `dg`, or `hybrid`), use [`resume_from`](@ref) or
 [`load_checkpoint!`](@ref).
@@ -98,13 +99,12 @@ end
                 units = nothing, verbose = false, check_model = true, ranks = nothing, split = nothing) -> workspace
 
 Discretize `model` with `settings` and restore the checkpoint at `path` into the resulting
-workspace, ready to continue stepping with [`step!`](@ref) or [`solve!`](@ref). Requires
+workspace, which can then be advanced with [`step!`](@ref) or [`solve!`](@ref). Requires
 `using HDF5`.
 
-When `precision` or `units` is `nothing`, it is read automatically from the checkpoint's
-`/provenance` group. Pass a different `backend` (for example `CUDABackend()` or `CPU()`) to
-migrate a run across hardware, or other `ranks` ([`mpi_ranks`](@ref)) than those that wrote it: the file is the same for any
-number of them. Only the first rank reads it.
+If `precision` or `units` is `nothing`, it is read from the `/provenance` group of the checkpoint. A different `backend`
+(for example `CUDABackend()` or `CPU()`) moves the run to other hardware. The `ranks` ([`mpi_ranks`](@ref)) may also differ
+from those that wrote the file, since its content does not depend on their number. Only the first rank reads it.
 """
 function resume_from(path::AbstractString, model::MaxwellModel, settings;
                      backend = CPU(), precision::Union{Nothing,PrecisionPolicy} = nothing,
@@ -679,11 +679,11 @@ end
 """
     checkpoint_state(state, ws) -> Dict{String,Any}
 
-Return the mutable state of a term or monitor `state` in workspace `ws` as a dictionary
-mapping field names to host arrays or scalar numbers/booleans/strings for persistent
-checkpointing. Built-in terms and monitors specialize this; custom terms and monitors get
-an automatic fallback for HDF5-compatible numeric arrays, mutable scalar fields and
-scalar references. Implement both hooks for nested state or custom value types.
+Return the mutable state of a term or monitor `state` in workspace `ws` as a dictionary that
+maps field names to host arrays or to scalar numbers, booleans or strings. Built-in terms
+and monitors have their own methods. Custom ones use an automatic fallback for numeric
+arrays compatible with HDF5, mutable scalar fields and scalar references. Nested states and
+custom value types require both hooks to be implemented.
 """
 function checkpoint_state(state, ws)
     return default_checkpoint_state(state)

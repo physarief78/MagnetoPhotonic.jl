@@ -1,7 +1,7 @@
 # Scattering and absorption widths of a curved gold cylinder (R = 80 nm) in a 3.6 × 3.6 µm
 # open scene: comparing YeeFDTD (VolumeAverage and whole_cell_metals) with HybridFDTD_DGTD,
 # which embeds a 0.6 × 0.6 µm curved NodalDGTD box (2.8 % of the area) inside the Yee grid.
-#     julia --project=test/gmsh examples/hybrid_gold_cylinder.jl
+#     julia --project=examples examples/hybrid_gold_cylinder.jl
 using MagnetoPhotonic, Gmsh, Printf
 
 const MP = MagnetoPhotonic

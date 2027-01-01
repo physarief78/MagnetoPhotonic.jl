@@ -56,8 +56,8 @@ An interband critical point (Etchegoin et al. 2006; Vial and Laroche 2008):
 χ(ω) = A Ω \left[\frac{e^{iφ}}{Ω - ω - iΓ} + \frac{e^{-iφ}}{Ω + ω + iΓ}\right],
 ```
 
-with A = `amplitude`, φ = `phase` (rad), and Ω = `omega`, Γ = `gamma` in rad/s. It is a
-Lorentz pole with ω₀² = Ω² + Γ² and γ = 2Γ, whose drive also follows ∂ₜE:
+with A = `amplitude`, φ = `phase` (rad), and Ω = `omega`, Γ = `gamma` in rad/s. It is
+equivalent to a Lorentz pole with ω₀² = Ω² + Γ² and γ = 2Γ whose drive also depends on ∂ₜE:
 ∂ₜ²P + γ ∂ₜP + ω₀² P = S E + S₁ ∂ₜE, with S = 2AΩ(Ω cos φ − Γ sin φ) and S₁ = −2AΩ sin φ.
 """
 struct CriticalPoint <: PoleLaw

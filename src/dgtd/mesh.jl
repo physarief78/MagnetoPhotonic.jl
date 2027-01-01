@@ -1,12 +1,12 @@
 """
     TriangleMesh(points, triangles)
 
-A 2D mesh of triangles: `points` are the vertices (x, y) in m, `triangles` the vertex
-indices of each triangle, in either orientation. The mesh must follow the interfaces of the
-scene: no triangle may straddle two media. Edges on the boundary of the mesh are perfect
-electric conductors, or absorbing behind an absorbing layer (see the `boundary` setting of
-[`NodalDGTD`](@ref)). Where both ends of an edge lie on the circle of a 2D
-[`Sphere`](@ref) and the edge is an interface (or on the boundary of the mesh),
+A 2D mesh of triangles, where `points` are the vertices (x, y) in m and `triangles` the
+vertex indices of each triangle, in either orientation. The mesh has to follow the
+interfaces of the scene, so that no triangle contains two media. Edges on the boundary of
+the mesh are perfect electric conductors, or absorbing behind an absorbing layer (see the
+`boundary` setting of [`NodalDGTD`](@ref)). If both ends of an edge lie on the circle of a
+2D [`Sphere`](@ref) and the edge is an interface or belongs to the boundary of the mesh,
 [`NodalDGTD`](@ref) bends it onto the circle.
 """
 struct TriangleMesh <: DGGeometryMesh
@@ -54,32 +54,34 @@ Base.show(io::IO, m::TriangleMesh) = print(io, "TriangleMesh(", length(m.points)
 """
     RungeKutta()
 
-The default time stepping of [`NodalDGTD`](@ref): one step for all elements, set by the smallest of them, with a low-storage
-Runge–Kutta method of fourth order.
+The default time stepping of [`NodalDGTD`](@ref): a low-storage Runge–Kutta method of fourth order with one step for all
+elements, which the smallest of them determines.
 """
 struct RungeKutta end
 
 """
     ADER_LTS(; levels = 8, overhead = 200)
 
-Local time steps for [`NodalDGTD`](@ref): every element takes steps near its own stability limit, so a few small elements,
-as in the gap between two particles or in a thin film, no longer hold up the others. The steps are Δt, Δt/2, Δt/4, … with at most
-`levels` different ones; those of neighbours differ by at most a factor of two. All elements meet after each Δt, where the monitors
-sample and the magnets take their step. Δt and the number of levels are those that cost the least time, with `overhead` the time to
-start the kernels of one level, in updates of elements. `levels = 1` gives all elements the same step. Monitors never change the steps.
+Local time steps for [`NodalDGTD`](@ref). Every element takes steps close to its own stability limit, so a few small elements, for
+example in the gap between two particles or in a thin film, no longer restrict the others. The steps are Δt, Δt/2, Δt/4, …, with at
+most `levels` different values, and those of neighbouring elements differ by at most a factor of two. All elements are synchronized
+after each Δt, when the monitors sample and the magnets take their step. Δt and the number of levels are chosen to minimize the
+computing time, where `overhead` is the time required to start the kernels of one level, expressed in updates of elements. `levels = 1`
+gives all elements the same step. Monitors do not affect the steps.
 
-A step begins with the rate at which the neighbours of an element change its fields. With that rate the element extrapolates its
+A step begins with the rate at which the neighbours of an element change its fields. With this rate, the element extrapolates its
 fields, and the variables of its poles or of its absorbing layer, by a Taylor series of order degree + 1. Neighbours then exchange the
-fluxes of the time integrals (ADER-DG; Dumbser, Käser and Toro 2007, Geophys. J. Int. 171, 695): what leaves one element enters the
-other, whatever their steps. The Courant factor of `NodalDGTD` scales the limit of each element, 1 to 1.8 times 2/(c μ) with the speed
-c = 1/√ε∞ and the largest eigenvalue μ of its lifted face mass matrix, and the limits from its poles and its layer.
+fluxes of the time integrals (ADER-DG; Dumbser, Käser and Toro 2007, Geophys. J. Int. 171, 695), which ensures that whatever leaves
+one element enters the other, irrespective of their steps. The Courant factor of `NodalDGTD` scales the limit of each element, which
+is 1 to 1.8 times 2/(c μ) with the speed c = 1/√ε∞ and the largest eigenvalue μ of its lifted face mass matrix, as well as the limits
+imposed by its poles and its layer.
 
-The errors are close to those of [`RungeKutta`](@ref), and so is the energy that a wave loses on a coarse mesh: 0.2 % per wavelength at
-degree 3 with 2.7 elements in a wavelength. The total of an [`EnergyLedger`](@ref) drifts more, by 10⁻⁵ to 10⁻² of the largest energy
-in it, less on finer meshes.
+The errors are close to those of [`RungeKutta`](@ref), as is the energy that a wave loses on a coarse mesh: 0.2 % per wavelength at
+degree 3 with 2.7 elements per wavelength. The total of an [`EnergyLedger`](@ref) drifts more strongly, by 10⁻⁵ to 10⁻² of the largest
+energy it contains, and less on finer meshes.
 
-All media, sources, layers, monitors and magnets take local steps, with two exceptions. [`SheetFilmGSTC`](@ref) needs `RungeKutta`;
-a [`VolumetricFilm`](@ref) does not. A [`PointDipole`](@ref) must lie outside dispersive media.
+All media, sources, layers, monitors and magnets support local steps, with two exceptions. [`SheetFilmGSTC`](@ref) requires
+`RungeKutta`, whereas a [`VolumetricFilm`](@ref) does not. A [`PointDipole`](@ref) has to lie outside dispersive media.
 """
 struct ADER_LTS
     levels::Int
@@ -94,38 +96,40 @@ end
 """
     RefinementPolicy(; tolerance = 1e-2, halvings = 3, every = 4, amplitude = nothing, max_elements = nothing)
 
-Let the mesh of a [`NodalDGTD`](@ref) follow the fields: small elements where the fields need them and as long as they do. It takes
-`stepper = ADER_LTS()`.
+Adapts the mesh of a [`NodalDGTD`](@ref) to the fields, with small elements only where and for as long as the fields require them.
+It has to be combined with `stepper = ADER_LTS()`.
 
-In every element the part of the highest degree in the fields says how well the element resolves them. Every `every` longest steps the root mean square
-of that part is compared with √(A² + the mean square of the fields in the element), A being the `amplitude`. Where the ratio is above `tolerance`, or
-will be with the light that arrives from the element beside it, the element is split, together with those that the mesh needs to fit together. Elements that
-have not needed their size for half a period of the light are joined again. The part of degree N is about the error that a polynomial of degree N - 1 would
-make, so the fields themselves are better: with a tolerance of 1e-2 their errors against exact solutions are 4e-4 to 2e-3 between two gold spheres 5 nm apart, and
-1.3e-2 for a pulse that has gone 25 wavelengths.
+In every element, the part of the fields that has the highest degree indicates how well the element resolves them. Every `every` longest steps, the
+root mean square of this part is compared with √(A² + the mean square of the fields in the element), where A is the `amplitude`. If the ratio exceeds
+`tolerance`, or will exceed it because of light arriving from a neighbouring element, the element is split, together with those required to keep the
+mesh conforming. Elements that have not needed their size for half a period of the light are merged again. The part of degree N is approximately the
+error that a polynomial of degree N - 1 would make, so the fields themselves are more accurate. With a tolerance of 1e-2, their errors relative to
+exact solutions are 4e-4 to 2e-3 between two gold spheres 5 nm apart, and 1.3e-2 for a pulse that has travelled 25 wavelengths.
 
-This saves time where a short pulse crosses a long scene, and at sharp edges, where the field has no limit and the mesher does not know which elements have to be small.
-Around smooth curved metals a [`GmshMesher`](@ref) makes small elements by itself, and a fixed mesh does as well.
+Refinement saves time if a short pulse crosses a long scene, and at sharp edges, where the field is unbounded and the mesher cannot predict which
+elements have to be small. Around smooth curved metals, a [`GmshMesher`](@ref) already generates small elements, and a fixed mesh performs equally
+well.
 
-The mesh given to `NodalDGTD` is the coarsest one, and its edges are halved at most `halvings` times. Take one that resolves the light far from small
-structures, above all in absorbing layers, which are not refined. A curved surface keeps the shape that the first mesh gives it, so its `curvature_grading` has to
-suit the accuracy too: for the two spheres 24 is enough, and with 16 the errors stay above 1e-3. Where polynomials cannot follow the field, as at the edges of
-a metal, take more `halvings`.
+The mesh given to `NodalDGTD` is the coarsest one, and its edges are halved at most `halvings` times. It has to resolve the light far from small
+structures, particularly in absorbing layers, which are not refined. A curved surface retains the shape given by the first mesh, so the
+`curvature_grading` also has to match the required accuracy: for the two spheres 24 is sufficient, whereas with 16 the errors remain above 1e-3. Where
+polynomials cannot represent the field, as at the edges of a metal, more `halvings` are advisable.
 
-`amplitude` (V/m) is by default the largest one of the incident waves, or else the largest value of E and Z₀H in the initial field. With a [`PointDipole`](@ref) it has
-to be given.
+By default, `amplitude` (V/m) is the largest amplitude of the incident waves or, in their absence, the largest value of E and Z₀H in the initial
+field. With a [`PointDipole`](@ref) it has to be specified.
 
-The accepted mesh has at most `max_elements` elements. The old mesh stays until the new one is complete.
-On CUDA the estimated array storage for both meshes must fit into 90 % of the memory initially free.
-This estimate excludes temporary allocations during a rebuild. If a proposed refinement exceeds either budget,
-the tolerance is relaxed until there is room again. A coarsening that exceeds the memory budget is skipped.
+The accepted mesh has at most `max_elements` elements. The old mesh is retained until the new one is complete.
+On CUDA, the estimated array storage for both meshes has to fit into 90 % of the memory that was initially
+free; this estimate excludes temporary allocations during a rebuild. If a proposed refinement exceeds either
+limit, the tolerance is relaxed until the mesh fits. A coarsening that exceeds the memory limit is skipped.
 
-Splitting preserves the represented field. Coarsening projects it onto a smaller basis. An [`EnergyLedger`](@ref)
-counts the decrease in stored energy as dissipation. On curved elements quadrature can give a small apparent increase.
-To read fields and results never changes a run. A [`FieldTrace`](@ref) stays at its place, and faces on the surface of a [`FluxSpectrum`](@ref) or
-[`NearToFarMonitor`](@ref) are not joined. The list `ws.refinement.history` of a workspace has the step, the time and the numbers of elements for every change.
+Splitting preserves the represented field, whereas coarsening projects it onto a smaller basis. An [`EnergyLedger`](@ref) counts the resulting
+decrease in stored energy as dissipation. On curved elements, quadrature can produce a small apparent increase. Reading fields and results does not
+affect a run. A [`FieldTrace`](@ref) remains at its position, and faces on the surface of a [`FluxSpectrum`](@ref) or [`NearToFarMonitor`](@ref) are
+not merged. For every change, the list `ws.refinement.history` of a workspace contains the step, the time and the numbers of elements.
 
-Not available yet: magnets that change, [`ModeSource`](@ref), [`SParameterMonitor`](@ref) and films given with `film`.
+Magnets that change, [`ModeSource`](@ref), [`SParameterMonitor`](@ref) and films specified with `film` are not yet
+supported.
 """
 struct RefinementPolicy
     tolerance::Float64
@@ -148,39 +152,41 @@ end
 """
     NodalDGTD(; mesh = GmshMesher(), degree = 4, courant = 0.9, boundary = :auto, film = nothing, stepper = RungeKutta(), refinement = nothing)
 
-Omit `mesh` with `using Gmsh` to generate a conformal mesh from the model.
-Pass a [`GmshMesher`](@ref) to control the grading.
+If `mesh` is omitted and Gmsh is loaded (`using Gmsh`), a conformal mesh is generated from
+the model. A [`GmshMesher`](@ref) controls its grading.
 
-Nodal discontinuous Galerkin time domain on `mesh`: a [`TriangleMesh`](@ref) for 2D scenes
-(Eˣ, Eʸ, Hᶻ) or a [`TetrahedronMesh`](@ref) for 3D scenes (Eˣ, Eʸ, Eᶻ, Hˣ, Hʸ, Hᶻ). Each
-element holds Lagrange polynomials of the given `degree`; neighbours couple through the
-upwind flux, and time advances with a fourth-order low-storage Runge–Kutta method: in 3D
-with [`Float64Precision`](@ref) the fourteen-stage method of Niegemann, Diehl and Busch
-(2012), whose larger stability region allows a step about four times longer on these
-spectra; otherwise the five-stage method of Carpenter and Kennedy (1994), whose small
-coefficients keep the rounding of Float32 fields low. Elements touching a curved interface are curved
-(isoparametric) and use energy-stable weight-adjusted mass inverses (WADG, Chan, Hewett
-and Warburton 2017).
+Nodal discontinuous Galerkin time domain on `mesh`, which is a [`TriangleMesh`](@ref) for 2D scenes
+(Eˣ, Eʸ, Hᶻ) or a [`TetrahedronMesh`](@ref) for 3D scenes (Eˣ, Eʸ, Eᶻ, Hˣ, Hʸ, Hᶻ). Each element
+contains Lagrange polynomials of the given `degree`, and neighbours are coupled through the upwind
+flux. Time advances with a fourth-order low-storage Runge–Kutta method. In 3D with
+[`Float64Precision`](@ref), this is the fourteen-stage method of Niegemann, Diehl and Busch (2012),
+whose larger stability region permits a step about four times longer on these spectra. In all other
+cases it is the five-stage method of Carpenter and Kennedy (1994), whose small coefficients limit the
+rounding errors of Float32 fields. Elements that touch a curved interface are curved (isoparametric)
+and use energy-stable weight-adjusted mass inverses (WADG, Chan, Hewett and Warburton 2017).
 
-The Courant factor scales a Maxwell step estimate from the inscribed radii and
-Lobatto spacing in 2D, or an Arnoldi iteration in 3D. Dispersive media and absorbing
-layers can reduce this step in both dimensions. See the preflight summary for the
-limiting mechanism. Check temporal convergence for the observable of interest.
+The Courant factor scales an estimate of the Maxwell step, which is obtained from the
+inscribed radii and the Lobatto spacing in 2D and from an Arnoldi iteration in 3D.
+Dispersive media and absorbing layers can reduce this step in both dimensions, and the
+preflight summary names the limiting mechanism. Convergence in time should be verified for
+the observable of interest.
 
-`boundary` sets the outer faces of the mesh: `:conductor` (a perfect electric conductor),
-`:absorbing` (zero field outside, the first-order Silver–Müller condition) or `:auto`:
-absorbing behind a [`CPML`](@ref) or [`SphericalPML`](@ref), a conductor elsewhere (for
-example the side walls of a waveguide). Behind a layer the absorbing condition removes the
-part of the wave that crosses it; a conductor would reflect that part back.
+`boundary` determines the outer faces of the mesh: `:conductor` (a perfect electric
+conductor), `:absorbing` (zero field outside, the first-order Silver–Müller condition) or
+`:auto`, which is absorbing behind a [`CPML`](@ref) or [`SphericalPML`](@ref) and a
+conductor elsewhere, for example at the side walls of a waveguide. Behind a layer, the
+absorbing condition removes the part of the wave that crosses it, which a conductor would
+reflect.
 
-`film` says how to treat the thin films of the scene: [`SheetFilmGSTC`](@ref)`()` as sheets,
-which need no element across their thickness, or [`VolumetricFilm`](@ref)`(layers = 2)` with
-layers of flat elements. By default a film is meshed like any other shape.
+`film` determines how the thin films of the scene are treated: [`SheetFilmGSTC`](@ref)`()`
+represents them as sheets, which need no element across their thickness, and
+[`VolumetricFilm`](@ref)`(layers = 2)` uses layers of flat elements. By default, a film is
+meshed like any other shape.
 
-`stepper` = [`ADER_LTS`](@ref)`()` gives each element a time step of its own size. It saves time where a few elements
-are much smaller than the rest.
+`stepper` = [`ADER_LTS`](@ref)`()` gives each element a time step that matches its size, which saves time if a few
+elements are much smaller than the rest.
 
-`refinement` = [`RefinementPolicy`](@ref)`()` lets the mesh follow the fields, with small elements only where and while they are needed.
+`refinement` = [`RefinementPolicy`](@ref)`()` adapts the mesh to the fields, with small elements only where and while they are needed.
 """
 struct NodalDGTD{M<:DGGeometryMesh}
     mesh::M
@@ -497,13 +503,24 @@ function dg_mesh(scene::Scene{2}, settings::NodalDGTD, units::OpticalUnits; peri
         end
     end
 
-    lobatto = lobatto_points(ref.N)
     ε_min = minimum(m.eps_inf for m in media)
-    limit = 2 / 3 * (lobatto[2] - lobatto[1]) * minimum(factors.size) * sqrt(min(1.0, ε_min))
+    limit = triangle_step_factor(ref.N) * minimum(factors.size) * sqrt(min(1.0, ε_min))
     m = DGMesh(ref, mesh, npad, x, y, medium, media, exterior, factors..., mean_positions(ref, (x, y)),
                limit, settings.courant * limit, periodic, nothing, nothing, nothing)
     isempty(sheets) && return m
     return with_film(m, film_mesh!(m, scene, layers, sheets, owners, units))
+end
+
+"""
+    triangle_step_factor(N) -> C
+
+The stable step of the five-stage method on triangles of degree N, over the smallest inscribed radius: 2/3 of the first gap between
+the Lobatto points, and 0.7 and 0.8 times this at degrees 1 and 2. The eigenvalues of the whole operator, on regular and irregular meshes
+of degree 1 to 6, allow at least this step, and 0.987 of it for flat triangles of 1:60. The default `courant = 0.9` leaves 9 % or more.
+"""
+function triangle_step_factor(N)
+    lobatto = lobatto_points(N)
+    return 2 / 3 * (lobatto[2] - lobatto[1]) * (N == 1 ? 0.7 : N == 2 ? 0.8 : 1.0)
 end
 
 "The mean position of the nodes of each element, D × K."

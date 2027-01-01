@@ -1,7 +1,7 @@
-# Light that runs one way through a waveguide with a magnetized film on it is slowed down and
-# absorbed a little differently from light that runs the other way: S₂₁ ≠ S₁₂. A film of GdFeCo,
-# 8 nm thick and 2 µm long, lies on a Si₃N₄ guide in SiO₂ and is magnetized across the guide.
-#     julia --project=test/gmsh examples/one_way_guide.jl
+# In a waveguide with a magnetized film, the phase velocity and the absorption of light depend
+# slightly on its direction of propagation: S₂₁ ≠ S₁₂. In this example, a film of GdFeCo, 8 nm
+# thick and 2 µm long, lies on a Si₃N₄ guide in SiO₂ and is magnetized across the guide.
+#     julia --project=examples examples/one_way_guide.jl
 using MagnetoPhotonic, Gmsh, Printf
 
 silica, nitride = Medium("SiO2"; eps_inf = 2.085), Medium("Si3N4"; eps_inf = 4.0)

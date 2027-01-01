@@ -142,12 +142,14 @@ end
 """
     moved_mesh(mesh, model, θ, θ′; degree = 4, film = nothing) -> mesh
 
-The `mesh` of `model(θ)` for `model(θ′)`, moved as [`design_gradient`](@ref) does it, for the finite differences of a check:
+Return the `mesh` of `model(θ)`, moved to fit `model(θ′)` in the same way as in [`design_gradient`](@ref), for verification
+by finite differences:
 
     f(θ′) = objective(solve!(discretize(model(θ′), NodalDGTD(; mesh = moved_mesh(mesh, model, θ, θ′))); tstop))
 
-The inner points of a mesh have some freedom, and a result changes with their places by as much as it is wrong. This method moves them around all shapes that depend on θ,
-also when θ′ changes only some. For a function that returns several models it gives a tuple of meshes.
+The position of the inner points of a mesh is to some extent arbitrary, and a result varies with it by an amount comparable to its error. This method
+moves the points around all shapes that depend on θ, even if only some of them change with θ′. For a function that returns several models, the result
+is a tuple of meshes.
 """
 function moved_mesh(mesh::DGGeometryMesh, model, θ, θ′; degree::Integer = 4, film = nothing)
     models, x = design_models(model, θ), parameters(θ)
@@ -176,8 +178,8 @@ end
     design_gradient(f, model, θ, settings::NodalDGTD; tstop, backend = CPU(), precision = Float64Precision(), tolerance = 1e-6, verbose = false)
         ->  (; value, gradient, unsettled, results)
 
-The value of an objective and its derivatives by parameters θ of the shapes in the scene, for the price of about three runs, however many
-parameters there are:
+Return the value of an objective and its derivatives with respect to parameters θ of the shapes in the scene, at the cost of about three
+runs irrespective of the number of parameters:
 
 ```julia
 model(θ) = MaxwellModel(Scene(size = (1e-6, 1e-6)) do s
@@ -187,37 +189,38 @@ end; terms, sources, boundaries, monitors = (; middle = FieldSpectrum(position =
 (; value, gradient) = design_gradient(r -> sum(abs2, r.middle.E), model, (gap = 20e-9, radius = 60e-9), NodalDGTD(degree = 4); tstop = 60e-15)
 ```
 
-`model(θ)` returns the [`MaxwellModel`](@ref), or a tuple of models, for parameters θ: a number, an array, or a tuple or named tuple of them. They may set
-the places and sizes of all shapes, in 2D and 3D: radii, gaps, thicknesses, the points of a [`Polygon`](@ref). Nothing else may depend on them. `gradient`
-has the form of θ. A fixed reference model in the tuple contributes its monitor readings without a reverse run.
-The objective `f` takes the results of the monitors as for a [`DesignRegion`](@ref). Where it uses θ itself, add its derivative by hand.
+`model(θ)` returns the [`MaxwellModel`](@ref), or a tuple of models, for parameters θ, which may be a number, an array, or a tuple or named tuple of
+these. The parameters may determine the positions and sizes of all shapes in 2D and 3D, such as radii, gaps, thicknesses and the points of a
+[`Polygon`](@ref), but nothing else may depend on them. `gradient` has the form of θ. A fixed reference model in the tuple contributes its monitor
+readings without a reverse run. The objective `f` receives the results of the monitors as for a [`DesignRegion`](@ref). If it uses θ explicitly, the
+corresponding derivative has to be added by hand.
 
-The mesh follows the shapes with the elements it has ([`moved_mesh`](@ref)), so the surfaces stay curved and exact, and no new mesh adds noise. A
-[`GmshMesher`](@ref) makes the mesh for θ once. In the elements that move, the geometric factors of the curl change. With **q** the light of the first run
-and **μ** that of the second, which goes back from the monitors with the magnetization reversed,
+The existing elements follow the shapes ([`moved_mesh`](@ref)), so the surfaces remain curved and exact, and no remeshing introduces noise. A
+[`GmshMesher`](@ref) generates the mesh for θ once. In the elements that move, the geometric factors of the curl change. With **q** the light of the
+first run and **μ** that of the second, which travels back from the monitors with the magnetization reversed, the derivative is
 
 ```math
 \frac{\partial f}{\partial θ} = \mathrm{Re} \sum_ω \hat{\mathbf μ}^\mathsf{T} \mathsf W \frac{\partial \mathsf L}{\partial θ}\, \hat{\mathbf q} ,
 ```
 
-where ``\mathsf L`` holds the rates of the discrete equations, and ``\mathsf W`` the mass matrices times ε∞ for E and −1 for H. Three things limit the
-accuracy as for a pattern: the light left at `tstop`, the `tolerance` and rounding. A fourth is the time step: the gradient is that for exact steps in time,
-and the error of the steps is usually far below 10⁻⁴.
+where ``\mathsf L`` contains the rates of the discrete equations, and ``\mathsf W`` the mass matrices multiplied by ε∞ for E and by −1 for H. As for a
+pattern, the accuracy is limited by the light that remains at `tstop`, by the `tolerance` and by rounding. The time step is a fourth factor: the
+gradient assumes exact integration in time, and the corresponding error is usually far below 10⁻⁴.
 
-To check it by finite differences, move the mesh with `moved_mesh(mesh, model, θ, θ′)` and choose a long `tstop`. The light left at the end changes its phase
-quickly with the shapes, so a difference of two runs settles later than the gradient: with a gold disk in 2D it was off by 3 · 10⁻³ where the gradient was
-off by 8 · 10⁻⁵.
+To verify the gradient by finite differences, move the mesh with `moved_mesh(mesh, model, θ, θ′)` and choose a long `tstop`. The phase of the light
+that remains at the end varies rapidly with the shapes, so a difference of two runs converges later than the gradient. For a gold disk in 2D, the
+difference deviated by 3 · 10⁻³ at a time when the gradient deviated by 8 · 10⁻⁵.
 
-Surfaces that move must keep away from sources, monitors on surfaces, ports, films and absorbing layers, by at least two elements, because the mesh stays as
-it is there. A magnet may move if its magnetization is uniform. The first run may use [`ADER_LTS`](@ref), with a gradient that is right to about 10⁻⁴. The
-second one takes Runge–Kutta steps.
+Moving surfaces have to remain at least two elements away from sources, monitors on surfaces, ports, films and absorbing layers, because the mesh is
+not changed there. A magnet may move if its magnetization is uniform. The first run may use [`ADER_LTS`](@ref), which limits the accuracy of the
+gradient to about 10⁻⁴. The second run uses Runge–Kutta steps.
 
-If the light changes the magnet of a [`FourTemperatureLLB`](@ref) or a [`DynamicLLG`](@ref), the parameters are the numbers of the sources and of the magnet in place of the shapes,
-and the objective takes the results of a [`MagnetTrace`](@ref) or a [`MagnetSnapshot`](@ref). The method for [`YeeFDTD`](@ref) explains the keyword `steps`.
-On a mesh the `DynamicLLG` source and gyrotropy products use transposed Runge–Kutta stages. When the magnet turns the pole currents,
-the record keeps those currents in the magnetic elements at each stage. The checkpoint spacing accounts for this storage.
-The `FourTemperatureLLB` products use trapezoidal time integration. Check convergence under refinement.
-Both parameter perturbations must preserve the DG time step. A pulse can set this step on a coarse 3D mesh.
+If the light changes the magnet of a [`FourTemperatureLLB`](@ref) or a [`DynamicLLG`](@ref), the parameters describe the sources and the magnet
+instead of the shapes, and the objective receives the results of a [`MagnetTrace`](@ref) or a [`MagnetSnapshot`](@ref). The keyword `steps` is
+explained in the method for [`YeeFDTD`](@ref). On a mesh, the source of the `DynamicLLG` and the gyrotropic products use transposed Runge–Kutta
+stages. If the magnet rotates the pole currents, the record stores those currents in the magnetic elements at each stage, and the checkpoint spacing
+accounts for this storage. The products of the `FourTemperatureLLB` use trapezoidal integration in time, and their convergence should be verified
+under refinement. Both perturbations of a parameter have to preserve the DG time step, which a pulse can determine on a coarse 3D mesh.
 """
 function design_gradient(f, model, θ, settings::NodalDGTD; tstop, steps = nothing, backend = CPU(), precision::PrecisionPolicy = Float64Precision(),
                          units::OpticalUnits = OpticalUnits(), tolerance = 1e-6, verbose::Bool = false, ranks = nothing)

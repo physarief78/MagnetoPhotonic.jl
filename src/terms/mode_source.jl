@@ -10,15 +10,15 @@ incident field in the plane of the port is
 \tilde A(ω) = \sqrt{P}\, σ \sqrt{2π}\; e^{-(ω - ω_0)^2 σ^2 / 2} ,
 ```
 
-and the same with **h** for H, where ω₀ = 2πc₀/`wavelength`, σ = `duration`/(2√ln 2) (`duration` is the
-full width at half maximum of the power), P = `power` is the mean power at the peak of the pulse
-(W, or W/m in 2D) and t₀ = `delay` (s). The profile follows the frequency, so that the whole
-band of the pulse enters the guide and little of it is radiated or sent back.
+with the same expression in **h** for H, where ω₀ = 2πc₀/`wavelength`, σ = `duration`/(2√ln 2)
+(`duration` is the full width at half maximum of the power), P = `power` is the mean power at the peak
+of the pulse (W, or W/m in 2D) and t₀ = `delay` (s). The profile varies with the frequency, so the
+entire band of the pulse enters the guide and little of it is radiated or reflected.
 
-The total field lies on the side of the device; behind the port there is only what comes back.
-This is a [`HuygensSurfaceSource`](@ref) for guided modes. Like that one it reports its work, so an
-[`EnergyLedger`](@ref) can follow it, and on a Yee grid it launches a wave of the grid itself: a mode with the
-profile and the velocity that the grid gives it.
+The total field lies on the side of the device, whereas only returning light is present behind the port. The
+source is the equivalent of a [`HuygensSurfaceSource`](@ref) for guided modes. It likewise reports its work,
+which an [`EnergyLedger`](@ref) includes in its balance, and on a Yee grid it launches a wave of the grid
+itself, that is, a mode with the profile and the velocity that the grid assigns to it.
 """
 struct ModeSource <: AbstractTerm
     port::ModePort

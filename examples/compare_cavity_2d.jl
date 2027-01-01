@@ -1,5 +1,5 @@
-# Same PEC cavity mode and observable on a Yee grid and a triangular DG mesh.
-# Run from the repository with julia --project=. examples/compare_cavity_2d.jl
+# Compares the same PEC cavity mode and observable on a Yee grid and on a triangular DG mesh.
+#     julia --project=examples examples/compare_cavity_2d.jl
 using MagnetoPhotonic
 
 function square_triangles(L, n)

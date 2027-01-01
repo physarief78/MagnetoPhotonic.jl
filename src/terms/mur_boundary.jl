@@ -2,15 +2,15 @@
     MurBoundary()
 
 First-order absorbing boundary of Mur at both ends of a 1D grid. For each transverse
-component of E, at the left end
+component of E, the condition at the left end is
 
 ```math
 E_1^{n+1} = E_2^{n} + \frac{S - 1}{S + 1}\left(E_2^{n+1} - E_1^{n}\right),
 \qquad S = c_0 Δt / Δx ,
 ```
 
-and the same at the right end. It absorbs outgoing waves in vacuum exactly when S = 1.
-The two end cells must be vacuum. In 2D and 3D, use [`CPML`](@ref).
+and correspondingly at the right end. Outgoing waves in vacuum are absorbed exactly if S =
+1. The two end cells have to be vacuum. In 2D and 3D, [`CPML`](@ref) is required instead.
 """
 struct MurBoundary <: AbstractTerm end
 

@@ -1,7 +1,7 @@
-# All-optical switching of a GdFeCo film, 8 nm thick, and its read-out by light, in both solvers. A strong pulse at 800 nm
-# heats the film, and its magnetization reverses within picoseconds. A weak pulse at 532 nm then finds its polarization
-# turned the other way (Faraday effect behind the film, Kerr effect in front of it).
-#     julia --project=test/gmsh examples/switch_and_read.jl
+# All-optical switching of a GdFeCo film with a thickness of 8 nm, and its optical read-out, in both solvers. A strong
+# pulse at 800 nm heats the film, and its magnetization reverses within picoseconds. The polarization of a subsequent weak
+# pulse at 532 nm is then rotated in the opposite sense (Faraday effect behind the film, Kerr effect in front of it).
+#     julia --project=examples examples/switch_and_read.jl
 using MagnetoPhotonic, Gmsh, Printf
 
 const c0 = 299792458.0

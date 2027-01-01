@@ -1,30 +1,31 @@
 @doc raw"""
     DesignRegion(medium; from, to, density, radius = 0, steepness = 0)
 
-The box between the corners `from` and `to` (m), which a `medium` fills in part. At each point it takes the fraction ρ, and the
-shapes added before the region keep the rest:
+A box between the corners `from` and `to` (m) that is partially filled by a `medium`. At each point the medium occupies the
+fraction ρ, and the shapes added before the region occupy the remainder:
 
 ```math
 ε(\mathbf r, ω) = ρ(\mathbf r)\, ε_\mathrm{medium}(ω) + [1 - ρ(\mathbf r)]\, ε_\mathrm{below}(\mathbf r, ω) .
 ```
 
 `density` is an array with one dimension for each axis of the scene and values from 0 to 1. It divides the box into equal cells.
-Its values belong to their centres, and ρ is interpolated linearly between them. With one value along an axis the pattern goes on
-unchanged along it, like one etched through a layer: `density = zeros(40, 60, 1)`.
+The values refer to the centres of these cells, and ρ is interpolated linearly between them. If there is only one value along an
+axis, the pattern is uniform along it, as if etched through a layer: `density = zeros(40, 60, 1)`.
 
-[`design_gradient`](@ref) gives the derivatives of a result by all values of `density`, for a method that looks for the best
-pattern. Two steps between `density` and ρ keep such a pattern simple:
+[`design_gradient`](@ref) returns the derivatives of a result with respect to all values of `density`, which a search for
+the best pattern requires. Two operations between `density` and ρ keep such a pattern simple:
 
-- `radius` (m): each value becomes the mean x of its neighbours, with weights that fall linearly to zero at this distance. Details
-  much smaller than that disappear.
-- `steepness` β: the means are pushed towards 0 and 1,
-  ``ρ = \tfrac12 + \tanh[β(x - \tfrac12)] / [2 \tanh(β/2)]``. Raise β in the course of a search, for example from 4 to 64, until
-  nearly every point holds one medium alone.
+- `radius` (m): each value is replaced by the mean x of its neighbours, with weights that decrease linearly to zero at this
+  distance. Details much smaller than the radius disappear.
+- `steepness` β: the means are driven towards 0 and 1, ``ρ = \tfrac12 + \tanh[β(x - \tfrac12)] / [2 \tanh(β/2)]``. β should be
+  increased in the course of a search, for example from 4 to 64, until almost every point contains a single medium.
 
-A mixture of a metal and a dielectric can absorb more than either of them, so raise β early for a pattern of metal.
+A mixture of a metal and a dielectric can absorb more than either of them. For a metal pattern, β should therefore
+be increased early.
 
-The field `fraction` holds ρ at the centres of the cells. Shapes added after the region cover it. The region needs [`YeeFDTD`](@ref),
-where each site takes ρ at the centre of its box and the mean of ε over it, with [`AnisotropicSubpixel`](@ref) too.
+The field `fraction` contains ρ at the centres of the cells. Shapes added after the region cover it. The region requires
+[`YeeFDTD`](@ref), where each site uses ρ at the centre of its box and the corresponding mean of ε, with
+[`AnisotropicSubpixel`](@ref) as well.
 """
 struct DesignRegion{N} <: Shape
     medium::Medium

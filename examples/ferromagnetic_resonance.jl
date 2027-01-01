@@ -1,7 +1,7 @@
 # The resonance of a ferromagnetic film, 2 µm thick, in a static field. Tilted a little at the start, its magnetization
 # precesses and sends out waves in the gigahertz range, which take energy away. The frequency next to Kittel's formulas,
 #     γ √(B₀ (B₀ + μ₀M_s)) for a film magnetized in its plane,    γ (B₀ − μ₀M_s) for one magnetized along its normal.
-#     julia --project examples/ferromagnetic_resonance.jl
+#     julia --project=examples examples/ferromagnetic_resonance.jl
 using MagnetoPhotonic, Printf
 
 const μ₀, γ = 1.25663706127e-6, 1.76085963023e11

@@ -1,9 +1,10 @@
 """
     MagnetSnapshot(; after = 0, step = 1e-15)
 
-The state of the magnet of a [`FourTemperatureLLB`](@ref) or a [`DynamicLLG`](@ref) at the end of a run, or the time `after` (s) later, when its cells have gone on without light
-in steps of at most `step` (s), as [`evolve!`](@ref) does it. So a short run of the light is enough to see what happens later in the dark. The result holds the [`fields`](@ref)
-of a [`MagneticState`](@ref) or [`SpinState`](@ref). The run itself stays as it is.
+The state of the magnet of a [`FourTemperatureLLB`](@ref) or a [`DynamicLLG`](@ref) at the end of a run, or at the time `after` (s) later, once its
+cells have continued without light in steps of at most `step` (s), as in [`evolve!`](@ref). A short run of the light is therefore sufficient to
+determine the later state in the dark. The result contains the [`fields`](@ref) of a [`MagneticState`](@ref) or [`SpinState`](@ref). The run itself is
+not affected.
 """
 struct MagnetSnapshot <: AbstractMonitor
     after::Float64

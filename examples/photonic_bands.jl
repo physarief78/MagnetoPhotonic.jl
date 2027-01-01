@@ -1,6 +1,6 @@
-# The bands of a square lattice of dielectric rods: for E along the rods next to an expansion in plane waves, and
-# for H along the rods from both solvers.
-#     julia --project=test/gmsh examples/photonic_bands.jl
+# The bands of a square lattice of dielectric rods. For E along the rods they are compared with an expansion in
+# plane waves, and for H along the rods the results of both solvers are compared.
+#     julia --project=examples examples/photonic_bands.jl
 using MagnetoPhotonic, Gmsh, LinearAlgebra, Printf
 
 const c0 = 299792458.0

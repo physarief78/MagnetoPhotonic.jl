@@ -1,18 +1,19 @@
 """
     EnergyLedger(; every = 10, box = nothing, sphere = nothing)
 
-Before the first step and every `every` steps after it, the energy balance of a box: the
-energy stored and dissipated by each term inside it, the energy that has left it through
-its faces, and their sum, which stays constant. A source counts the energy it has put in
-as negative dissipation. In 1D the energies are per unit area (J/m²), in 2D per unit
-length (J/m), in 3D in J.
+Records the energy balance of a box before the first step and every `every` steps
+thereafter: the energy stored and dissipated by each term inside the box, the energy that
+has left through its faces, and their sum, which remains constant. The energy supplied by a
+source counts as negative dissipation. Energies are per unit area (J/m²) in 1D, per unit
+length (J/m) in 2D, and in J in 3D.
 
-`box = (from, to)` gives two opposite corners (m), one coordinate per axis of the scene;
-along an axis that they cover whole, the box spans the scene. With [`NodalDGTD`](@ref),
-`sphere = (center, radius)` (m), in 2D a circle, can replace the box. Without either, the box
-is the whole scene. Absorbing layers ([`CPML`](@ref), [`SphericalPML`](@ref),
-[`MurBoundary`](@ref)) do not report their energy, so they must lie outside the box; every
-other term must report its energy ([`reports_energy`](@ref)).
+`box = (from, to)` specifies two opposite corners (m), with one coordinate per axis of the
+scene. Along an axis that they cover completely, the box spans the scene. With
+[`NodalDGTD`](@ref), `sphere = (center, radius)` (m), a circle in 2D, can replace the box. If
+neither is given, the box is the whole scene. Absorbing layers ([`CPML`](@ref),
+[`SphericalPML`](@ref), [`MurBoundary`](@ref)) do not report their energy and therefore have
+to lie outside the box. All other terms have to report their energy
+([`reports_energy`](@ref)).
 
 The balance is exact on the Yee grid. Each site counts with its [`box_weight`](@ref):
 1 inside the box, ½ on a face. In each step the energy
@@ -24,12 +25,12 @@ the start and the end of the step, H̄ the mean of the two H values on either si
 face, n̂ the outward normal and dA the area of each site, weighted ½ on the edges of the
 face.
 
-On a DG mesh the box is the elements whose centres lie in it. The powers are exact there
-too, and their time integrals are as accurate as the time stepping, of fourth order in Δt. With
-[`ADER_LTS`](@ref) the elements of a box take different steps while the ledger looks once in each longest
-one: the sum then drifts by 10⁻⁵ to 10⁻² of the largest energy, the more the coarser the mesh.
-`LinearMaxwell` dissipates what the upwind flux removes at the jumps between elements, a
-measure of how well the mesh resolves the fields.
+On a DG mesh, the box consists of the elements whose centres lie in it. The powers are exact in this case
+as well, and their time integrals are as accurate as the time stepping, of fourth order in Δt. With
+[`ADER_LTS`](@ref), the elements of a box take different steps while the ledger is evaluated once in each
+longest step. The sum then drifts by 10⁻⁵ to 10⁻² of the largest energy, and more strongly on coarser
+meshes. The dissipation of `LinearMaxwell` is the energy that the upwind flux removes at the jumps
+between elements, which indicates how well the mesh resolves the fields.
 """
 struct EnergyLedger <: AbstractMonitor
     every::Int

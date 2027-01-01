@@ -119,7 +119,7 @@ end
 
 function preflight(io::IO, ws::YeeWorkspace{N}, settings::YeeFDTD, free = nothing) where {N}
     u, g, r = ws.units, ws.grid, ws.raster
-    backend = nameof(typeof(ws.backend))
+    backend = backend_name(ws.backend)
     println(io, "MagnetoPhotonic ", pkgversion(@__MODULE__), " · YeeFDTD $(N)D · ", backend, " · ", ws.precision)
     println(io, "  grid      ", join((describe_axis(u, (g.part === nothing ? g.axes : g.part.axes)[a], AXIS_NAMES[a]) for a in 1:N), "; "),
             eltype(ws.E) <: Complex ? "; complex fields" : "")
@@ -228,7 +228,7 @@ end
 
 function preflight(io::IO, ws::DGWorkspace, settings::NodalDGTD, free = nothing)
     u, m = ws.units, whole(ws.mesh)
-    backend = nameof(typeof(ws.backend))
+    backend = backend_name(ws.backend)
     is3d = m isa DGMesh3D
     label = is3d ? "NodalDGTD 3D (Eˣ, Eʸ, Eᶻ, Hˣ, Hʸ, Hᶻ)" : "NodalDGTD 2D (Eˣ, Eʸ, Hᶻ)"
     noun = is3d ? "tetrahedra" : "triangles"

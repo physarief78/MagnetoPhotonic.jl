@@ -10,13 +10,13 @@ end
 """
     TetrahedronMesh(points, tetrahedra)
 
-A 3D mesh of tetrahedra: `points` are the vertices (x, y, z) in m, `tetrahedra` the four
-vertex indices of each tetrahedron, in either orientation (reoriented to positive volume).
-The mesh must follow the interfaces of the scene: no tetrahedron may straddle two media.
-Faces on the outer boundary of the mesh are perfect electric conductors, or absorbing behind
-an absorbing layer (see the `boundary` setting of [`NodalDGTD`](@ref)).
-Material interfaces and outer faces on a sphere or the side of a cylinder are
-elevated to the requested degree by projecting nodes onto the analytic surface.
+A 3D mesh of tetrahedra, where `points` are the vertices (x, y, z) in m and `tetrahedra` the
+four vertex indices of each tetrahedron, in either orientation (reoriented to positive
+volume). The mesh has to follow the interfaces of the scene, so that no tetrahedron contains
+two media. Faces on the outer boundary of the mesh are perfect electric conductors, or
+absorbing behind an absorbing layer (see the `boundary` setting of [`NodalDGTD`](@ref)).
+Material interfaces and outer faces on a sphere or the side of a cylinder are elevated to
+the requested degree by projecting nodes onto the analytic surface.
 """
 struct TetrahedronMesh <: DGGeometryMesh
     points::Vector{NTuple{3,Float64}}

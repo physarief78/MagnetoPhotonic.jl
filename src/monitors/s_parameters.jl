@@ -8,18 +8,18 @@ The scattering parameters between the [`ModePort`](@ref)s of a device, at the gi
 S_i(ω) = \frac{b_i(ω)}{a(ω)} ,
 ```
 
-with a the amplitude of the mode the source launches and bᵢ that of the mode which leaves the
-device at port i, both at the planes of the ports, for fields varying as e^(−iωt). The modes
-carry the power 1, so |Sᵢ|² is the fraction of the power that leaves through port i. The
-amplitude of one mode is measured with the mode of the reversed magnetization that runs the
-other way (Lorentz reciprocity), which holds for lossy and magnetized guides too.
+where a is the amplitude of the mode that the source launches and bᵢ that of the mode that
+leaves the device at port i, both at the planes of the ports, for fields varying as e^(−iωt).
+The modes carry the power 1, so |Sᵢ|² is the fraction of the power that leaves through port
+i. The amplitude of a mode is measured with the counter-propagating mode of the reversed
+magnetization (Lorentz reciprocity), which is also valid for lossy and magnetized guides.
 
-`ports` is a NamedTuple, such as `(in = ModePort(...), out = ModePort(...))`. The result has the
-`wavelength`, `S` with one entry for each port, and the effective indices `index_in` and
-`index_out` of the modes that enter and leave the device there: vectors over the wavelengths,
-or matrices (wavelengths × modes) for a port with several `modes`. In S₂₁ the first index is
-the port of the entry and the second that of the source; drive the other port in a second run
-to get S₁₂.
+`ports` is a NamedTuple, such as `(in = ModePort(...), out = ModePort(...))`. The result
+contains the `wavelength`, `S` with one entry for each port, and the effective indices
+`index_in` and `index_out` of the modes that enter and leave the device there. These are vectors
+over the wavelengths, or matrices (wavelengths × modes) for a port with several `modes`. In S₂₁
+the first index denotes the port of the entry and the second that of the source, so S₁₂ requires
+a second run with the other port driven.
 """
 struct SParameterMonitor{P<:NamedTuple} <: AbstractMonitor
     ports::P

@@ -8,28 +8,29 @@
 
 The cross-section of a waveguide in the plane `axis` = `position` (m), for a
 [`ModeSource`](@ref) and an [`SParameterMonitor`](@ref). Both use the guided modes of the
-materials the plane cuts, with the full permittivity tensor of a magnetized medium, so modes
-that run in opposite directions may differ.
+materials that the plane intersects, with the full permittivity tensor of a magnetized
+medium, so modes that propagate in opposite directions may differ.
 
 - `direction`: +1 if the device lies on the side of larger coordinates, −1 if it lies on the
-  other side. A mode enters the device along `direction` and leaves it the other way.
-- `modes`: how many modes to use, those whose effective index is closest to `index`. The
-  default `index` is the largest refractive index of a transparent medium in the port, which
-  puts the fundamental mode first.
-- `window = (from, to)`: the part of the plane that belongs to the port, two opposite corners
-  with one coordinate (m) for each axis across the guide, numbers in 2D. By default the port
-  reaches across the scene, up to the absorbing layers.
+  other side. A mode enters the device along `direction` and leaves it in the opposite
+  direction.
+- `modes`: the number of modes to use, selected by the distance of their effective index from
+  `index`. The default `index` is the largest refractive index of a transparent medium in the
+  port, which places the fundamental mode first.
+- `window = (from, to)`: the part of the plane that belongs to the port, given by two
+  opposite corners with one coordinate (m) for each axis across the guide, which are numbers
+  in 2D. By default the port extends across the scene, up to the absorbing layers.
 
-The guide must go on unchanged on both sides of the port. The port ends at a conductor, at a
-periodic axis or, elsewhere, where the field is taken as zero: leave enough room for the mode to
-decay. [`guided_modes`](@ref) returns the modes.
+The guide has to continue unchanged on both sides of the port. The port ends at a conductor, at
+a periodic axis or otherwise at a boundary where the field is assumed to be zero, which requires
+sufficient space for the mode to decay. [`guided_modes`](@ref) returns the modes.
 
-With [`NodalDGTD`](@ref) the plane needs element faces. [`GmshMesher`](@ref) places them there; a
-mesh of your own must have them. A thin film along the guide may cross the port, as a
-[`SheetFilmGSTC`](@ref) too. With [`YeeFDTD`](@ref) the port moves to the nearest nodes, and the
-modes are those of the grid, with its numerical dispersion: a uniform guide sends nothing back
-beyond rounding errors. In 2D such a grid holds the modes of both polarizations, so ask for
-`modes = 2` to get the fundamental mode of each.
+With [`NodalDGTD`](@ref), element faces have to lie in the plane. [`GmshMesher`](@ref) places
+them there, and a user-supplied mesh has to contain them. A thin film along the guide may cross
+the port, also as a [`SheetFilmGSTC`](@ref). With [`YeeFDTD`](@ref), the port is moved to the
+nearest nodes, and the modes are those of the grid, including its numerical dispersion, so a
+uniform guide reflects nothing beyond rounding errors. In 2D, such a grid contains the modes of
+both polarizations, and `modes = 2` is required to obtain the fundamental mode of each.
 """
 struct ModePort
     position::Float64
@@ -274,19 +275,19 @@ end
 """
     guided_modes(ws, port; wavelength, direction = port.direction) -> Vector
 
-The modes of a [`ModePort`](@ref) at one `wavelength` (m): `port.modes` of them, that run along
-+`axis` or −`axis` for `direction` = ±1. Each is a NamedTuple with
+Return the modes of a [`ModePort`](@ref) at one `wavelength` (m), `port.modes` in number, which
+propagate along +`axis` or −`axis` for `direction` = ±1. Each mode is a NamedTuple with
 
 - `index`: the effective index, n = `direction` β c₀/ω for fields ∝ e^{i(βx − ωt)}. Im n > 0 if the
-  mode decays along its way;
+  mode decays along its direction of propagation;
 - `E` (V/m) and `H` (A/m): its complex fields in the plane of the port, points × 3 × faces, for a
-  power of 1 W (in 2D 1 W/m). Where E across the guide is largest, its largest component is
-  real and positive;
+  power of 1 W (in 2D 1 W/m). Where E across the guide is largest, its largest component is real
+  and positive;
 - `position` (m): of these points, points × axes of the scene × faces.
 
-The points are the nodes of the element faces on a DG mesh. On a Yee grid they are the nodes of
-the grid in the port, all in one face, first along the first axis across the guide; each component
-is interpolated to them from its own places.
+On a DG mesh, the points are the nodes of the element faces. On a Yee grid, they are the nodes of
+the grid in the port, all in one face and ordered along the first axis across the guide first.
+Each component is interpolated to these points from its own positions.
 """
 guided_modes(ws, port::ModePort; wavelength, direction = port.direction) = port_modes(ws, port, to_si(wavelength, Length()), checked_direction(direction))
 

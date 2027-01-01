@@ -7,18 +7,19 @@ A point electric dipole at `position` (m), oriented along `polarization`, with t
 p(t) = p_0\, e^{-τ^2 / 2σ^2} \cos(ω_0 τ), \qquad τ = t - t_0 ,
 ```
 
-where p₀ = `moment` (C m in 3D; per unit length, C, in 2D; per unit area, C/m, in 1D),
-ω₀ = 2πc₀/`wavelength`, σ = `duration`/(2√ln 2) and t₀ = `delay` (s). On a Yee grid its
-current J = ṗ / V is placed on the E site nearest to `position`, of volume V; on a DG mesh
-it is a point source inside one element. As p returns to zero, no static charge is left
-behind. The dipole reports the energy it puts into the field, so an [`EnergyLedger`](@ref)
-can follow it.
+where p₀ = `moment` (C m in 3D; per unit length, C, in 2D; per unit area, C/m, in 1D), ω₀ =
+2πc₀/`wavelength`, σ = `duration`/(2√ln 2) and t₀ = `delay` (s). On a Yee grid, its current
+J = ṗ / V is placed on the E site nearest to `position`, of volume V. On a DG mesh, it is a
+point source inside one element. Since p returns to zero, no static charge remains. The
+dipole reports the energy that it supplies to the field, which an [`EnergyLedger`](@ref)
+includes in its balance.
 
-On a DG mesh the upwind flux also takes energy from the near field, which no mesh resolves
-at the dipole itself, and the more the finer the mesh. The dipole has to supply it. Take the
-power that a dipole radiates from a [`FluxSpectrum`](@ref) around it, two or more elements
-away, or from the outflow of a ledger, and not from the energy it puts in. With [`ADER_LTS`](@ref) the dipole must
-lie outside dispersive media, and the elements up to two faces away take a quarter of their usual step.
+On a DG mesh, the upwind flux also removes energy from the near field, which no mesh resolves at the dipole
+itself. This loss increases as the mesh becomes finer, and the dipole has to supply it. The radiated power should
+therefore be obtained from a [`FluxSpectrum`](@ref) around the dipole at a distance of at least two elements, or
+from the outflow of a ledger, and not from the energy that the dipole supplies. With [`ADER_LTS`](@ref), the
+dipole has to lie outside dispersive media, and the elements up to two faces away take a quarter of their usual
+step.
 """
 struct PointDipole <: AbstractTerm
     position::Vector{Float64}
@@ -38,16 +39,17 @@ end
 @doc raw"""
     dipole_spectrum(dipole, wavelengths; index = 1) -> Vector
 
-The energy that a [`PointDipole`](@ref) radiates in a uniform medium of the refractive `index` n, at the
-`wavelengths` (m) and in the units of [`FluxSpectrum`](@ref):
+Return the energy that a [`PointDipole`](@ref) radiates in a uniform medium of the refractive `index` n,
+at the `wavelengths` (m) and in the units of [`FluxSpectrum`](@ref):
 
 ```math
 \frac{μ_0 n ω^4 |\tilde p|^2}{6π c_0}\ \text{in 3D}, \qquad
 \frac{μ_0 ω^3 |\tilde p|^2}{8}\ \text{in 2D } (\text{twice that along } z), \qquad \frac{μ_0 c_0 ω^2 |\tilde p|^2}{2n}\ \text{in 1D}.
 ```
 
-A flux divided by it is a Purcell factor. The flux out of a small box around the dipole alone counts
-all the light it emits, and the flux out of a box around the whole structure the light that gets away.
+A flux divided by this quantity is a Purcell factor. The flux out of a small box that contains only
+the dipole comprises all the light it emits, whereas the flux out of a box around the whole structure
+comprises the light that escapes.
 """
 function dipole_spectrum(d::PointDipole, wavelengths; index = 1)
     σ, ω₀, D = d.duration / (2 * sqrt(log(2))), 2π * c₀ / d.wavelength, length(d.position)

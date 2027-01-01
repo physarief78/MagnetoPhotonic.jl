@@ -4,19 +4,20 @@
 """
     MagneticState(magnet = Ferrimagnet(); cells = 1, volume = 1e-24, initial = :up, seed = 1)
 
-The temperatures and magnetizations of the cells of a magnet, on the host. [`magnetic_state`](@ref) takes
-one from a run with a [`FourTemperatureLLB`](@ref). This constructor makes `cells` separate cells, each with
-`volume` (m³) of the magnet.
+The temperatures and magnetizations of the cells of a magnet, stored on the host. [`magnetic_state`](@ref)
+extracts such a state from a run with a [`FourTemperatureLLB`](@ref). This constructor creates `cells`
+separate cells, each with `volume` (m³) of the magnet.
 
-A state can
+A state has three uses:
 
-- evolve on its own, `evolve!(state, duration; power)`: cooling after a pulse, or a study without light;
-- start another run, `FourTemperatureLLB(medium; initial = state, …)`, on any grid or mesh with the
-  same magnetic cells;
-- turn the light while it stays as it is, `VoigtGyrotropy(magnetization = state)`: a probe.
+- `evolve!(state, duration; power)` advances it on its own, for cooling after a pulse or a study without
+  light;
+- `FourTemperatureLLB(medium; initial = state, …)` starts another run from it, on any grid or mesh with
+  the same magnetic cells;
+- `VoigtGyrotropy(magnetization = state)` uses it as a static magnetization, for a probe.
 
-[`fields`](@ref)`(state)` gives its values. Where the electrons of a cell have cooled below 0.92 T_C, the
-switching rule starts anew in the next run, ready for another pulse.
+[`fields`](@ref)`(state)` returns its values. Where the electrons of a cell have cooled below ``0.92\\,T_C``,
+the switching rule is reset in the next run and can respond to another pulse.
 """
 mutable struct MagneticState
     const medium::Union{Nothing,Medium}
@@ -46,8 +47,8 @@ Base.show(io::IO, s::MagneticState) = print(io, "MagneticState of $(length(s.cel
 """
     magnetic_state(ws) -> MagneticState or SpinState
 
-The state of the magnet of a run: a [`MagneticState`](@ref) from a [`FourTemperatureLLB`](@ref), with all the light absorbed so
-far, or a [`SpinState`](@ref) from a [`DynamicLLG`](@ref). The run itself stays as it is.
+Return the state of the magnet of a run: a [`MagneticState`](@ref) from a [`FourTemperatureLLB`](@ref), which includes all the
+light absorbed so far, or a [`SpinState`](@ref) from a [`DynamicLLG`](@ref). The run itself is not affected.
 """
 function magnetic_state(ws)
     s = magnet_of(ws.states)
@@ -135,10 +136,10 @@ along_scene(v, axis) = ntuple(a -> v[mod1(a - axis + 1, 3)], 3)
 """
     fields(state::MagneticState)
 
-The values in the cells of a magnet: their centres `x`, `y`, `z` (m) and `volume` (m³) of magnet; the temperatures
-`Te`, `Tl`, `Ts_TM`, `Ts_RE` (K); the magnetizations of the sublattices `m_TM`, `m_RE` and `m`, the one that turns the
-light, 3 × cells along the axes of the scene; and the heat `absorbed` from the light and `lost` to the substrate (J/m³). `t`
-is the time (s).
+Return the values in the cells of a magnet: their centres `x`, `y`, `z` (m) and the `volume` (m³) of magnet; the
+temperatures `Te`, `Tl`, `Ts_TM`, `Ts_RE` (K); the magnetizations of the sublattices `m_TM` and `m_RE`, and `m`, which acts
+on the light, as 3 × cells along the axes of the scene; and the heat `absorbed` from the light and `lost` to the substrate
+(J/m³). `t` is the time (s).
 """
 function fields(s::MagneticState)
     centre = [cell_centre(s.grid, c) for c in s.number]
@@ -168,11 +169,11 @@ magnet_time(s::FourTemperatureLLBState, ws) = s.done * time_step(ws)
 """
     evolve!(state, duration; power = nothing, step = 1e-16, noise = false, smooth = false, every = duration / 200, backend = CPU())
 
-Let the cells of a [`MagneticState`](@ref) evolve by `duration` (s) in steps of at most `step` (s), without light or
-with the absorbed power `power(t)` (W/m³) in every cell, t (s) from now on. Returns the means over the volume of the
-magnet at every multiple of `every` (s): the time `t`, the temperatures `Te`, `Tl`, `Ts_TM`, `Ts_RE` (K), the easy-axis
-components `m_TM` and `m_RE`, and the heat `absorbed` and `lost` to the substrate (J/m³). A pulse needs the steps of 0.1 fs. While a
-magnet cools, 1 to 4 fs are enough. `noise` and `smooth` are those of the [`FourTemperatureLLB`](@ref).
+Advance the cells of a [`MagneticState`](@ref) by `duration` (s) in steps of at most `step` (s), without light or with the absorbed
+power `power(t)` (W/m³) in every cell, where t (s) is counted from the present. The function returns the means over the volume of
+the magnet at every multiple of `every` (s): the time `t`, the temperatures `Te`, `Tl`, `Ts_TM`, `Ts_RE` (K), the easy-axis
+components `m_TM` and `m_RE`, and the heat `absorbed` and `lost` to the substrate (J/m³). A pulse requires steps of 0.1 fs, whereas
+1 to 4 fs are sufficient while a magnet cools. `noise` and `smooth` have the same meaning as in the [`FourTemperatureLLB`](@ref).
 """
 function evolve!(state::MagneticState, duration; power = nothing, step = 1e-16, noise::Bool = false, smooth::Bool = false, every = nothing, backend = CPU())
     T = to_si(duration, Time())

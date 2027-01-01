@@ -11,8 +11,8 @@ number or a 1-tuple in 1D, a 2-tuple in 2D, a 3-tuple in 3D. Add shapes with
         add!(s, Sphere(silver; center = (1e-6, 1e-6, 3e-6), radius = 0.2e-6))
     end
 
-Where shapes overlap, the shape added last wins, except for a [`DesignRegion`](@ref), which mixes with those below it.
-Media are identified by their names.
+Where shapes overlap, the shape added last takes precedence, with the exception of a [`DesignRegion`](@ref), which
+mixes with those below it. Media are identified by their names.
 """
 struct Scene{N}
     size::NTuple{N,Float64}
@@ -47,7 +47,7 @@ dimension(::Scene{N}) where {N} = N
 """
     add!(scene, shape)
 
-Add a shape to the scene. It covers the shapes added before it where they overlap.
+Add a shape to the scene. Where it overlaps shapes added before it, it covers them.
 """
 function add!(scene::Scene{N}, shape::Shape) where {N}
     d = shape_dimension(shape)

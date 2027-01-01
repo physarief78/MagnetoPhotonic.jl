@@ -1,11 +1,11 @@
-# Coherent optical excitation of a standing spin wave (magnon) in a garnet film on a gold mirror.
-# A circularly polarized pulse enters the film and acts on its magnetization through the inverse Faraday effect.
-# Reflection from the gold mirror forms a standing optical wave inside the film, whose wavelength sets where the
-# optical torque peaks across the 20 exchange-coupled magnetic cells. After 20 ps of dark precession, project m_y
-# onto the first standing mode. Use the square of this component at that instant as the design objective.
-# First tune the wavelength and duration at fixed fluence.
-# Then study ten independent sensitivities for a film with a small initial tilt.
-#     julia -t auto --project examples/magnon_design.jl
+# Coherent optical excitation of a standing spin wave (magnon) in a garnet film on a gold mirror. A circularly
+# polarized pulse enters the film and acts on its magnetization through the inverse Faraday effect. Reflection
+# from the gold mirror forms a standing optical wave inside the film, whose wavelength determines where the
+# optical torque peaks across the 20 exchange-coupled magnetic cells. After 20 ps of precession in the dark, m_y
+# is projected onto the first standing mode, and the square of this component at that instant serves as the
+# design objective. The wavelength and the duration are first tuned at fixed fluence. Ten independent
+# sensitivities are then studied for a film with a small initial tilt.
+#     julia -t auto --project=examples examples/magnon_design.jl
 using MagnetoPhotonic, Printf
 
 const ε₀, c₀ = 8.8541878128e-12, 299_792_458.0

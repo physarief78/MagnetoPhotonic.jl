@@ -39,17 +39,6 @@ function box_mode_error(mesh::MP.DGGeometryMesh, D; degree, stepper)
     return (D == 2 ? dg_error : dg3d_error)(ws, exact), ws
 end
 
-"Puts numbers without any order between -1 and 1 at the nodes of a workspace."
-function set_noise!(ws)
-    q = zeros(size(ws.q))
-    for k in 1:MP.nelements(ws.mesh), c in axes(q, 2), i in 1:MP.nnodes(ws.mesh)
-        q[i, c, k] = 2mod(sin(12.9898i + 78.233c + 37.719k) * 43758.5453, 1) - 1
-    end
-    copyto!(ws.q, eltype(ws.q).(q))
-    MP.fill_halo!(ws)
-    return ws
-end
-
 "The integrals of the components of H over a mesh, in internal units."
 function magnetic_flux(ws)
     m, Np = ws.mesh, MP.nnodes(ws.mesh)

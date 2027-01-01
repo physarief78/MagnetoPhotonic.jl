@@ -14,15 +14,15 @@ fraction ``f``, its currents enter Ampère's law as ``ε_∞ ∂_t E = ∇ × H 
 
 Drude and Lorentz poles store the energy ``\sum f (J^2 + ω_0^2 P^2) / 2S`` and dissipate the
 power ``\sum f γ J^2 / S``, which other terms on the Yee grid can read as `:absorbed_power`,
-one value per (site, medium) entry. A critical point has no such split: at low frequencies its
-own Im χ can be negative, although that of the whole medium is not. Its whole work E·J counts
-as dissipated, so the energy it gives back shows as a decrease. Averaged over a pulse this is
-the absorbed energy.
+with one value per (site, medium) entry. A critical point permits no such separation: at low
+frequencies its own Im χ can be negative, although that of the whole medium is not. Its entire
+work E·J is counted as dissipation, so the energy that it returns appears as a decrease.
+Averaged over a pulse, this quantity equals the absorbed energy.
 
 `damping_scale = :name` multiplies the damping γ of every pole of an entry by a factor that
-another term provides as `:name`, taken from the previous step. This coupling and the
-absorbed-power output are available on Yee grids only. The coupling refuses critical points,
-whose S and ω₀² depend on their damping too.
+another term provides as `:name`, taken from the previous step. This coupling and the output
+of the absorbed power are available only on Yee grids. The coupling does not accept critical
+points, because their S and ω₀² also depend on the damping.
 """
 Base.@kwdef struct DispersivePoles <: AbstractTerm
     damping_scale::Union{Nothing,Symbol} = nothing

@@ -1,6 +1,6 @@
-# A dipole beside a silicon sphere: how much more light it emits than alone (the Purcell factor), next to the
-# exact series, and where that light goes.
-#     julia --project=test/gmsh examples/dipole_beside_sphere.jl
+# The emission of a dipole beside a silicon sphere relative to that of an isolated dipole (the Purcell
+# factor), compared with the exact series, and the distribution of the emitted light.
+#     julia --project=examples examples/dipole_beside_sphere.jl
 using MagnetoPhotonic, Printf
 
 L, ε, radius, gap = 1.0e-6, 12.25, 100e-9, 65e-9                  # the dipole lies on a site of Eᶻ, in the middle of a cell

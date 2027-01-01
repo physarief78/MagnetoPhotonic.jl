@@ -5,17 +5,19 @@
     SpinState(; saturation, damping, cell, count = (1, 1, 1), periodic = (false, false, false), energies = (),
               initial = (0, 0, 1), demagnetization = (0, 0, 0), temperature = 0, seed = 1)
 
-The magnetization of the cells of a ferromagnet, on the host. [`magnetic_state`](@ref) takes one from a run with a
-[`DynamicLLG`](@ref). This constructor makes a block of `count` cells of the size `cell` (m) with its corner at the origin; the
-other keywords are those of `DynamicLLG`.
+The magnetization of the cells of a ferromagnet, stored on the host. [`magnetic_state`](@ref) extracts such a state from a run
+with a [`DynamicLLG`](@ref). This constructor creates a block of `count` cells of the size `cell` (m) with its corner at the
+origin. The other keywords are those of `DynamicLLG`.
 
-A state can
+A state has three uses:
 
-- evolve on its own, `evolve!(state, duration; step)`: the slow motion after a pulse, or a study without light;
-- start another run, `DynamicLLG(medium; initial = state, …)`, on any grid or mesh with the same magnetic cells;
-- turn the light while it stays as it is, `VoigtGyrotropy(magnetization = state)`: a probe.
+- `evolve!(state, duration; step)` advances it on its own, for the slow motion after a pulse or a study without
+  light;
+- `DynamicLLG(medium; initial = state, …)` starts another run from it, on any grid or mesh with the same
+  magnetic cells;
+- `VoigtGyrotropy(magnetization = state)` uses it as a static magnetization, for a probe.
 
-[`fields`](@ref)`(state)` gives its values.
+[`fields`](@ref)`(state)` returns its values.
 """
 mutable struct SpinState{L<:SpinLaw}
     const medium::Union{Nothing,Medium}
@@ -64,8 +66,9 @@ largest_magnetization(::VoigtGyrotropy{<:SpinState}, model, m, units) = 1.0
 """
     fields(state::SpinState)
 
-The values in the cells of a ferromagnet: their centres `x`, `y`, `z` (m), the `volume` (m³) of magnet in them and the unit
-vectors `m`, 3 × cells; `energy` is that of all cells (J), with their stray field from the demagnetizing factors. `t` is the time (s).
+Return the values in the cells of a ferromagnet: their centres `x`, `y`, `z` (m), the `volume` (m³) of magnet in them and the unit
+vectors `m`, 3 × cells. `energy` is that of all cells (J), including their stray field from the demagnetizing factors. `t` is the time
+(s).
 """
 function fields(s::SpinState)
     centre = [cell_centre(s.grid, c) for c in s.number]
@@ -84,9 +87,10 @@ end
 """
     evolve!(state::SpinState, duration; step, every = duration / 200, backend = CPU())
 
-Let a ferromagnet evolve by `duration` (s) in steps of at most `step` (s), without light: its energies, the stray field of the
-demagnetizing factors, the damping and, at a temperature above zero, the heat bath move it. Returns the means over the volume of the magnet at
-every multiple of `every` (s): the time `t`, the components `mx`, `my`, `mz` and the energy `lost` to the damping (J/m³).
+Advance a ferromagnet by `duration` (s) in steps of at most `step` (s), without light. Its motion is determined by its energies, the stray
+field of the demagnetizing factors, the damping and, at a temperature above zero, the heat bath. The function returns the means over the
+volume of the magnet at every multiple of `every` (s): the time `t`, the components `mx`, `my`, `mz` and the energy `lost` to the damping
+(J/m³).
 """
 function evolve!(state::SpinState, duration; step, every = nothing, backend = CPU())
     T = to_si(duration, Time())

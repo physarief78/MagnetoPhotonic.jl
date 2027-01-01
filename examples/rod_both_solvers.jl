@@ -1,5 +1,5 @@
-# The scattering width of a dielectric rod from both solvers, on one model.
-#     julia --project=test/gmsh examples/rod_both_solvers.jl
+# The scattering width of a dielectric rod, obtained from both solvers with a single model.
+#     julia --project=examples examples/rod_both_solvers.jl
 using MagnetoPhotonic, Gmsh, Printf
 
 const c0, Z0 = 299792458.0, 376.730313412

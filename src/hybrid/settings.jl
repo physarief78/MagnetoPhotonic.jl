@@ -3,10 +3,10 @@
 """
     HybridFDTD_DGTD(; yee, dg = NodalDGTD(), box, padding = 3)
 
-Two-way hybrid solver combining an outer [`YeeFDTD`](@ref) grid with an embedded
-[`NodalDGTD`](@ref) mesh inside `box = (from, to)` (m), in 2D or 3D.
+A bidirectionally coupled hybrid solver that combines an outer [`YeeFDTD`](@ref) grid with
+an embedded [`NodalDGTD`](@ref) mesh inside `box = (from, to)` (m), in 2D or 3D.
 
-One [`MaxwellModel`](@ref) compiles onto both solvers automatically:
+A single [`MaxwellModel`](@ref) is discretized for both solvers automatically:
 
 - `yee`: [`YeeFDTD`](@ref) settings for the outer grid covering the whole scene.
 - `dg`: [`NodalDGTD`](@ref) settings for the inner box. Pass a [`GmshMesher`](@ref)
@@ -28,17 +28,19 @@ integer submultiple `Δt_dg = Δt_yee / (2 m_half)` so that `H` at `t + Δt_yee/
 
 Curved scatterers, dispersive metals, thin films ([`SheetFilmGSTC`](@ref) or
 [`VolumetricFilm`](@ref)) and magnets ([`FourTemperatureLLB`](@ref), [`DynamicLLG`](@ref))
-inside the box must stay clear of the coupling collar. Straight non-dispersive structures
-(such as dielectric waveguides) may cross the coupling faces. Use `VolumeAverage()` where
-anisotropic subpixel tensor sites would intersect the field transfer.
+inside the box have to remain clear of the coupling collar. Straight non-dispersive
+structures, such as dielectric waveguides, may cross the coupling faces. `VolumeAverage()`
+is required where sites of the anisotropic subpixel tensor would otherwise lie in the region
+of the field transfer.
 
-With `SheetFilmGSTC()` the box must span a periodic axis in every direction along
-the film. The sheet gap runs across the patch even where the film material ends.
-Use `VolumetricFilm()` or mesh the thickness explicitly for a closed patch.
+With `SheetFilmGSTC()`, the box has to span a periodic axis in every direction along the
+film, because the gap of the sheet extends across the patch even where the film material
+ends. For a finite film, use `VolumetricFilm()` or resolve the thickness explicitly.
 
-The collar interpolates fields and can dissipate energy. Check convergence with mesh
-resolution and patch placement for long-lived resonances. An [`EnergyLedger`](@ref)
-measures a region within one solver and cannot span the interface.
+The collar interpolates fields and can dissipate energy. For long-lived resonances,
+convergence with respect to the mesh resolution and the position of the patch should be
+verified. An [`EnergyLedger`](@ref) covers a region within one solver and cannot span the
+interface.
 """
 struct HybridFDTD_DGTD{Y<:YeeFDTD,D<:NodalDGTD,N}
     yee::Y

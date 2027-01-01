@@ -106,7 +106,7 @@ end
 function warn_curved_metal(scene, grid)
     metals = unique(last(found) for found in curved_metals(scene, grid) if found !== nothing)
     isempty(metals) || @warn "A curved or slanted surface of $(join(metals, ", ")) crosses Yee cells, which then mix metal with its " *
-                             "surroundings and absorb too much, up to several times for a metal with low loss. Use NodalDGTD, " *
-                             "or YeeFDTD(whole_cell_metals = true); see VolumeAverage."
+                             "surroundings and absorb too much, up to several times for a metal with low loss. Use NodalDGTD or " *
+                             "HybridFDTD_DGTD, or YeeFDTD(whole_cell_metals = true) with small cells; see VolumeAverage."
     return nothing
 end

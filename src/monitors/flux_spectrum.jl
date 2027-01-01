@@ -6,13 +6,12 @@ const FLUX_SAMPLES = 40
     FluxSpectrum(; box, wavelengths, field_domain = :total)
     FluxSpectrum(; sphere, wavelengths, field_domain = :total)
 
-Spectrum of the energy flow, at the given `wavelengths` (m), through one surface:
+The spectrum of the energy flow at the given `wavelengths` (m) through one surface:
 
-- a plane at `position` (m) on `axis`, inside the scene or wrapped on a periodic axis.
-  Its aperture excludes transverse CPML layers by default. Set `include_layers = true`
-  to reproduce the full plane used by earlier Yee runs. Power inside the absorbing
-  layers depends on their parameters. Keep the plane itself outside the layers along
-  its normal.
+- a plane at `position` (m) on `axis`, inside the scene or wrapped on a periodic axis. By
+  default, its aperture excludes transverse CPML layers; `include_layers = true` selects the
+  full plane. The power inside the absorbing layers depends on their parameters. The plane
+  itself has to lie outside the layers along its normal.
 - a `box = (from, to)`: two opposite corners (m) with one coordinate per axis of the scene.
   Along a periodic axis the box may span the scene;
 - with [`NodalDGTD`](@ref), a `sphere = (center, radius)` (m), in 2D a circle.
@@ -24,28 +23,27 @@ F(ω) = \int \mathrm{Re}\left[\tilde{\mathbf E}(ω) × \tilde{\mathbf H}(ω)^*\r
 \tilde E(ω) = \sum_n E(t_n)\, e^{+iω t_n}\, Δt ,
 ```
 
-for fields varying as e^(−iωt). F > 0 flows towards +`axis`, or out of the box or sphere: in
-the scattered field it is the scattered energy, and minus F in the total field is the
-absorbed energy. The unit is V A s² in 3D, per unit length (m⁻¹) in 2D and per unit
-area (m⁻²) in 1D. Divided by the incident energy per unit area, |Ẽ_inc|²/Z₀ ([`incident_spectrum`](@ref)),
-it is a cross section, and divided by the [`dipole_spectrum`](@ref) of the source a Purcell factor.
+for fields varying as e^(−iωt). F > 0 flows towards +`axis`, or out of the box or sphere. In the scattered
+field, F is the scattered energy, and in the total field, −F is the absorbed energy. The unit is V A
+s² in 3D, per unit length (m⁻¹) in 2D and per unit area (m⁻²) in 1D. Division by the incident energy per
+unit area, ``|\tilde E_\mathrm{inc}|^2/Z_0`` ([`incident_spectrum`](@ref)), yields a cross section, and division by the
+[`dipole_spectrum`](@ref) of the source a Purcell factor.
 
-`field_domain` states what the surface sees: `:total`, or `:scattered` in the
-scattered-field region of a [`HuygensSurfaceSource`](@ref) or a [`PlaneWavePulse`](@ref), or behind the
-port of a [`ModeSource`](@ref). A mismatch, or a surface that crosses the boundary between the two, is
-an error.
+`field_domain` states which field the surface records: `:total`, or `:scattered` in the scattered-field
+region of a [`HuygensSurfaceSource`](@ref) or a [`PlaneWavePulse`](@ref), or behind the port of a
+[`ModeSource`](@ref). An incorrect setting, or a surface that crosses the boundary between the two
+regions, results in an error.
 
-On a Yee grid the surface moves to the nearest nodes. H is averaged from the two half
-nodes around it and transformed at its own times t − Δt/2. On a DG mesh the surface
-consists of the element faces between the elements whose centres lie on either side of it,
-with the fields of the upwind flux; [`GmshMesher`](@ref) places element faces on it. These
-faces must be straight. Yee weights clip the staggered cells at the CPML boundary.
-DG counts whole faces, so align the mesh with that boundary for an exact aperture.
-Where the surface crosses a film of [`SheetFilmGSTC`](@ref) it takes the flow along the film
-too; it cannot pass between the two sides of one.
-The time steps of a DG mesh are much shorter than a period, so the sum there takes only
-$FLUX_SAMPLES samples per period of the shortest wavelength; Δt is then the time between two
-samples.
+On a Yee grid, the surface is moved to the nearest nodes. H is averaged from the two half
+nodes around it and transformed at its own times t − Δt/2. On a DG mesh, the surface
+consists of the faces between the elements whose centres lie on either side of it, with the
+fields of the upwind flux. [`GmshMesher`](@ref) places element faces on the surface, and
+these faces have to be straight. Yee weights clip the staggered cells at the CPML boundary,
+whereas DG counts whole faces, so an exact aperture requires a mesh aligned with that
+boundary. Where the surface crosses a film of [`SheetFilmGSTC`](@ref), it includes the flow
+along the film. It cannot pass between the two sides of a film. Since the time steps of a DG
+mesh are much shorter than a period, the sum uses only 40 samples per period of the shortest
+wavelength, and Δt is then the time between two samples.
 """
 struct FluxSpectrum <: AbstractMonitor
     position::Union{Nothing,Float64}

@@ -1,9 +1,9 @@
-# Stop 7.3 flagship example: STREAM bandwidth and Roofline analysis across 3D YeeFDTD,
-# 3D matrix-free NodalDGTD (polynomial degrees 3 and 4), and 3D HybridFDTD_DGTD.
+# The memory bandwidth of the hardware and the share of it that a 3D YeeFDTD, a 3D NodalDGTD
+# (degrees 3 and 4) and a 3D HybridFDTD_DGTD reach.
 #
 # Usage:
-#   julia --project=. examples/roofline_benchmark.jl            # CPU
-#   julia --project=<cuda-env> examples/roofline_benchmark.jl cuda
+#   julia --project=examples examples/roofline_benchmark.jl            # CPU
+#   julia --project=<environment with CUDA> examples/roofline_benchmark.jl cuda
 
 using MagnetoPhotonic
 using Printf

@@ -1,14 +1,14 @@
 """
     MagnetTrace(; position = nothing, every = 8)
 
-The history of the magnet of a model, recorded every `every` steps, with the time `t` (s) of its state. The values are means
-over the volume of the magnet, or those of the cell at `position` (m).
+The history of the magnet of a model, recorded every `every` steps together with the time `t` (s) of its state. The values
+are means over the volume of the magnet, or those of the cell at `position` (m).
 
 - For a [`FourTemperatureLLB`](@ref): the temperatures `Te`, `Tl`, `Ts_TM` and `Ts_RE` (K), the easy-axis components `m_TM` and
-  `m_RE`, and the heat `absorbed` from the light and `lost` to the substrate (J/m³). This magnet follows the light in windows of the
-  `every` steps of its term, so a record holds its state at the end of the last window.
-- For a [`DynamicLLG`](@ref): the components `mx`, `my` and `mz`, and the energy `lost` to the damping (J/m³), less what the heat
-  bath and an [`InverseFaradayTorque`](@ref) have given.
+  `m_RE`, and the heat `absorbed` from the light and `lost` to the substrate (J/m³). This magnet is updated in windows that comprise
+  the `every` steps of its term, so a record contains its state at the end of the last window.
+- For a [`DynamicLLG`](@ref): the components `mx`, `my` and `mz`, and the energy `lost` to the damping (J/m³), less the energy
+  supplied by the heat bath and an [`InverseFaradayTorque`](@ref).
 """
 struct MagnetTrace <: AbstractMonitor
     position::Union{Nothing,Vector{Float64}}

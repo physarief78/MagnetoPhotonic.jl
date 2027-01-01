@@ -1,7 +1,8 @@
 """
     AbstractMonitor
 
-Something that measures the fields without changing them. A monitor implements
+The supertype of monitors, which measure the fields without changing them. A monitor
+implements
 
     validate_monitor(monitor, model, grid)      # optional
     instantiate_monitor(monitor, grid, ctx) -> state
@@ -13,32 +14,33 @@ abstract type AbstractMonitor end
 """
     validate_monitor(monitor, model, grid)
 
-Throw an `ArgumentError` that says what to change if the monitor cannot run.
+Throw an `ArgumentError` that states what has to be changed if the monitor cannot run.
 """
 validate_monitor(::AbstractMonitor, model, grid) = nothing
 
 """
     instantiate_monitor(monitor, grid, ctx) -> state
 
-Build the monitor's state. `ctx` holds what [`instantiate_term`](@ref) sees, plus every
-term and its state in execution order (`ctx.terms`, `ctx.states`).
+Build the state of the monitor. `ctx` contains the same information as for
+[`instantiate_term`](@ref), together with every term and its state in execution order
+(`ctx.terms`, `ctx.states`).
 """
 function instantiate_monitor end
 
 """
     sample!(state, ws)
 
-Called once before the first step (`ws.n == 0`) and after every step, when the
-workspace holds E at time `ws.t` and H at `ws.t − dt/2`. Must not allocate, except on
-the steps where it records to the host, as an [`EnergyLedger`](@ref) does every
-`every` steps.
+Called once before the first step (`ws.n == 0`) and after every step, when the workspace
+contains E at time `ws.t` and H at `ws.t − dt/2`. The method may not allocate, except in the
+steps in which it records to the host, as an [`EnergyLedger`](@ref) does every `every`
+steps.
 """
 function sample! end
 
 """
     result(state, ws) -> NamedTuple
 
-What the monitor measured, in SI units.
+The result of the monitor, in SI units.
 """
 function result end
 

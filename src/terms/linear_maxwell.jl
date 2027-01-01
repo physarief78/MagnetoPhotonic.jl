@@ -8,16 +8,17 @@ internal units (``ε_0 = μ_0 = c_0 = 1``)
 ε_∞ ∂_t \mathbf E = ∇ × \mathbf H - \mathbf J , \qquad ∂_t \mathbf H = -∇ × \mathbf E ,
 ```
 
-where ``\mathbf J`` gathers the currents of the other terms, which run after this one in
-each half step. On the Yee grid every derivative is a difference of two neighbouring
-sites over their distance: the cell width Δ for derivatives of E, the dual width Δ* for
-derivatives of H. Along an axis the scene does not have, all derivatives vanish. Inside the
-layers of a [`CPML`](@ref) the same sweep stretches the derivatives across the layer.
+where ``\mathbf J`` comprises the currents of the other terms, which run after this one in
+each half step. On the Yee grid, every derivative is the difference of two neighbouring
+sites divided by their distance, which is the cell width Δ for derivatives of E and the dual
+width Δ* for derivatives of H. Along an axis that the scene does not have, all derivatives
+vanish. Inside the layers of a [`CPML`](@ref), the same sweep stretches the derivatives
+across the layer.
 
 With [`AnisotropicSubpixel`](@ref), ε∞⁻¹ is a tensor ε̃∞⁻¹ at the sites next to curved or
-oblique interfaces. There the E half step adds Δt(∇×H − J) to D = ε̃∞ E, and at the end of
-the step this term sets E = ε̃∞⁻¹ D ([`SubpixelTensor`](@ref)); those sites count E·D V/2 in
-the energy below in place of ε∞ E² V/2.
+oblique interfaces. At these sites, the E half step adds Δt(∇×H − J) to D = ε̃∞ E, and at
+the end of the step this term sets E = ε̃∞⁻¹ D ([`SubpixelTensor`](@ref)). Their
+contribution to the energy below is E·D V/2 in place of ε∞ E² V/2.
 
 Field energy, exact for the Yee scheme (H taken half a step before and after E):
 

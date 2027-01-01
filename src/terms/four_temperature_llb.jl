@@ -2,9 +2,9 @@
     FourTemperatureLLB(medium; easy_axis, magnet = Ferrimagnet(), cell = 10e-9, every = 8, step = 1e-16,
                        initial = :up, noise = false, seed = 1, smooth = false)
 
-Heat and magnetization of a ferrimagnet under light: the light that the poles of `medium` absorb
-heats the electrons, and the Landau–Lifshitz–Bloch (LLB) equation moves the magnetizations m_i of
-the two sublattices (i = TM, RE) at the temperatures that follow.
+Heat and magnetization of a ferrimagnet under light. The light absorbed by the poles of `medium`
+heats the electrons, and the Landau–Lifshitz–Bloch (LLB) equation describes how the
+magnetizations ``m_i`` of the two sublattices (i = TM, RE) respond to the resulting temperatures.
 
 The electrons, the lattice and the spins of each sublattice have their own temperatures. With the
 absorbed power p per volume,
@@ -15,38 +15,37 @@ C_l ∂_t T_l = G_{el}(T_e - T_l) - C_l \frac{T_l - T_0}{τ_\mathrm{sub}}, \qqua
 C_{s,i} ∂_t T_{s,i} = G_{es,i}(T_e - T_{s,i}) + K_i ∂_t m_{i,x}^2 .
 ```
 
-The last term is the heat that the anisotropy energy −K m_x² gives back; x is the easy axis. Each
-sublattice obeys
+The last term is the heat released by the anisotropy energy ``-K m_x^2``, where x is the easy axis.
+Each sublattice obeys
 
 ```math
 ∂_t m = -γ\, m × H + Λ\, m + γ α_∥ \frac{(m·H) m}{m^2} - γ α_⊥ \frac{m × (m × H)}{m^2} + R\,(t - m)
 ```
 
-in the field H of the exchange with the other sublattice, which fades as the electrons pass
-0.92 T_C, of the anisotropy, and of an [`InverseFaradayTorque`](@ref) in the same model. Λ takes |m| to its mean-field value at the temperature of the
-spins, no faster than the times of the [`Ferrimagnet`](@ref) allow. The last term is a calibrated
-rule for the all-optical switching of GdFeCo: where hot electrons have quenched the TM sublattice
-and the RE one still has its order, it drives the TM sublattice into the direction of the RE one
-and then the RE sublattice into the opposite one. It does not follow from a microscopic theory;
-`Ferrimagnet(switching = false)` leaves it out.
+in the field H, which comprises the exchange with the other sublattice, fading as the electrons pass ``0.92\,T_C``, the anisotropy, and an
+[`InverseFaradayTorque`](@ref) in the same model. Λ drives |m| to its mean-field value at the temperature of the spins, no faster than the times of
+the [`Ferrimagnet`](@ref) permit. The last term is a calibrated rule for the all-optical switching of GdFeCo. Once hot electrons have quenched the TM
+sublattice while the RE sublattice retains its order, it drives the TM sublattice into the direction of the RE one and then the RE sublattice into the
+opposite direction. It does not follow from a microscopic theory, and `Ferrimagnet(switching = false)` disables it.
 
-The magnet is divided into boxes of the size `cell` (m, one number or three), the same for every grid
-and mesh ([`VolumeEnergyMap`](@ref) shares the absorbed energy among them without loss). They exchange
-no heat and no magnetization. Every `every` steps of the light the equations advance in steps of at most
-`step` (s), in Float64. While a magnet cools after a pulse, [`evolve!`](@ref) can take steps of up to 4 fs. [`VoigtGyrotropy`](@ref)`()` turns the light with the changing magnetization.
+The magnet is divided into boxes of the size `cell` (m, one number or three), the same for every grid and mesh, and [`VolumeEnergyMap`](@ref)
+distributes the absorbed energy among them without loss. The boxes exchange neither heat nor magnetization. Every `every` steps of the light, the
+equations advance in steps of at most `step` (s), in Float64. While a magnet cools after a pulse, [`evolve!`](@ref) can use steps of up to 4 fs.
+[`VoigtGyrotropy`](@ref)`()` couples the changing magnetization back to the light.
 
 - `easy_axis`: `:x`, `:y` or `:z`, the normal of the film for perpendicular anisotropy.
-- `initial`: `:up` or `:down`, the equilibrium at the ambient temperature with the TM sublattice along the
-  easy axis or against it; `:demagnetized`, m = 0 but for small random values; a function of the position
-  (m) that returns one of these; or a [`MagneticState`](@ref) that another run has left.
-- `noise`: whether the heat bath of the spins also turns and stretches each m_i at random, with the strength at which
-  the damping terms lead to thermal equilibrium ([`thermal_kick`](@ref)). The random numbers belong to the `seed`, the cell and
-  the step, on every backend.
-- `smooth`: whether the thresholds of the model, such as T_C, take effect within a step, at the moment at which they are crossed. A magnetization near zero
-  then takes short steps. The results change by some 10⁻⁴, and they change smoothly with the light and with the numbers of the magnet, which
-  [`design_gradient`](@ref) needs. The magnet's own part of a run takes two to four times as long.
+- `initial`: `:up` or `:down`, the equilibrium at the ambient temperature with the TM sublattice parallel or antiparallel to the easy axis;
+  `:demagnetized`, m = 0 apart from small random values; a function of the position (m) that returns one of these; or a [`MagneticState`](@ref) from a
+  previous run.
+- `noise`: whether the heat bath of the spins also changes the direction and the length of each ``m_i`` at random, with the strength at which the damping
+  terms lead to thermal equilibrium ([`thermal_kick`](@ref)). The random numbers are determined by the `seed`, the cell and the step, on every
+  backend.
+- `smooth`: whether the thresholds of the model, such as ``T_C``, take effect within a step, at the moment at which they are crossed. A magnetization near
+  zero then requires short steps. The results change by some 10⁻⁴ and vary smoothly with the light and with the parameters of the magnet, which
+  [`design_gradient`](@ref) requires. The part of a run spent on the magnet takes two to four times as long.
 
-[`magnetic_state`](@ref) gives the state of the magnet, and the monitor [`MagnetTrace`](@ref) its history.
+[`magnetic_state`](@ref) returns the state of the magnet, and the monitor [`MagnetTrace`](@ref) records
+its history.
 """
 struct FourTemperatureLLB{I} <: AbstractTerm
     medium::Medium
@@ -411,9 +410,10 @@ end
 """
     thermal_kick(m, α_∥, α_⊥, (D, ξ), dt) -> m⁺
 
-Add what the heat bath does to m in a step dt. Its random part has the variance 2 α_⊥ D dt normal to m and 2 α_∥ D dt along it. The mean
-2 (α_∥ − α_⊥) D dt m/m² is there because these depend on m. Together with the damping terms this leads to the distribution
-exp(−V F/k_B T) of the energy density F (Evans et al., Phys. Rev. B 85, 014433 (2012)). Without a bath (`nothing`), m stays.
+Add the effect of the heat bath on m during a step dt. Its random part has the variance ``2 α_⊥ D\\,dt`` normal to m and ``2 α_∥ D\\,dt`` along it.
+The mean ``2 (α_∥ - α_⊥) D\\,dt\\,m/m^2`` arises because these variances depend on m. Together with the damping terms, this leads to the
+distribution ``\\exp(-V F/k_B T)`` of the energy density F (Evans et al., Phys. Rev. B 85, 014433 (2012)). Without a bath (`nothing`), m
+remains unchanged.
 """
 @inline thermal_kick(m, α_par, α_perp, ::Nothing, dt) = m
 @inline function thermal_kick(m, α_par, α_perp, bath::Tuple, dt)

@@ -9,18 +9,18 @@
     MagneticEnergy
 
 An energy of the magnetization of a [`DynamicLLG`](@ref): [`Zeeman`](@ref), [`UniaxialAnisotropy`](@ref),
-[`Exchange`](@ref), or one of your own. A new one is a struct that holds numbers, with one method
+[`Exchange`](@ref), or a user-defined one. A new energy is a struct of numbers with one method
 
     energy_density(e, m, M_s)                  # J/m³
 
-for the unit vector m = (mˣ, mʸ, mᶻ) and the saturation magnetization M_s (A/m). An energy that joins neighbouring
-cells has instead
+for the unit vector m = (mˣ, mʸ, mᶻ) and the saturation magnetization ``M_s`` (A/m). An energy that couples
+neighbouring cells instead defines
 
     couples_cells(::MyEnergy) = true
     energy_density(e, m, m′, r, M_s)           # J/m³
 
-where m′ is the magnetization at the distance r = (x, y, z) (m) from m. The effective field comes from automatic
-differentiation of this formula. For example, a cubic anisotropy:
+where m′ is the magnetization at the distance r = (x, y, z) (m) from m. The effective field is obtained by
+automatic differentiation of this formula. A cubic anisotropy, for example, is defined as follows:
 
 ```julia
 struct CubicAnisotropy <: MagnetoPhotonic.MagneticEnergy
@@ -35,7 +35,7 @@ abstract type MagneticEnergy end
 """
     couples_cells(energy) -> Bool
 
-Whether the energy joins the magnetizations of neighbouring cells. False by default.
+Whether the energy couples the magnetizations of neighbouring cells. False by default.
 """
 couples_cells(::MagneticEnergy) = false
 

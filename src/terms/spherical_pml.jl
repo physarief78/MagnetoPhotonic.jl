@@ -18,8 +18,8 @@ auxiliary variables ``(P_E, P_H)`` are stored per node. A positive `alpha` (rad/
 same constant in the Laplace domain. Each field then uses one scalar radial memory and
 a three-component memory for the shifted correction.
 
-A generated mesh has smaller elements in a thin layer, so a thick one costs less: with two gold spheres inside, a layer of 0.2 µm
-took 102,000 tetrahedra for the whole scene, and one of 0.6 µm only 20,000.
+A generated mesh has smaller elements in a thin layer, so a thick layer is less expensive. With two gold spheres inside, a layer
+of 0.2 µm required 102,000 tetrahedra for the whole scene, compared with only 20,000 for a layer of 0.6 µm.
 """
 struct SphericalPML <: AbstractTerm
     center::NTuple{3,Float64}

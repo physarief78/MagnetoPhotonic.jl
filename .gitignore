@@ -7,6 +7,8 @@
 /docs/build/
 /docs/Manifest.toml
 /test/gmsh/Manifest.toml
+/test/mpi/Manifest.toml
+/examples/Manifest.toml
 deps/deps.jl
 
 # Generated example / study outputs (regenerable)

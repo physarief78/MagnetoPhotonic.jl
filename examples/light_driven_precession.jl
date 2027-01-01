@@ -1,8 +1,8 @@
-# A pulse of circular light acts on a magnet like a short magnetic field along its path (inverse Faraday effect). It turns the magnetization of
-# a transparent film in its plane, by an angle that changes sign with the helicity, and the magnetization then precesses for nanoseconds: the two
-# helicities start it with opposite phases, and linear light starts nothing. Experiments on garnets show this, for example
-# Hansteen et al., Phys. Rev. Lett. 95, 047402 (2005).
-#     julia --project examples/light_driven_precession.jl
+# A pulse of circularly polarized light acts on a magnet like a short magnetic field along its path (inverse Faraday effect). It rotates the
+# magnetization of a transparent film in its plane by an angle whose sign depends on the helicity, and the magnetization subsequently precesses
+# for nanoseconds. The two helicities excite the precession with opposite phases, whereas linearly polarized light excites none. Experiments on
+# garnets demonstrate this effect, for example Hansteen et al., Phys. Rev. Lett. 95, 047402 (2005).
+#     julia --project=examples examples/light_driven_precession.jl
 using MagnetoPhotonic, Printf
 
 garnet = Medium("garnet"; eps_inf = 4.8)

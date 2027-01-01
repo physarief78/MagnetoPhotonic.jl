@@ -2,29 +2,48 @@
 # input into an SI Float64, `internal` converts to solver units in `instantiate_term`,
 # and `si` converts results back in the monitors. Nothing else converts units.
 
-"Physical dimension of a value, used to pick its unit."
+"""
+    Dimension
+
+The physical dimension of a value, which determines its unit in [`internal`](@ref), [`si`](@ref) and [`to_si`](@ref), as
+in `si(units, x, Length())`.
+"""
 abstract type Dimension end
 
+"Length, m."
 struct Length <: Dimension end
+"Time, s."
 struct Time <: Dimension end
-struct Rate <: Dimension end            # angular frequencies and damping rates, rad/s
-struct Wavenumber <: Dimension end      # rad/m
+"Angular frequency or damping rate, rad/s."
+struct Rate <: Dimension end
+"Wavenumber, rad/m."
+struct Wavenumber <: Dimension end
+"Electric field, V/m."
 struct ElectricField <: Dimension end
+"Magnetic field H, A/m."
 struct MagneticField <: Dimension end
-struct FluxDensity <: Dimension end     # B, T
+"Magnetic flux density B, T."
+struct FluxDensity <: Dimension end
+"Energy per volume, J/m³."
 struct EnergyDensity <: Dimension end
+"Power per volume, W/m³."
 struct PowerDensity <: Dimension end
-struct EnergyPerArea <: Dimension end   # energy of a 1D simulation, per unit cross-section
-struct EnergyPerLength <: Dimension end # energy of a 2D simulation, per unit length
+"Energy per area, J/m²: the energy of a 1D simulation."
+struct EnergyPerArea <: Dimension end
+"Energy per length, J/m: the energy of a 2D simulation."
+struct EnergyPerLength <: Dimension end
+"Energy, J."
 struct Energy <: Dimension end
-struct HeatCapacity <: Dimension end    # volumetric, J m⁻³ K⁻¹
-struct DipoleMoment <: Dimension end    # C m
+"Heat capacity per volume, J m⁻³ K⁻¹."
+struct HeatCapacity <: Dimension end
+"Electric dipole moment, C m."
+struct DipoleMoment <: Dimension end
 
 """
     OpticalUnits(; L₀ = 1e-6, E₀ = 1.0)
 
-The units inside the solver: length `L₀` (m) and electric field `E₀` (V/m), with
-c₀ = ε₀ = μ₀ = 1. Every other unit follows:
+The units used inside the solver: length `L₀` (m) and electric field `E₀` (V/m), with c₀ =
+ε₀ = μ₀ = 1. All other units follow from them:
 
 | Quantity                 | Unit            | Value for L₀ = 1 µm, E₀ = 1 V/m |
 |:------------------------ |:--------------- |:------------------------------- |
@@ -92,8 +111,9 @@ point_si(r) = Float64[to_si(x, Length()) for x in (r isa Tuple || r isa Abstract
 """
     to_si(x, dimension)
 
-Turn a user input into an SI `Float64`, or a complex amplitude into a `ComplexF64`. A plain number
-is taken to be SI already. With Unitful loaded, a quantity is converted and its dimension checked.
+Convert a user input to an SI `Float64`, or a complex amplitude to a `ComplexF64`. A plain number
+is assumed to be in SI units. With Unitful loaded, a quantity is converted and its dimension is
+checked.
 """
 to_si(x::Real, ::Dimension) = Float64(x)
 to_si(x::Complex, ::Dimension) = ComplexF64(x)

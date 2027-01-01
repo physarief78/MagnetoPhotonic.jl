@@ -1,9 +1,9 @@
 """
     YeeWorkspace
 
-Everything a Yee simulation needs at run time: the grid, the scene on the grid, the
-fields E and H in internal units on the backend, the term states in execution order with
-their schedule per phase, the monitors and the coupling quantities. Made by
+The complete run-time state of a Yee simulation: the grid, the scene on the grid, the fields
+E and H in internal units on the backend, the term states in execution order with their
+schedule per phase, the monitors and the coupling quantities. It is created by
 [`discretize`](@ref).
 
 `E` and `H` are arrays of size `(Nx, Ny, Nz, 3)`; the last index is the component. After a
@@ -33,9 +33,10 @@ dimension(::YeeWorkspace{N}) where {N} = N
 """
     step!(ws)
 
-Advance the simulation by one time step: the H half step, the E half step and the end of
-step, each running its terms in execution order; then the monitors sample. Before the
-first step they also sample the initial state. Allocates nothing.
+Advance the simulation by one time step, which consists of the H half step, the E half step
+and the end of the step. Each of them runs its terms in execution order, after which the
+monitors sample. Before the first step, the monitors also sample the initial state. The
+function allocates nothing.
 """
 function step!(ws::YeeWorkspace)
     ws.n == 0 && sample_all!(Tuple(ws.monitors), ws)
@@ -72,9 +73,9 @@ end
 """
     solve!(ws; tstop, checkpoint_path = nothing, checkpoint_every = 0) -> results
 
-Step until the time reaches `tstop` (s), then return the monitor results in SI units.
-Every 1024 steps, and at the end, the fields are checked for values that are not finite;
-the first one found stops the run with its step, time and place.
+Advance the simulation until the time reaches `tstop` (s) and return the results of the
+monitors in SI units. Every 1024 steps, and at the end, the fields are checked for values
+that are not finite. If one is found, the run stops and reports its step, time and position.
 
 If `checkpoint_path` is given (requires `using HDF5`), an atomic HDF5 checkpoint is saved
 every `checkpoint_every` steps (when `checkpoint_every > 0`) and at the end of the run.
@@ -142,11 +143,11 @@ end
 """
     fields(ws) -> (; t, E, H, nodes, half_nodes)
 
-Copies of the fields in SI units: `E.x`, `E.y`, `E.z` (V/m) at the time `t` (s), and `H.x`,
-`H.y`, `H.z` (A/m) at t − Δt/2, each an array over the axes of the scene. Component c of E
-sits at the half nodes along axis c and at the nodes along the others; H the other way
-round. `nodes` and `half_nodes` give the positions (m) along each axis. With a
-[`BlochPeriodic`](@ref) the values are complex. When several ranks share the run, each gets the sites it owns.
+Return copies of the fields in SI units: `E.x`, `E.y`, `E.z` (V/m) at the time `t` (s), and `H.x`, `H.y`,
+`H.z` (A/m) at t − Δt/2, each as an array over the axes of the scene. Component c of E lies at the half nodes
+along axis c and at the nodes along the other axes, and the reverse applies to H. `nodes` and `half_nodes`
+contain the positions (m) along each axis. With a [`BlochPeriodic`](@ref) the values are complex. If several
+ranks share the run, each receives the sites that it owns.
 """
 function fields(ws::YeeWorkspace{N}) where {N}
     ws.grid.part === nothing || return own_fields(ws)
@@ -176,13 +177,13 @@ end
 """
     set_initial_field!(ws, E; H = nothing)
 
-Set the fields before the first step. `E(r...)` takes the position in m (one coordinate
-per dimension) and returns the three components of E in V/m; it is evaluated at each
-component's own site. `H(r...)`, in A/m, is evaluated at the time −Δt/2 at which H starts;
-without it H starts at zero. Sites on perfectly conducting walls stay zero. With a
-[`BlochPeriodic`](@ref) both may return complex amplitudes.
+Set the fields before the first step. `E(r...)` receives the position in m (one coordinate
+per dimension) and returns the three components of E in V/m, evaluated at the site of each
+component. `H(r...)`, in A/m, is evaluated at −Δt/2, the time at which H starts, and if it
+is omitted, H starts at zero. Sites on perfectly conducting walls remain zero. With a
+[`BlochPeriodic`](@ref), both functions may return complex amplitudes.
 
-Then every term refreshes its copies of the fields ([`refresh_term!`](@ref)).
+All terms subsequently refresh their copies of the fields ([`refresh_term!`](@ref)).
 """
 function set_initial_field!(ws::YeeWorkspace{N}, Efun; H = nothing) where {N}
     ws.n == 0 || throw(ArgumentError("set_initial_field! works only before the first step"))

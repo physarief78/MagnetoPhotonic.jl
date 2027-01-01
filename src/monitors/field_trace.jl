@@ -1,14 +1,13 @@
 """
     FieldTrace(; position, component, every = 1, capacity = 2^17)
 
-The time trace of one field component, `:Ex`, `:Ey`, `:Ez`, `:Hx`, `:Hy` or `:Hz`, at the
-site nearest to `position` (m) on a fixed grid or mesh. The position must lie in the scene.
-With a [`RefinementPolicy`](@ref) the trace interpolates at that point, which must also lie
-in the initial mesh. It records on the device every `every` steps, at most
-`capacity` samples. The result holds the times (s; H is taken half a step before E) and
-the values in V/m or A/m, complex with a [`BlochPeriodic`](@ref). Both fields share the same timestamp on DG meshes.
-`position` is the actual sampled site (m). On DG meshes `element` and `medium`
-identify the chosen trace at a shared node. `truncated` flags dropped samples.
+The time trace of one field component, `:Ex`, `:Ey`, `:Ez`, `:Hx`, `:Hy` or `:Hz`, at the site nearest to `position`
+(m) on a fixed grid or mesh. The position has to lie in the scene. With a [`RefinementPolicy`](@ref), the trace
+interpolates at that point, which also has to lie in the initial mesh. Values are recorded on the device every
+`every` steps, up to `capacity` samples. The result contains the times (s; on a Yee grid H is taken half a step
+before E) and the values in V/m or A/m, which are complex with a [`BlochPeriodic`](@ref). On DG meshes both fields
+share the same time. `position` is the actual sampled site (m). On DG meshes, `element` and `medium` identify the
+trace chosen at a shared node. `truncated` indicates that samples were dropped.
 """
 struct FieldTrace <: AbstractMonitor
     position::Vector{Float64}

@@ -153,14 +153,15 @@ end
     discretize(model, settings::NodalDGTD; backend = CPU(), precision = Float64Precision(),
                units = OpticalUnits(), verbose = true, ranks = nothing) -> workspace
 
-Put a 2D `model` on a [`TriangleMesh`](@ref) or a 3D `model` on a [`TetrahedronMesh`](@ref):
-curve sphere interfaces, check conformity and media, validate and instantiate every term
-and monitor on `backend`, and print a preflight summary. In 3D the time step of [`RungeKutta`](@ref) is measured
-on the assembled operator ([`stable_time_step`](@ref)), which takes a few seconds to a minute.
+Place a 2D `model` on a [`TriangleMesh`](@ref) or a 3D `model` on a [`TetrahedronMesh`](@ref): curve the sphere
+interfaces, check conformity and media, validate and instantiate every term and monitor on `backend`, and print
+a preflight summary. In 3D, the time step of [`RungeKutta`](@ref) is measured on the assembled operator
+([`stable_time_step`](@ref)), which takes between a few seconds and a minute.
 
-With `ranks = mpi_ranks()` several processes share the run ([`mpi_ranks`](@ref)). Every one of them calls the same functions in the same order. A Hilbert
-curve through the elements is cut into pieces with about the same work, one for each rank, and a rank keeps the fields of its own elements only. All of them
-know the whole mesh. `results` gives every rank the results of the whole run, and `fields` the fields in its own elements.
+With `ranks = mpi_ranks()`, several processes share the run ([`mpi_ranks`](@ref)), and all of them have to call the same functions in the same order.
+A Hilbert curve through the elements is divided into sections of approximately equal work, one for each rank. Each rank stores the fields of its own
+elements only, whereas all ranks hold the whole mesh. `results` returns the results of the complete run on every rank, and `fields` the fields in its
+own elements.
 """
 discretize(model::MaxwellModel{<:Scene{2}}, settings::NodalDGTD{TriangleMesh}; kwargs...) = dg_discretize(model, settings; kwargs...)
 discretize(model::MaxwellModel{<:Scene{3}}, settings::NodalDGTD{TetrahedronMesh}; kwargs...) = dg_discretize(model, settings; kwargs...)

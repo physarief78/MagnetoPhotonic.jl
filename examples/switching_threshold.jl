@@ -1,7 +1,8 @@
-# How much light does it take to switch a GdFeCo film, and which numbers decide it? After a weak pulse the magnetization of FeCo recovers, and after a strong one it is
-# reversed. In between lies a pulse after which it stays near zero for picoseconds. `design_gradient` gives the derivatives of m at a late time by all numbers of the
-# pulse and of the magnet in the time of about three runs. They lead to this pulse, and tell how each number moves the threshold. Takes about two minutes.
-#     julia -t auto --project examples/switching_threshold.jl
+# Determines the pulse energy required to switch a GdFeCo film and the parameters that influence it. After a weak pulse the magnetization of FeCo
+# recovers, whereas after a strong one it is reversed. Between the two lies a pulse after which it remains near zero for picoseconds.
+# `design_gradient` returns the derivatives of m at a late time with respect to all parameters of the pulse and of the magnet in the time of about
+# three runs. These derivatives lead to the threshold pulse and show how each parameter shifts the threshold. The script takes about two minutes.
+#     julia -t auto --project=examples examples/switching_threshold.jl
 using MagnetoPhotonic, Printf
 
 glass = Medium("glass"; eps_inf = 2.11)

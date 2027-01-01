@@ -214,37 +214,40 @@ end
     design_gradient(f, model, settings; tstop, backend = CPU(), precision = Float64Precision(), tolerance = 1e-6, verbose = false)
     design_gradient(f, (model₁, model₂, …), settings; …)  ->  (; value, gradient, unsettled, results)
 
-The value of an objective and its derivatives by all values of the `density` of the [`DesignRegion`](@ref) in the scene, for the price of
-about two runs:
+Return the value of an objective and its derivatives with respect to all values of the `density` of the [`DesignRegion`](@ref) in the
+scene, at the cost of about two runs:
 
 ```julia
 guide(density) = MaxwellModel(scene_with(DesignRegion(silicon; from, to, density)); terms, sources, boundaries, monitors = (; S))
 (; value, gradient) = design_gradient(r -> abs2(r.S.S.out[1]), guide(density), YeeFDTD(dx = 25e-9); tstop = 400e-15)
 ```
 
-`f` takes the results of the monitors, as [`solve!`](@ref) returns them, and gives a real number. It can use the numbers of every
-[`FluxSpectrum`](@ref), [`FieldSpectrum`](@ref), [`SParameterMonitor`](@ref) and [`NearToFarMonitor`](@ref), with ordinary functions
-such as `abs2`, `angle`, `sum` or `log`. `gradient` has the size of `density`; with several regions it is a vector with an array for each.
+The function `f` receives the results of the monitors, as returned by [`solve!`](@ref), and returns a real number. It may use the values
+of every [`FluxSpectrum`](@ref), [`FieldSpectrum`](@ref), [`SParameterMonitor`](@ref) and [`NearToFarMonitor`](@ref), together with
+ordinary functions such as `abs2`, `angle`, `sum` or `log`. `gradient` has the size of `density`; with several regions it is a vector with
+one array for each.
 
-With several models `f(r₁, r₂, …)` takes the results of each. They hold the same regions, and differ for example in the port that is
-driven: an isolator lets light through from the left, S₂₁, and none from the right, S₁₂. Each model takes two runs.
+With several models, `f(r₁, r₂, …)` receives the results of each. The models contain the same regions and differ, for example, in
+the port that is driven: an isolator transmits light from the left, S₂₁, and blocks it from the right, S₁₂. Each model requires two
+runs.
 
 The second run sends light back from the monitors through the same scene with the magnetization reversed. With **E** the light of
-the first run and **λ** that of the second,
+the first run and **λ** that of the second, the derivative is
 
 ```math
 \frac{\partial f}{\partial ρ(\mathbf r)} = \mathrm{Re} \sum_ω -iω\, \mathbf λ · [\mathbf ε_\mathrm{medium}(ω) - \mathbf ε_\mathrm{below}(ω)]\, \mathbf E ,
 ```
 
-by Lorentz reciprocity, ``\mathbf ε(\mathbf m)^\mathsf{T} = \mathbf ε(-\mathbf m)``. Without the reversal the gradient of a one-way device is wrong. The formula is
-applied to the equations of the grid, so the gradient is that of the numbers which the run returns. Three things limit its accuracy: the light that is
-left at `tstop`; the `tolerance` for the spectra of the light sent back; and rounding, with [`MixedPrecision`](@ref) about 10⁻⁴. `unsettled` tells how much
-the gradient still changed during the last tenth of the runs, relative to its size. It is `Inf` if a nonzero gradient falls to zero.
-Above 1 % a warning asks for a longer `tstop`. Light that travels
-along a periodic cell hardly leaves at all, and a single point sends it back that way. So take diffraction orders as the aim in such a cell, or give the scene layers on all sides.
+by Lorentz reciprocity, ``\mathbf ε(\mathbf m)^\mathsf{T} = \mathbf ε(-\mathbf m)``. Without the reversal, the gradient of a one-way device would be
+incorrect. Since the formula is applied to the discrete equations, the gradient is that of the values which the run returns. Its accuracy is limited
+by three factors: the light that remains at `tstop`, the `tolerance` for the spectra of the light sent back, and rounding, which amounts to about 10⁻⁴
+with [`MixedPrecision`](@ref). `unsettled` states how much the gradient still changed during the last tenth of the runs, relative to its size. It is
+`Inf` if a nonzero gradient falls to zero, and above 1 % a warning recommends a longer `tstop`. Light that travels along a periodic cell leaves the
+scene extremely slowly, and a single point emits such light in the second run. In a periodic cell, the objective should therefore be based on
+diffraction orders; otherwise the scene needs absorbing layers on all sides.
 
-The magnetization must not change during the run, and the media in the region must not be magneto-optic themselves: magnets may lie
-anywhere beside it. Keep the region out of the ports and of the absorbing layers.
+The magnetization has to remain constant during the run, and the media in the region may not be magneto-optic themselves, although
+magnets may be placed anywhere outside it. The region should be kept out of the ports and of the absorbing layers.
 """
 function design_gradient(f, models::Tuple{Vararg{MaxwellModel}}, settings::YeeFDTD; tstop, backend = CPU(),
                          precision::PrecisionPolicy = Float64Precision(), units::OpticalUnits = OpticalUnits(), tolerance = 1e-6, verbose::Bool = false, ranks = nothing)

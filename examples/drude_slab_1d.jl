@@ -1,7 +1,6 @@
-# Reflectance, transmittance and absorptance of a 20 nm gold film at normal incidence,
-# from a 1D Yee simulation, next to the exact (Airy) result.
-#
-#     julia --project examples/drude_slab_1d.jl
+# Reflectance, transmittance and absorptance of a 20 nm gold film at normal incidence, obtained
+# from a 1D Yee simulation and compared with the exact (Airy) result.
+#     julia --project=examples examples/drude_slab_1d.jl
 
 using MagnetoPhotonic
 using Printf

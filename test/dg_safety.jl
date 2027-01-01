@@ -146,4 +146,25 @@
             @test peak(traces[1] .- traces[2]) < 1e-4
         end
     end
+    @testset "the step is stable at every degree" begin
+        # Before the release, 2D meshes of degree 1, and flat triangles of degree 2, had a step above the stable one.
+        function largest_ratio(ws)
+            set_noise!(ws)
+            W = [MP.field_energy(ws)]
+            for _ in 1:5
+                foreach(_ -> step!(ws), 1:200)
+                push!(W, MP.field_energy(ws))
+            end
+            return maximum(W[2:end] ./ W[1:end-1])
+        end
+        for degree in 1:5, (size, n) in (((L, L), (16, 16)), ((L, 8L), (16, 16)))
+            for boundaries in ((), (Periodic(:x, :y),))
+                ws = dg_workspace(Scene(; size), rectangle_mesh(; size, n); degree, boundaries)
+                @test largest_ratio(ws) < 1
+            end
+        end
+        for degree in 1:3
+            @test largest_ratio(dg_workspace(Scene(size = sz), box_mesh_3d(size = sz, n = (3, 3, 3)); degree)) < 1
+        end
+    end
 end

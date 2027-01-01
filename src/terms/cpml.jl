@@ -16,20 +16,23 @@ and ``α = α_\max (1 - ρ)``, where m = `order` and ``σ_\max = -(m + 1) \ln R 
 internal units, for the theoretical normal-incidence reflection R = `reflection` of a
 layer of thickness d. `alpha_max` is in rad/s. The layers end on perfect conductors.
 
-The index n = √ε∞ is that of the medium in the layer, so `reflection` means the same in glass
-as in vacuum. A match without reflections needs the same σ over the whole cross-section of a
-layer. Where a layer holds several media, such as a guide and its cladding, all of it takes
-the smallest index: guided modes and denser media are then absorbed more strongly than R asks.
-A layer with a dispersive medium takes n = 1. The two layers of an axis may differ.
+The index n = √ε∞ is that of the medium in the layer, so `reflection` has the same meaning in
+glass as in vacuum. A reflectionless interface requires the same σ over the whole
+cross-section of a layer. If a layer contains several media, such as a guide and its cladding,
+the smallest index applies throughout, and guided modes and denser media are absorbed more
+strongly than R specifies. A layer with a dispersive medium uses n = 1. The two layers of an
+axis may differ.
 
-The stretching is a change of the curl: the curl kernels of [`LinearMaxwell`](@ref) apply it
-in the same sweep, so it works inside any medium, dispersive ones included. One CPML per axis.
+The stretching modifies the curl, and the curl kernels of [`LinearMaxwell`](@ref) apply it in
+the same sweep. It therefore works inside any medium, including dispersive ones. Each axis may
+have one CPML.
 
-With `NodalDGTD`, use one CPML for all absorbing axes and nondispersive media in the
-layers. The stretch is ``s_a(s) = 1 + σ_a/(s + α)`` with a common, constant `alpha` (rad/s).
-Zero retains the original unshifted DG equations. A positive shift can suppress late-time
-growth but reduces attenuation at low frequencies. Resolve the grading on the mesh and
-check convergence in your band. `alpha_max` and `kappa_max` are Yee parameters.
+With `NodalDGTD`, a single CPML has to cover all absorbing axes, and the media in the layers
+have to be nondispersive. The stretch is ``s_a(s) = 1 + σ_a/(s + α)`` with a common,
+constant `alpha` (rad/s). A value of zero retains the original unshifted DG equations. A
+positive shift can suppress growth at late times but reduces the attenuation at low
+frequencies. The mesh has to resolve the grading, and convergence should be verified in the
+band of interest. `alpha_max` and `kappa_max` are parameters of Yee grids.
 """
 struct CPML <: AbstractTerm
     thickness::Float64

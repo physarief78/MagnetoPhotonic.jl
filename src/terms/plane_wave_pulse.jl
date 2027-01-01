@@ -2,9 +2,10 @@
     PlaneWavePulse(; wavelength, duration, position, axis = :x, polarization = :y,
                    amplitude = 1.0, delay = 6duration, box = nothing, sphere = nothing)
 
-A Gaussian plane-wave pulse travelling towards +`axis` with E along `polarization`,
-injected at the boundary between a total-field region, which holds the incident and the
-scattered field, and the rest, which holds only the scattered field. The incident field is
+A Gaussian plane-wave pulse that travels towards +`axis` with E along `polarization`. It is
+injected at the boundary between a total-field region, which contains the incident and the
+scattered field, and the remainder, which contains only the scattered field. The incident
+field is
 
 ```math
 E_\mathrm{inc}(x, t) = A\, e^{-τ^2 / 2σ^2} \cos(ω_0 τ), \qquad
@@ -12,20 +13,22 @@ E_\mathrm{inc}(x, t) = A\, e^{-τ^2 / 2σ^2} \cos(ω_0 τ), \qquad
 ```
 
 with x the coordinate along `axis`, ω₀ = 2πc₀/`wavelength`, σ = `duration`/(2√ln 2)
-(`duration` is the full width at half maximum of the intensity), A = `amplitude` (V/m),
-x₀ = `position` and t₀ = `delay` (s). The pulse reports the work it does on the field, so an
-[`EnergyLedger`](@ref) can follow it. The total-field region is one of:
+(`duration` is the full width at half maximum of the intensity), A = `amplitude` (V/m), x₀ =
+`position` and t₀ = `delay` (s). The pulse reports the work that it performs on the field,
+which an [`EnergyLedger`](@ref) includes in its balance. The total-field region is one of
+the following:
 
 - **From a plane on** (the default). The plane at `position` spans the whole scene across
-  `axis`, so the other axes of the scene must be periodic.
+  `axis`, so the other axes of the scene have to be periodic.
 - **A box** `(from, to)` (m), two opposite corners with one coordinate per axis of the scene.
   Along a periodic axis the box may span the scene. `position` then only fixes x₀.
 - **A sphere** `(center, radius)` (m), with [`NodalDGTD`](@ref) in 3D.
 
-The boundary must lie in vacuum, outside any [`CPML`](@ref) or [`SphericalPML`](@ref). On a
-Yee grid it moves to the nearest nodes, and a box takes its incident field from a plane wave
-of the grid itself, so nothing leaks out of an empty box beyond rounding errors. On a DG
-mesh the region is the elements whose centre lies in it, and its faces must be straight.
+The boundary has to lie in vacuum, outside any [`CPML`](@ref) or [`SphericalPML`](@ref). On
+a Yee grid it is moved to the nearest nodes, and a box obtains its incident field from a
+plane wave of the grid itself, so nothing leaks out of an empty box beyond rounding errors.
+On a DG mesh the region consists of the elements whose centres lie in it, and its faces have
+to be straight.
 """
 struct PlaneWavePulse <: AbstractTerm
     wavelength::Float64

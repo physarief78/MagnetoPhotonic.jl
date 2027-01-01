@@ -9,15 +9,16 @@ B_\mathrm{opt} = β\, c_0 ε_0\, \frac{E × ∂_t E}{ω_0} ,
 ```
 
 with the field E in the magnet and ω₀ of the `wavelength` (m) in vacuum. For ``E = \mathrm{Re}(\tilde E e^{-iω_0 t})`` this is
-``β c_0 ε_0\, \mathrm{Im}(\tilde E^* × \tilde E)/2``: it follows the envelope of the pulse without a ripple, changes its sign with the
-helicity and vanishes for linear polarization. `strength` is β in T m²/W, the field that a circular wave with an intensity of
-1 W/m² in vacuum would make. For β > 0 it points along the angular momentum of the light: along the wavevector for a field
-that turns counterclockwise to someone who sees the wave coming.
+``β c_0 ε_0\, \mathrm{Im}(\tilde E^* × \tilde E)/2``. The field follows the envelope of the pulse without a ripple, changes its sign
+with the helicity and vanishes for linear polarization. `strength` is β in T m²/W, the field that a circularly polarized wave with an
+intensity of 1 W/m² in vacuum would produce. For β > 0 it points along the angular momentum of the light, which is along the
+wavevector if the field rotates counterclockwise for an observer facing the incoming wave.
 
-The field acts on the magnet of the [`FourTemperatureLLB`](@ref), on both sublattices alike, or of the [`DynamicLLG`](@ref) in the same
-model, as its mean over each magnetic cell. β has to come from an experiment or a microscopic theory. The thermodynamic
-argument of Pershan (1963) relates it to the Faraday effect of a medium without loss, but in metals the measured fields are often
-far larger. The energy that the light gives to the magnet in this way is a tiny part of its own, and the light does not feel it.
+The field acts on the magnet of the [`FourTemperatureLLB`](@ref), equally on both sublattices, or on that of the [`DynamicLLG`](@ref)
+in the same model, as its mean over each magnetic cell. β has to be obtained from an experiment or a microscopic theory. The
+thermodynamic argument of Pershan (1963) relates it to the Faraday effect of a lossless medium, but the fields measured in metals are
+often far larger. The energy that the light transfers to the magnet in this way is a minute fraction of its own, and the effect on the
+light is neglected.
 """
 struct InverseFaradayTorque <: AbstractTerm
     medium::Medium

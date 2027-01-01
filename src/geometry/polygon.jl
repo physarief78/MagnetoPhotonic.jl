@@ -7,13 +7,13 @@
 """
     Polygon(medium; points, axis = :z, from = -Inf, to = Inf)
 
-The area inside the closed line through `points` (m), given in either sense of rotation. In a 3D scene
-it is the cross-section of a prism along `axis`, between `from` and `to` (m), and a point holds the
-coordinates along the two other axes, in the order x, y, z:
+The area enclosed by the closed line through `points` (m), given in either sense of rotation. In a 3D
+scene it is the cross-section of a prism along `axis`, between `from` and `to` (m), and each point
+contains the coordinates along the two other axes, in the order x, y, z:
 
     Polygon(glass; points = [(0, 0), (2e-6, 0), (1e-6, 1e-6)], from = 0, to = 0.2e-6)
 
-[`Strip`](@ref) finds the points of a guide from its path and its width.
+[`Strip`](@ref) derives the points of a guide from its path and its width.
 """
 struct Polygon <: Shape
     medium::Medium
@@ -232,10 +232,11 @@ end
 """
     Strip(medium; path, width, axis = :z, from = -Inf, to = Inf)
 
-A guide of the given `width` (m) along `path`, the points (m) of its centre line: a [`Polygon`](@ref)
-whose sides keep their distance also where the path turns. With one width for each point of the path the
-guide narrows or widens between them. [`cosine_bend`](@ref) and [`circular_bend`](@ref) give the points
-of bends. Two guides that join in a Y-branch and continue as one:
+A guide of the given `width` (m) along `path`, which lists the points (m) of its centre line. The result
+is a [`Polygon`](@ref) whose sides keep their distance even where the path bends. If one width is given
+for each point of the path, the guide narrows or widens between them. [`cosine_bend`](@ref) and
+[`circular_bend`](@ref) supply the points of bends. Two guides that join in a Y-branch and continue as
+one are defined as follows:
 
     guide(path, width) = Strip(nitride; path, width, from = 1e-6, to = 1.4e-6)
     for (y, join) in ((1.25e-6, 1.8e-6), (2.75e-6, 2.2e-6))
@@ -243,8 +244,9 @@ of bends. Two guides that join in a Y-branch and continue as one:
     end
     add!(scene, guide([(25e-6, 2e-6), (30e-6, 2e-6), (60e-6, 2e-6)], [0.8e-6, 0.4e-6, 0.4e-6]))
 
-The gap between these arms closes to a sharp tip. For a mesh, whose elements would get tiny there, fill
-the gap with a [`Box`](@ref) of the same medium where it is narrower than a real one would be.
+The gap between these arms closes to a sharp tip, where the elements of a mesh would become extremely
+small. For a mesh, the gap should therefore be filled with a [`Box`](@ref) of the same medium where it
+is narrower than in a fabricated device.
 """
 function Strip(medium::Medium; path, width, axis::Symbol = :z, from = -Inf, to = Inf)
     given = plane_points(path)

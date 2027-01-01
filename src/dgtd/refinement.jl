@@ -83,7 +83,7 @@ The run-time part of a [`RefinementPolicy`](@ref).
 
 - `tree` and `halving`: the halves of the elements and their matrices, see `dgtd/element_tree.jl` and `dgtd/tree_mesh.jl`;
 - `first_mesh`: the mesh whose elements are the roots; `mesh`: the present one, whose elements are the `leaves`; both without the copy for complex fields;
-- `rates`: of its elements, from [`element_rates`](@ref);
+- `rates`: of its elements, from `element_rates`;
 - `volumes`: of the roots, up to a common factor;
 - `dt`: the longest step, that of the first mesh for all times;
 - `amplitude`: the field that the tolerance refers to (internal units);

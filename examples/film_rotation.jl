@@ -1,6 +1,7 @@
-# How much light a magnetized film of GdFeCo, 8 nm thick, lets through, sends back and turns:
-# the film as a sheet in a 3D cell that repeats sideways, next to the exact result.
-#     julia --project=test/gmsh examples/film_rotation.jl
+# Transmission, reflection and polarization rotation of a magnetized GdFeCo film with a
+# thickness of 8 nm. The film is treated as a sheet in a laterally periodic 3D cell, and the
+# results are compared with the exact solution.
+#     julia --project=examples examples/film_rotation.jl
 using MagnetoPhotonic, Gmsh, Printf
 
 const c0 = 299792458.0

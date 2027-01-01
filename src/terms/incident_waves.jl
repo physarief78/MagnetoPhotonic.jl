@@ -35,11 +35,11 @@ with ω₀ = 2πc₀/`wavelength`, σ = `duration`/(2√ln 2) (`duration` is the
 maximum of the intensity) and A = `amplitude` (V/m).
 
 - `direction` (**d̂**) is an axis, `:x`, or a vector of any length, `(cosd(30), sind(30))`.
-- `polarization` (**p̂**) is an axis or a vector. E lies along the part of it across the direction.
-  A complex vector gives elliptical light: along x, `(0, 1, im)` is circular and turns from y
-  to z.
-- The peak passes the point `origin` (**r**₀, m) at the time `delay` (t₀, s). By default the origin is
-  the point of the region that the wave reaches first, and the peak gets there 6 durations after
+- `polarization` (**p̂**) is an axis or a vector, and E lies along its component perpendicular to the
+  direction. A complex vector produces elliptically polarized light: for propagation along x,
+  `(0, 1, im)` is circular and rotates from y to z.
+- The peak passes the point `origin` (**r**₀, m) at the time `delay` (t₀, s). By default, the origin
+  is the point of the region that the wave reaches first, and the peak arrives there 6 durations after
   the start.
 """
 struct PlaneWave <: IncidentWave
@@ -62,21 +62,21 @@ end
     GaussianBeam(; wavelength, duration, direction, polarization, waist, focus, amplitude = 1.0, delay = nothing)
 
 A pulse focused to the radius `waist` (w₀, m) at the point `focus` (m), for a
-[`HuygensSurfaceSource`](@ref). It is an exact solution of Maxwell's equations, however tight the
-focus: a sum of plane waves along the directions **k̂**,
+[`HuygensSurfaceSource`](@ref). It is an exact solution of Maxwell's equations for any degree of
+focusing, constructed as a sum of plane waves along the directions **k̂**,
 
 ```math
 \mathbf E(\mathbf r; ω) ∝ \int dΩ\, (1 + \hat{\mathbf k}·\hat{\mathbf d})\, e^{\,k z_R (\hat{\mathbf k}·\hat{\mathbf d} - 1)}\,
 \mathbf p(\hat{\mathbf k})\, e^{ik \hat{\mathbf k}·(\mathbf r - \mathbf r_f)}, \qquad z_R = k w_0^2/2 ,
 ```
 
-where **p**(**k̂**) is the polarization turned along with the wavevector from **d̂** to **k̂**. For a waist of several
-wavelengths this is the familiar beam, whose E falls as e^(−ρ²/w₀²) across the focus. The waist is
-the same at all wavelengths of the pulse. In 2D the beam is focused in the plane of the scene only.
+where **p**(**k̂**) is the polarization rotated together with the wavevector from **d̂** to **k̂**. For a waist of
+several wavelengths, this is the familiar Gaussian beam, whose E decreases as e^(−ρ²/w₀²) across the focus. The waist
+is the same at all wavelengths of the pulse. In 2D, the beam is focused only in the plane of the scene.
 
-`amplitude` (V/m) is that of E at the focus, which the peak passes at the time `delay` (s); by
-default it enters the region 6 durations after the start. The other parameters are those of a
-[`PlaneWave`](@ref).
+`amplitude` (V/m) is that of E at the focus, which the peak passes at the time `delay` (s). By
+default, the beam enters the region 6 durations after the start. The other parameters are
+those of a [`PlaneWave`](@ref).
 """
 struct GaussianBeam <: IncidentWave
     wavelength::Float64
@@ -129,12 +129,13 @@ end
     incident_spectrum(wave, wavelengths; index = 1) -> Vector
 
 The energy that a [`PlaneWave`](@ref) or a [`PlaneWavePulse`](@ref) in a medium of the given refractive `index` carries through
-a unit of area across its direction, ``n|\tilde{\mathbf E}_\mathrm{inc}|^2/Z_0``, at the `wavelengths` (m) and
-in the units of [`FluxSpectrum`](@ref) (V A s² per m²). A flux divided by it is a cross section. For
-a [`GaussianBeam`](@ref) it is the value at the focus.
+a unit area perpendicular to its direction, ``n|\tilde{\mathbf E}_\mathrm{inc}|^2/Z_0``, at the `wavelengths` (m) and in the
+units of [`FluxSpectrum`](@ref) (V A s² per m²). A flux divided by this quantity is a cross section. For a
+[`GaussianBeam`](@ref), it is the value at the focus.
 
-Through a plane at the angle θ from the wave goes cos θ times as much. In a [`BlochPeriodic`](@ref)
-cell this angle depends on the wavelength λ: sin θ = k λ/(2πn) with the wavevector k along the plane.
+Through a plane inclined at the angle θ to the wavefront, the energy is smaller by the factor cos θ.
+In a [`BlochPeriodic`](@ref) cell, this angle depends on the wavelength λ: sin θ = k λ/(2πn) with the
+wavevector k along the plane.
 """
 function incident_spectrum(w::Union{IncidentWave,PlaneWavePulse}, wavelengths; index = 1)
     σ, ω₀ = w.duration / (2 * sqrt(log(2))), 2π * c₀ / w.wavelength

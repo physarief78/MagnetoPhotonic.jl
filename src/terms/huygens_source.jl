@@ -3,36 +3,37 @@
     HuygensSurfaceSource(wave; sphere)
     HuygensSurfaceSource(wave; position, axis = :x)
 
-Brings a [`PlaneWave`](@ref) or a [`GaussianBeam`](@ref) into a region of the scene through the
-equivalent currents on its surface,
+Introduces a [`PlaneWave`](@ref) or a [`GaussianBeam`](@ref) into a region of the scene through
+the equivalent currents on its surface,
 
 ```math
 \mathbf J_s = \hat{\mathbf n} × \mathbf H_\mathrm{inc}, \qquad \mathbf M_s = -\hat{\mathbf n} × \mathbf E_\mathrm{inc}
 \qquad (\hat{\mathbf n}\ \text{into the region}).
 ```
 
-They radiate the wave inside the region and nothing outside. The region holds the total field,
-the incident and the scattered one, and the rest of the scene the scattered field alone. It is
+These currents radiate the wave inside the region and nothing outside. The region contains the
+total field, which is the sum of the incident and the scattered field, and the rest of the
+scene contains only the scattered field. The region is
 
 - a `box = (from, to)`: two opposite corners (m) with one coordinate per axis of the scene. Along a
   periodic axis the box may span the scene;
 - a `sphere = (center, radius)` (m), in 2D a circle, with [`NodalDGTD`](@ref);
 - or the part of the scene that the wave enters through the plane at `position` (m) on `axis`,
-  towards either end of the axis. The other axes must be periodic.
+  towards either end of the axis. The other axes have to be periodic.
 
-The surface must lie in one medium without poles, of any refractive index, and outside absorbing
-layers. On a DG mesh the region consists of the elements whose centre lies in it, and its faces
-must be straight. On a Yee grid the surface moves to the nearest nodes. The incident wave is then one of
-the grid itself, with the velocity that the grid gives it in each direction and at each frequency, so
-an empty region leaks nothing beyond rounding errors.
+The surface has to lie in one medium without poles, of any refractive index, and outside absorbing
+layers. On a DG mesh, the region consists of the elements whose centres lie in it, and its faces have to
+be straight. On a Yee grid, the surface is moved to the nearest nodes. The incident wave is then a wave
+of the grid itself, with the velocity that the grid assigns to it in each direction and at each
+frequency, so an empty region leaks nothing beyond rounding errors.
 
-A wave at an angle to a periodic axis needs [`BlochPeriodic`](@ref) there. The cell fixes the
-wavevector k along the axis, so each wavelength λ of the pulse travels at an angle of its own,
-sin θ = k λ/(2πn), and at the angle of the `direction` for the central one. Use long pulses at large
-angles.
+A wave at an angle to a periodic axis requires [`BlochPeriodic`](@ref) along that axis. The cell
+fixes the wavevector k along the axis, so each wavelength λ of the pulse travels at its own angle,
+sin θ = k λ/(2πn), which equals that of the `direction` at the central wavelength. Long pulses are
+advisable at large angles.
 
-The source reports the work it does on the field, so an [`EnergyLedger`](@ref) can follow it.
-[`incident_spectrum`](@ref) gives the energy that the wave brings.
+The source reports the work that it performs on the field, which an [`EnergyLedger`](@ref)
+includes in its balance. [`incident_spectrum`](@ref) returns the energy carried by the wave.
 """
 struct HuygensSurfaceSource{W<:IncidentWave} <: AbstractTerm
     wave::W

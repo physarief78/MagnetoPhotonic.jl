@@ -2,17 +2,17 @@
     discretize(model, settings::YeeFDTD; backend = CPU(), precision = Float64Precision(),
                units = OpticalUnits(), verbose = true, ranks = nothing, split = nothing) -> workspace
 
-Put `model` on a Yee grid: build the grid, check every term and monitor, paint the scene
-onto the grid, order the terms by their couplings, instantiate them in internal units on
-`backend`, and print a preflight summary (`verbose = false` silences it). It warns when
-the arrays take more than 95 % of the memory the device had free, and when a curved metal
-crosses the cells (see [`VolumeAverage`](@ref)). Nothing runs yet; see [`step!`](@ref) and
-[`solve!`](@ref).
+Place `model` on a Yee grid: build the grid, check every term and monitor, transfer the
+scene to the grid, order the terms by their couplings, instantiate them in internal units on
+`backend`, and print a preflight summary, which `verbose = false` suppresses. A warning is
+issued if the arrays occupy more than 95 % of the free memory of the device, or if a curved
+metal surface crosses the cells (see [`VolumeAverage`](@ref)). The simulation itself is
+started with [`step!`](@ref) or [`solve!`](@ref).
 
-With `ranks = mpi_ranks()` several processes share the run ([`mpi_ranks`](@ref)). Every one of them calls the same functions
-in the same order, and holds and advances a part of the grid. `split = (2, 2, 1)` cuts it into 2 × 2 × 1 parts;
-without it the ranks have the least to exchange. `results` gives every rank the results of the whole run, and `fields` the fields
-in its own part.
+With `ranks = mpi_ranks()`, several processes share the run ([`mpi_ranks`](@ref)). All of them have to call the same functions in
+the same order, and each stores and advances one part of the grid. `split = (2, 2, 1)` divides it into 2 × 2 × 1 parts; by
+default, the division minimizes the exchange between the ranks. `results` returns the results of the complete run on every rank,
+and `fields` the fields in its own part.
 """
 function discretize(model::MaxwellModel{<:Scene{N}}, settings::YeeFDTD; backend = CPU(),
                     precision::PrecisionPolicy = Float64Precision(), units::OpticalUnits = OpticalUnits(),

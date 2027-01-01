@@ -4,7 +4,7 @@
     HybridWorkspace
 
 Runtime state of a [`HybridFDTD_DGTD`](@ref) simulation: the outer [`YeeWorkspace`](@ref),
-the inner [`DGWorkspace`](@ref), the two-way [`HybridCoupler`](@ref), the snapped coupling
+the inner [`DGWorkspace`](@ref), the two-way `HybridCoupler`, the snapped coupling
 box and the even substep ratio `m_sub = 2 m_half`. Made by [`discretize`](@ref).
 """
 mutable struct HybridWorkspace{N,Y<:YeeWorkspace{N},D<:DGWorkspace,LM<:LinearMaxwellState,C<:HybridCoupler,MM,Mod}
@@ -143,7 +143,7 @@ function split_monitors(monitors, hbox::HybridBox{N}, magnet_owner::Symbol, m_su
     return Tuple(yee_list), Tuple(dg_list), mmap
 end
 
-"Discretize a 2D or 3D MaxwellModel onto a two-way HybridFDTD_DGTD workspace."
+"Discretize a 2D or 3D `MaxwellModel` for the coupled [`HybridFDTD_DGTD`](@ref) solver."
 function discretize(model::MaxwellModel{<:Scene{N}}, settings::HybridFDTD_DGTD{<:YeeFDTD,<:NodalDGTD,N};
                     backend = CPU(), precision::PrecisionPolicy = Float64Precision(),
                     units::OpticalUnits = OpticalUnits(), verbose::Bool = true, ranks = nothing, split = nothing) where {N}
@@ -452,7 +452,7 @@ end
 
 function preflight(io::IO, ws::HybridWorkspace{N}, settings::HybridFDTD_DGTD, free = nothing) where {N}
     u, g, m = ws.yee.units, ws.yee.grid, ws.dg.mesh
-    backend = nameof(typeof(ws.yee.backend))
+    backend = backend_name(ws.yee.backend)
     noun = N == 3 ? "tetrahedra" : "triangles"
     println(io, "MagnetoPhotonic ", pkgversion(@__MODULE__), " · HybridFDTD_DGTD $(N)D · ", backend, " · ", ws.yee.precision)
     println(io, "  yee grid  ", join((describe_axis(u, g.axes[a], AXIS_NAMES[a]) for a in 1:N), "; "),

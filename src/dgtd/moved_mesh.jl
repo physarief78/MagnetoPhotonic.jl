@@ -329,17 +329,17 @@ with_points(mesh::DGGeometryMesh, points) = typeof(mesh)(points, simplices(mesh)
 """
     moved_mesh(mesh, from, to; degree = 4, film = nothing) -> mesh
 
-The `mesh` of the model `from` for the model `to`, which has the same shapes with other places and sizes: a radius, a gap, the points of a
-[`Polygon`](@ref). The elements stay the same, and their vertices follow the surfaces. So the results of a simulation change
-smoothly with the shapes, without the small jumps that a new mesh brings:
+Return the `mesh` of the model `from`, moved to fit the model `to`, which contains the same shapes with different positions and sizes,
+such as a radius, a gap or the points of a [`Polygon`](@ref). The elements remain the same, and their vertices follow the surfaces. The
+results of a simulation therefore vary smoothly with the shapes, without the small discontinuities that a new mesh introduces:
 
     model(gap) = MaxwellModel(scene_with(gap); terms, sources, boundaries, monitors)
     mesh = generate_mesh(model(20e-9))
     wider = moved_mesh(mesh, model(20e-9), model(21e-9))
 
-Nothing else may differ between the models. The surfaces must not move in absorbing layers, nor at sources, monitors, ports and films, where the mesh stays as
-it is. Where the shapes move so far that an element would collapse, a new mesh is needed. Use the `degree` and the `film` of [`NodalDGTD`](@ref).
-[`design_gradient`](@ref) moves the mesh in the same way.
+The models may not differ in any other respect. Surfaces may not move within absorbing layers or at sources, monitors, ports and films, where the
+mesh remains unchanged. If the shapes move so far that an element would collapse, a new mesh is required. `degree` and `film` should be those of
+[`NodalDGTD`](@ref). [`design_gradient`](@ref) moves the mesh in the same way.
 """
 moved_mesh(mesh::DGGeometryMesh, from::MaxwellModel, to::MaxwellModel; degree::Integer = 4, film = nothing) =
     move_mesh(mesh, from, to, changed_shapes(from, to); degree, film)

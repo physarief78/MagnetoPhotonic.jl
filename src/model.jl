@@ -1,14 +1,14 @@
 """
     MaxwellModel(scene; terms, sources = (), boundaries = (), monitors = (;))
 
-The physics of a simulation, in SI units and without a grid. `terms` must contain one
-[`LinearMaxwell`](@ref)`()`. Name the monitors with a NamedTuple, for example
-`monitors = (reflected = FluxSpectrum(...), ledger = EnergyLedger())`; `solve!` returns
+The physics of a simulation, in SI units and independent of the grid. `terms` has to contain
+one [`LinearMaxwell`](@ref)`()`. The monitors are named through a NamedTuple, for example
+`monitors = (reflected = FluxSpectrum(...), ledger = EnergyLedger())`, and `solve!` returns
 their results under the same names.
 
-Sources and boundaries are terms too. They are listed apart because they change the curl
-update itself: in each half step they run right after `LinearMaxwell`, before the other
-terms, which solve local laws (such as pole currents) with the complete curl.
+Sources and boundaries are also terms. They are listed separately because they modify the
+curl update itself: in each half step they run immediately after `LinearMaxwell` and before
+the other terms, which solve local laws (such as pole currents) with the complete curl.
 """
 struct MaxwellModel{S,T<:Tuple,So<:Tuple,B<:Tuple,M}
     scene::S

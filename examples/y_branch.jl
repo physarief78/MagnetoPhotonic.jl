@@ -1,7 +1,8 @@
-# Light from two Si₃N₄ guides that join in a Y-branch, in both solvers. The branch gives the power of one arm at most
-# half a way out: the rest leaves the guide at the junction. With light in both arms the output depends on their phases.
-# In phase nearly all of it arrives. In opposite phases it would need a mode that the output does not have, and nothing arrives.
-#     julia --project=test/gmsh examples/y_branch.jl
+# Light from two Si₃N₄ guides that join in a Y-branch, in both solvers. The branch transmits at most half of the power of a
+# single arm, and the remainder leaves the guide at the junction. With light in both arms, the output depends on their relative
+# phase. In phase, nearly all of the light is transmitted. In antiphase, the light would require a mode that the output guide
+# does not support, and nothing is transmitted.
+#     julia --project=examples examples/y_branch.jl
 using MagnetoPhotonic, Gmsh, Printf
 
 silica, nitride = Medium("SiO2"; eps_inf = 2.085), Medium("Si3N4"; eps_inf = 4.0)

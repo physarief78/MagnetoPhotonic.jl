@@ -1,17 +1,18 @@
 """
     VolumeAverage()
 
-Each E site holds the volume average ⟨ε∞⟩ of the media in its box: exact for E along a
-flat interface, first order for E across an interface and at curved ones. The default.
+Assigns to each E site the volume average ⟨ε∞⟩ of the media in its box. The average is exact
+for E along a flat interface and of first order for E across an interface and at curved
+ones. This is the default.
 
-Curved metals are its weak point, with either way of averaging. A cell at the surface that
-mixes metal and vacuum across the field has a mean ε near zero at some wavelength, and it
-absorbs too much there, the more so the lower the loss of the metal. On cells of 2 nm a gold
-rod of radius 50 nm absorbs 1.4 to 5 times the exact power, depending on the wavelength between
-600 and 800 nm; a rod with ε = −1.4 + 26i, close to GdFeCo, 1.07 times. Use
-[`NodalDGTD`](@ref) with a mesh that follows the surface. On a Yee grid, `whole_cell_metals = true`
-builds the shape from the cells whose centres lie in it: for the gold rod that leaves an error
-of 5 to 9 % at 2 nm, which falls roughly in proportion to the cell size.
+Curved metal surfaces are not represented well by either method of averaging. If a cell at the surface mixes metal and vacuum
+across the field, its mean ε approaches zero at a certain wavelength, and the cell absorbs too much light there, particularly if
+the loss of the metal is low. On cells of 2 nm, a gold rod of radius 50 nm absorbs 1.4 to 5 times the exact power, depending on
+the wavelength between 600 and 800 nm, whereas a rod with ε = −1.4 + 26i, close to GdFeCo, absorbs 1.07 times the exact power.
+[`NodalDGTD`](@ref) or [`HybridFDTD_DGTD`](@ref) with a mesh that follows the surface is therefore recommended. On a Yee grid,
+`whole_cell_metals = true` constructs the shape from the cells whose centres lie in it. For the gold rod, this leaves an error
+of 5 to 9 % at 2 nm, which decreases roughly in proportion to the cell size. In 3D, the staircase surface also shifts the
+resonances, and the result for a gold sphere of radius 60 nm deviates by 40 % on cells of 5 nm.
 """
 struct VolumeAverage end
 
@@ -19,40 +20,43 @@ struct VolumeAverage end
     AnisotropicSubpixel()
 
 Anisotropic subpixel smoothing (Farjadpour et al. 2006, Kottke et al. 2008). Where an
-interface between two non-dispersive media crosses the box of an E site, ε∞⁻¹ there becomes
-the tensor ⟨ε⁻¹⟩ n nᵀ + ⟨ε⟩⁻¹ (I − n nᵀ), with n the normal of the interface: the component
-across the interface sees the harmonic mean, the components along it the arithmetic mean.
-Its off-diagonal parts couple each component to the four nearest sites of the others, in a
-symmetric way that keeps the exact energy of the Yee scheme. Sites holding a dispersive
-medium keep the volume average, as in Meep.
+interface between two non-dispersive media crosses the box of an E site, ε∞⁻¹ is replaced by
+the tensor ⟨ε⁻¹⟩ n nᵀ + ⟨ε⟩⁻¹ (I − n nᵀ), with n the normal of the interface. The component
+across the interface thus experiences the harmonic mean, and the components along it the
+arithmetic mean. The off-diagonal parts couple each component to the four nearest sites of
+the others, in a symmetric form that conserves the exact energy of the Yee scheme. Sites
+that contain a dispersive medium retain the volume average, as in Meep.
 
-On a row of rods with ε = 12, E along the rods (TM) converges as dx² and E in their plane
-(TE) as dx^1.5, with errors 13 to 120 times smaller than with [`VolumeAverage`](@ref). Along a
-straight slanted wall the errors of the sites do not average out. There E in the plane converges
-as dx, with about a tenth of the error of `VolumeAverage`. At a flat face along the grid the tensor
-is diagonal, so no components are coupled there.
-Recommended for dielectric waveguides and resonators. `VolumeAverage` stays the default,
-since switching changes the results of existing scripts.
+For a row of rods with ε = 12, E along the rods (TM) converges as dx² and E in their plane (TE) as
+dx^1.5, with errors 13 to 120 times smaller than with [`VolumeAverage`](@ref). Along a straight
+slanted wall, the errors of the sites do not cancel on average. In that case, E in the plane
+converges as dx, with about a tenth of the error of `VolumeAverage`. At a flat face along the grid
+the tensor is diagonal, so no components are coupled. This method is recommended for dielectric
+waveguides and resonators. `VolumeAverage` remains the default, since a change would alter the
+results of existing scripts.
 """
 struct AnisotropicSubpixel end
 
 """
     YeeFDTD(; dx, courant = 0.99, subpixel = VolumeAverage(), whole_cell_metals = false)
 
-Yee finite differences. `dx` sets the cells (m): one spacing for every axis, a tuple with
-one spacing per axis, or, for a graded axis, a vector of node positions from 0 to the
-scene size in place of its spacing: `dx = (2e-9, 2e-9, z_nodes)`. The time step is
+Finite differences on a Yee grid. `dx` determines the cells (m): one spacing for every axis,
+a tuple with one spacing per axis or, for a graded axis, a vector of node positions from 0
+to the scene size in place of its spacing, as in `dx = (2e-9, 2e-9, z_nodes)`. The time step
+is
 
     Δt = courant / (c₀ √(Σₐ 1/Δₐ²)),    Δₐ the smallest cell along axis a,
 
-so `courant = 1` is the stability limit in vacuum; in 1D it also makes propagation in
-vacuum exact. Media with ε∞ < 1 need courant ≤ √(min ε∞). `subpixel` chooses how ε∞ is
-averaged where interfaces cross cells: [`VolumeAverage`](@ref) or [`AnisotropicSubpixel`](@ref).
+so that `courant = 1` is the stability limit in vacuum. In 1D, this value also makes the
+propagation in vacuum exact. Media with ε∞ < 1 require courant ≤ √(min ε∞). `subpixel`
+determines how ε∞ is averaged where interfaces cross cells: [`VolumeAverage`](@ref) or
+[`AnisotropicSubpixel`](@ref).
 
-Neither suits a curved or slanted surface of a metal. With `whole_cell_metals = true` a shape of a
-metal (a medium with a [`Drude`](@ref) pole) with such a surface becomes the cells whose centres lie
-in it, and so does one that cuts into a metal added before it, such as a hole. Slabs, boxes and
-polygons with all edges along the axes keep their exact faces.
+Neither method is suitable for a curved or slanted surface of a metal. With
+`whole_cell_metals = true`, a metal shape (a medium with a [`Drude`](@ref) pole) with such a surface
+is represented by the cells whose centres lie in it. The same applies to a shape that cuts into a
+metal added before it, such as a hole. Slabs, boxes and polygons whose edges all lie along the axes
+retain their exact faces.
 """
 struct YeeFDTD{D,S}
     dx::D
@@ -239,9 +243,9 @@ end
 """
     site_volume(grid, field, c, I)
 
-The volume (internal units) that a site stands for in sums over the grid: the cell width
-along the directions where it sits at a half node and the dual width where it sits at a
-node. Absent axes count as 1.
+The volume (internal units) represented by a site in sums over the grid: the cell width
+along the directions in which the site lies at a half node, and the dual width along those
+in which it lies at a node. Absent axes count as 1.
 """
 function site_volume(g::YeeGrid, field::Symbol, c, I)
     v = 1.0

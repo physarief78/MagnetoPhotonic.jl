@@ -1,4 +1,5 @@
-# Run with MagnetoPhotonic and Gmsh in the active environment.
+# Generates a mesh from a scene, saves it and reads it again.
+#     julia --project=examples examples/automatic_mesh.jl
 using MagnetoPhotonic, Gmsh
 
 scene = Scene(size = (1e-6, 1e-6)) do s

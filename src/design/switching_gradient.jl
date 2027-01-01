@@ -427,8 +427,8 @@ check_magnet_place(::DGWorkspace, magnet) = nothing
     design_gradient(f, model, θ, settings::YeeFDTD; tstop, steps = nothing, backend = CPU(), precision = Float64Precision(), verbose = false)
         ->  (; value, gradient, unsettled, results)
 
-The value of an objective and its derivatives by parameters θ of the light and of the magnet, for a run in which light changes the magnet of a
-[`FourTemperatureLLB`](@ref) or a [`DynamicLLG`](@ref):
+Return the value of an objective and its derivatives with respect to parameters θ of the light and of the magnet, for a run in which light
+changes the magnet of a [`FourTemperatureLLB`](@ref) or a [`DynamicLLG`](@ref):
 
 ```julia
 model(θ) = MaxwellModel(scene;
@@ -438,28 +438,32 @@ model(θ) = MaxwellModel(scene;
 (; value, gradient) = design_gradient(r -> r.final.m_TM[1, 1], model, (amplitude = 2.6e8, duration = 50e-15), YeeFDTD(dx = 2e-9); tstop = 300e-15)
 ```
 
-`model(θ)` returns the [`MaxwellModel`](@ref), or a tuple of models, for parameters θ: a number, an array, or a tuple or named tuple of them. They may set the numbers
-of the sources, the strength of an [`InverseFaradayTorque`](@ref), and the parameters of the magnet: for a [`FourTemperatureLLB`](@ref), the constants of its
-[`Ferrimagnet`](@ref) other than its Curie temperature (with `smooth = true` and a fixed initial configuration); for a [`DynamicLLG`](@ref), its saturation, damping,
-gyromagnetic ratio, demagnetization factors, positive temperature, initial magnetization direction, and the parameters of any [`MagneticEnergy`](@ref) (built-in or custom).
-For a thermal gradient keep the seed and the step counter of an initial [`SpinState`](@ref) fixed. This differentiates a single realization of the noise.
-The rest of the model stays the same. `gradient` has the form of θ. The objective `f` takes the results of the monitors, and may use all numbers of a [`MagnetTrace`](@ref)
-and of a [`MagnetSnapshot`](@ref).
+`model(θ)` returns the [`MaxwellModel`](@ref), or a tuple of models, for parameters θ, which may be a number, an array, or a tuple or named tuple of
+these. They may determine the values of the sources, the strength of an [`InverseFaradayTorque`](@ref) and the parameters of the magnet. For a
+[`FourTemperatureLLB`](@ref), these are the constants of its [`Ferrimagnet`](@ref) other than the Curie temperature, with `smooth = true` and a fixed
+initial configuration. For a [`DynamicLLG`](@ref), they are the saturation, damping, gyromagnetic ratio, demagnetization factors, positive
+temperature, initial magnetization direction, and the parameters of any [`MagneticEnergy`](@ref), whether built-in or custom. For a thermal gradient,
+the seed and the step counter of an initial [`SpinState`](@ref) have to be kept fixed, and the derivative then refers to a single realization of the
+noise. The rest of the model remains the same. `gradient` has the form of θ. The objective `f` receives the results of the monitors and may use all
+values of a [`MagnetTrace`](@ref) and of a [`MagnetSnapshot`](@ref).
 
-The derivatives go back through all steps of the run. The Maxwell equations do it by reciprocity: light with the magnetization reversed, driven by the heat or magnetization
-change taken by the magnet. For a [`FourTemperatureLLB`](@ref), each cell replays its steps with forward-mode duals; for a [`DynamicLLG`](@ref), the coupled cells run
-through the analytic transpose of the implicit-midpoint LLG step and nested derivatives of the magnetic energies. These are finite-time objectives.
-`unsettled` is always zero here and does not measure convergence with respect to `tstop` or the time step.
+The derivatives are propagated backwards through all steps of the run. For the Maxwell equations this relies on reciprocity: light with the
+magnetization reversed is driven by the heat or the change of magnetization that the magnet has received. For a [`FourTemperatureLLB`](@ref), each
+cell repeats its steps with forward-mode duals. For a [`DynamicLLG`](@ref), the coupled cells use the analytic transpose of the implicit-midpoint LLG
+step and nested derivatives of the magnetic energies. The objectives refer to a finite time. `unsettled` is therefore always zero and does not measure
+convergence with respect to `tstop` or the time step.
 
-The cost depends on the number of magnetic parameters and on how much history fits in memory. The reverse light solve needs a second workspace.
-The default record length targets 40 % of the remaining memory. Longer runs replay the intervening steps from checkpoints.
+The cost depends on the number of magnetic parameters and on the length of the history that fits in memory. The reverse run of the light
+requires a second workspace. By default, the record occupies 40 % of the remaining memory, and longer runs repeat the intervening steps from
+checkpoints.
 
-Some picoseconds after a pulse a [`FourTemperatureLLB`](@ref) cell has either switched or not. So the late mean of m over many cells is nearly a staircase: its derivative
-comes from the few cells that are close to their threshold just then, and says little about larger changes of the pulse. Temperatures, or m soon after the pulse, change more
-evenly.
+Some picoseconds after a pulse, a cell of a [`FourTemperatureLLB`](@ref) has either switched or not. The mean of m over many cells at late times
+therefore resembles a staircase: its derivative stems from the few cells that are close to their threshold and reveals little about larger changes of
+the pulse. Temperatures, and m shortly after the pulse, vary more smoothly.
 
-The models for θ ± 10⁻⁶|θ| give the changes in the sources and magnetic constants. Supply `steps` for other increments or when a parameter is zero.
-Match the structure of θ, including field names and array sizes. The two perturbed values must be finite and distinct in Float64.
+The models for θ ± 10⁻⁶|θ| determine the changes in the sources and the magnetic constants. `steps` specifies other increments and is required if a
+parameter is zero. It has to match the structure of θ, including field names and array sizes. The two perturbed values have to be finite and
+distinct in Float64.
 """
 function design_gradient(f, model, θ, settings::YeeFDTD; tstop, steps = nothing, backend = CPU(), precision::PrecisionPolicy = Float64Precision(),
                          units::OpticalUnits = OpticalUnits(), verbose::Bool = false, ranks = nothing)

@@ -1,6 +1,7 @@
-# Two gold rods 5 nm apart: the light that they scatter and absorb, and the field between them. The elements in the gap are a hundred
-# times smaller than the wavelength. With `ADER_LTS` only they take short steps; the first line of the output shows what that saves.
-#     julia --project=test/gmsh examples/nanogap.jl
+# Scattering, absorption and the field in the gap of two gold rods separated by 5 nm. The elements in the gap are a hundred times
+# smaller than the wavelength. With `ADER_LTS`, only these elements take short steps, and the first line of the output shows the time
+# saved.
+#     julia --project=examples examples/nanogap.jl
 using MagnetoPhotonic, Gmsh, Printf
 
 const c0, Z0 = 299792458.0, 376.730313412
