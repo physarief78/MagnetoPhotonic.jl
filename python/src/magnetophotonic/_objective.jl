@@ -100,14 +100,48 @@ error, both multiplied by the size of the numbers.
 function array_slopes(f, a)
     sizes = entry_sizes(a)
     largest = maximum(sizes; init = 0.0)
-    slopes, weight, doubt = zeros(length(sizes)), 0.0, 0.0
+    slopes, errors = zeros(length(sizes)), zeros(length(sizes))
     # A joint perturbation can cancel even for a linear contrast of four samples.
     # NumPy objectives are opaque, so check each real degree of freedom separately.
     for i in eachindex(sizes)
-        slopes[i], error = extrapolated(δ -> f(shifted(a, i, δ)), sizes[i], largest)
-        weight, doubt = max(weight, largest * abs(slopes[i])), max(doubt, largest * error)
+        slopes[i], errors[i] = extrapolated(δ -> f(shifted(a, i, δ)), sizes[i], largest)
     end
-    return slopes, weight, doubt
+    slopes, errors = refined(f, a, slopes, errors, largest)
+    return slopes, largest * maximum(abs, slopes; init = 0.0), largest * maximum(errors; init = 0.0)
+end
+
+"""
+    refined(f, a, slopes, errors, largest) -> (slopes, errors)
+
+Repeats the differences that have not converged at much shorter distances. The maximum of a spectrum requires this, for example: its neighbours are
+often lower by less than 1 %, so they become the maximum when they are changed by more.
+
+An objective that rounds, or that calculates in single precision, appears to be constant at such distances. The new slopes are therefore used only if
+they predict how the objective changes. Otherwise, the former ones remain, with their errors.
+"""
+function refined(f, a, slopes, errors, largest)
+    tolerance = 1e-9 * maximum(abs, slopes; init = 0.0)
+    uncertain = findall(>(tolerance), errors)
+    (isempty(uncertain) || iszero(largest)) && return slopes, errors
+    new, doubts = copy(slopes), copy(errors)
+    for i in uncertain, h in (1e-5, 1e-7)
+        doubts[i] > tolerance || continue
+        slope, error = differences(δ -> f(shifted(a, i, δ)), h * largest)
+        error < doubts[i] && ((new[i], doubts[i]) = (slope, error))
+    end
+    return predicts(f, a, new, largest) ? (new, doubts) : (slopes, errors)
+end
+
+"Whether the slopes predict the change of f(a) when all numbers change irregularly, by 1e-9 of the largest one or less."
+function predicts(f, a, slopes, largest)
+    scale = maximum(abs, slopes; init = 0.0)
+    iszero(scale) && return false
+    return all(1:2) do k
+        u = [(r = sin(1e4 * sin(k + 2i)); copysign(0.5 + abs(r) / 2, r)) for i in eachindex(slopes)]
+        δ = 1e-9 * largest
+        change = (f(shifted(a, δ * u)) - f(shifted(a, -δ * u))) / 2δ
+        abs(change - sum(slopes .* u)) ≤ 1e-5 * scale
+    end
 end
 
 "The size of each of the `numbers` in a. The real and the imaginary part of a complex number have the size of its modulus."
@@ -122,6 +156,11 @@ function shifted(a::AbstractArray, i, δ)
     b[mod1(i, length(b))] += i > length(b) ? im * δ : δ
     return b
 end
+
+"The array a with δ[i] added to each number i."
+shifted(a::Real, δ::Vector) = a + only(δ)
+shifted(a::AbstractArray{<:Real}, δ::Vector) = a .+ reshape(δ, size(a))
+shifted(a::AbstractArray{<:Complex}, δ::Vector) = a .+ reshape(complex.(δ[1:length(a)], δ[length(a)+1:end]), size(a))
 
 """
     extrapolated(f, size, largest) -> (slope, doubt)

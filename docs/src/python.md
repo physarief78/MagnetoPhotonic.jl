@@ -241,8 +241,9 @@ components at once can cancel, so it checks each component separately, even when
 objective evaluation without rerunning the simulation. For long traces, an objective written in Julia, such as
 `"r -> log(r.ahead.flux[2] / r.ahead.flux[1])"`, lets the package use automatic differentiation. Its indices count from 1.
 
-Use a smooth, deterministic objective. The package can warn when the estimates disagree. A warning cannot catch every discontinuity,
-so check important gradients against a change in the design.
+Use a deterministic objective that is smooth at the current design. A maximum, such as `np.max(r.ahead.flux)`, is suitable as well, because the package
+repeats differences that do not converge at shorter distances. An objective that rounds its result, calculates in single precision or contains random
+numbers causes a warning. A warning cannot catch every discontinuity, so check important gradients against a change in the design.
 
 Like `state.evolve`, `mp.design_gradient` runs in a single call, which Ctrl-C interrupts at its end.
 

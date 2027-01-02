@@ -1,5 +1,7 @@
 """Gradients of patterns. The reference is the same objective in Julia, which the package differentiates exactly."""
 
+import warnings
+
 import numpy as np
 import pytest
 
@@ -72,6 +74,30 @@ def test_monitor_derivative_near_domain_boundary(reference):
         end
     """)
     assert slope == pytest.approx(-0.5 / np.sqrt(0.002), rel=1e-9)
+
+
+def test_monitor_derivatives_of_a_maximum(reference):
+    """Neighbours that are lower by less than 1 % have no influence on a maximum. Objectives that round remain in doubt."""
+    slopes, weight, doubt = reference("""
+        let B = Main.MagnetoPhotonicBridge
+            B.array_slopes(maximum, exp.(-((1:60) .- 27.3) .^ 2 ./ 600))
+        end
+    """)
+    np.testing.assert_allclose(slopes, np.arange(60) == 26, atol=1e-7)
+    assert doubt <= 1e-9 * weight
+    for rounded in ("Float64(sum(Float32.(a)))", "round(sum(a); digits = 6)"):
+        slopes, weight, doubt = reference(f"Main.MagnetoPhotonicBridge.array_slopes(a -> {rounded}, [0.3141593, 0.7182818, 0.4142136])")
+        np.testing.assert_allclose(slopes, 1, rtol=0.1)
+        assert doubt > 1e-6 * weight
+
+
+def test_gradient_of_the_peak_of_a_spectrum():
+    model = layers(density(), monitors={"ahead": mp.FluxSpectrum(position=2.2e-6, wavelengths=np.linspace(700e-9, 900e-9, 41))})
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", mp.MagnetoPhotonicWarning)
+        r = assert_same_gradient(lambda r: np.max(r.ahead.flux) / SCALE, f"r -> maximum(r.ahead.flux) / {SCALE}", model, yee(), tstop=250e-15)
+    flux = np.sort(r.results.ahead.flux)
+    assert flux[-2] > 0.99 * flux[-1]
 
 
 def test_gradient_of_a_pattern(reference):
