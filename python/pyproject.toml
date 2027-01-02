@@ -14,6 +14,8 @@ keywords = ["electromagnetics", "FDTD", "discontinuous Galerkin", "nanophotonics
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Topic :: Scientific/Engineering :: Physics",
 ]
@@ -24,7 +26,10 @@ test = ["pytest>=8"]
 examples = ["matplotlib>=3.6", "scipy"]
 
 [project.urls]
+Documentation = "https://physarief78.github.io/MagnetoPhotonic.jl/stable/python/"
 Repository = "https://github.com/physarief78/MagnetoPhotonic.jl"
+Changelog = "https://github.com/physarief78/MagnetoPhotonic.jl/blob/main/CHANGELOG.md"
+Issues = "https://github.com/physarief78/MagnetoPhotonic.jl/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]

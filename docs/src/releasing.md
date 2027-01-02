@@ -57,6 +57,16 @@ git push origin vX.Y.Z
 The tag publishes the documentation, and the address `stable` then leads to the new version. A published tag is not moved. An error that is discovered
 later is corrected in the next version.
 
+## Publication on PyPI and in the General registry
+
+Both registries are permanent: the files of a published version cannot be exchanged, and a version cannot be registered twice.
+
+1. Start the workflow **PyPI** under "Actions" on GitHub with the tag and the index `testpypi`, and inspect the page of the trial version. Then start it
+   again with the index `pypi`. PyPI recognizes the workflow as a trusted publisher, so neither a password nor a token is stored on GitHub.
+2. Write the comment `@JuliaRegistrator register` on the commit of the tag. The pull request that it opens in the
+   [General registry](https://github.com/JuliaRegistries/General) is merged automatically if all conditions are fulfilled, after three days for a new
+   package and after 15 minutes for a new version. Questions of the reviewers are answered by a person, in their own words.
+
 ## Publication on GitHub and Zenodo
 
 1. Create a release from the tag on GitHub, with the new section of `CHANGELOG.md` as its description.

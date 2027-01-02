@@ -5,12 +5,20 @@ media in the time domain. Models are described in SI units and solved on Yee gri
 The simulations run in Julia, in the same process as Python, and return NumPy arrays.
 
 ```
-pip install "magnetophotonic @ git+https://github.com/physarief78/MagnetoPhotonic.jl@v1.0.0#subdirectory=python"
+pip install magnetophotonic
 python -m magnetophotonic
 ```
 
 The second command prepares Julia, which takes some minutes, and describes the installation. Without it, the first simulation performs this step.
 NVIDIA cards, automatic meshes and restart files require further Julia packages, which `python -m magnetophotonic --add cuda gmsh hdf5` installs.
+
+The same version can also be installed from the repository:
+
+```
+pip install "magnetophotonic @ git+https://github.com/physarief78/MagnetoPhotonic.jl@v1.0.0#subdirectory=python"
+```
+
+The following example computes the light transmitted through a gold film of 20 nm:
 
 ```python
 import numpy as np
@@ -34,8 +42,9 @@ r.ahead.flux / mp.incident_spectrum(pulse, wavelengths)     # array([0.1412, 0.1
 ```
 
 The [guide](https://github.com/physarief78/MagnetoPhotonic.jl/blob/v1.0.0/docs/src/python.md) describes the interface, including magnets, meshes
-and inverse design, and its differences from Julia. Three notebooks in the folder `notebooks` simulate a gold film, switch a magnet with light and design a
-flat lens, and the folder `examples` contains complete scripts. They require Matplotlib and SciPy.
+and inverse design, and its differences from Julia. Three [notebooks](https://github.com/physarief78/MagnetoPhotonic.jl/tree/v1.0.0/python/notebooks) simulate a
+gold film, switch a magnet with light and design a flat lens, and the folder [examples](https://github.com/physarief78/MagnetoPhotonic.jl/tree/v1.0.0/python/examples)
+contains complete scripts. They require Matplotlib and SciPy.
 
 ## Development
 

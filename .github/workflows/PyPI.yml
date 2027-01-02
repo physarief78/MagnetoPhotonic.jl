@@ -1,0 +1,63 @@
+name: PyPI
+
+# Publishes the Python package of a release. It is started by hand, first with the index "testpypi" and then with "pypi".
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of the release, such as v1.0.0
+        required: true
+      index:
+        description: Index that receives the files
+        type: choice
+        options: [testpypi, pypi]
+        default: testpypi
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Build the files
+        run: |
+          python -m pip install build twine
+          python -m build python --outdir dist
+          python -m twine check --strict dist/*
+      - name: Compare the version with the tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          test -f "dist/magnetophotonic-${TAG#v}.tar.gz"
+          test -f "dist/magnetophotonic-${TAG#v}-py3-none-any.whl"
+          grep -F "\"$TAG\")" python/src/magnetophotonic/_environment.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:                          # the only job that may identify itself to PyPI
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: ${{ inputs.index }}
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
+        with:
+          repository-url: ${{ inputs.index == 'pypi' && 'https://upload.pypi.org/legacy/' || 'https://test.pypi.org/legacy/' }}

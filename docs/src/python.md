@@ -9,6 +9,12 @@ callbacks in Python can also add time.
 Python 3.10 or later is required:
 
 ```
+pip install magnetophotonic
+```
+
+The same version can also be installed from the repository:
+
+```
 pip install "magnetophotonic @ git+https://github.com/physarief78/MagnetoPhotonic.jl@v1.0.0#subdirectory=python"
 ```
 

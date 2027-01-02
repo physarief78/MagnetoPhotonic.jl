@@ -27,7 +27,7 @@ All three run on the processor and on NVIDIA graphics cards.
 
 ## Getting started
 
-The package requires Julia 1.12 or later and is not included in the General registry:
+The package requires Julia 1.12 or later and is installed from GitHub:
 
 ```julia
 using Pkg
@@ -141,6 +141,13 @@ Meep offers cylindrical coordinates, nonlinear media and a library of materials,
 ## Contributing
 
 Error reports, corrections and new physics are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to submit them.
+
+## Use of AI assistants
+
+Version 1 was developed with extensive use of AI assistants, which wrote large parts of the code, the tests and the documentation according to the
+specifications of the author. Claude Opus 5.5 and 5.6 managed and implemented the code, Gemini Neon 4 was used for literature research and for the first
+implementation of the physics, and GPT Astra 6.3 assessed the implemented code. The author is responsible for the physics, the mathematics, the
+verification and the review. [AI_POLICY.md](AI_POLICY.md) contains the full statement and the rules for contributions.
 
 ## Citing
 

@@ -27,7 +27,7 @@ All three run on the processor and on NVIDIA graphics cards. The same simulation
 
 ## Installation
 
-The package requires Julia 1.12 or later. As it is not included in Julia's General registry, it is installed from GitHub:
+The package requires Julia 1.12 or later and is installed from GitHub:
 
 ```julia
 using Pkg
