@@ -5,7 +5,7 @@ media in the time domain. Models are described in SI units and solved on Yee gri
 The simulations run in Julia, in the same process as Python, and return NumPy arrays.
 
 ```
-pip install "magnetophotonic @ git+https://github.com/physarief78/MagnetoPhotonic.jl@v1-dev#subdirectory=python"
+pip install "magnetophotonic @ git+https://github.com/physarief78/MagnetoPhotonic.jl@v1.0.0-rc1#subdirectory=python"
 python -m magnetophotonic
 ```
 
@@ -33,7 +33,7 @@ r = ws.solve(tstop=100e-15)
 r.ahead.flux / mp.incident_spectrum(pulse, wavelengths)     # array([0.1412, 0.1114, 0.0898])
 ```
 
-The [guide](https://github.com/physarief78/MagnetoPhotonic.jl/blob/v1-dev/docs/src/python.md) describes the interface, including magnets, meshes
+The [guide](https://github.com/physarief78/MagnetoPhotonic.jl/blob/v1.0.0-rc1/docs/src/python.md) describes the interface, including magnets, meshes
 and inverse design, and its differences from Julia. Three notebooks in the folder `notebooks` simulate a gold film, switch a magnet with light and design a
 flat lens, and the folder `examples` contains complete scripts. They require Matplotlib and SciPy.
 

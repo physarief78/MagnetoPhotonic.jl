@@ -15,7 +15,7 @@ from pathlib import Path
 from . import __version__
 
 JULIA = "^1.12"
-SOURCE = ("https://github.com/physarief78/MagnetoPhotonic.jl", "v1-dev")
+SOURCE = ("https://github.com/physarief78/MagnetoPhotonic.jl", "v1.0.0-rc1")
 
 PREPARE = """
 using Pkg

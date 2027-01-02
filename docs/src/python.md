@@ -9,7 +9,7 @@ callbacks in Python can also add time.
 Python 3.10 or later is required:
 
 ```
-pip install "magnetophotonic @ git+https://github.com/physarief78/MagnetoPhotonic.jl@v1-dev#subdirectory=python"
+pip install "magnetophotonic @ git+https://github.com/physarief78/MagnetoPhotonic.jl@v1.0.0-rc1#subdirectory=python"
 ```
 
 The first simulation prepares Julia, which takes some minutes and happens once for each version of the package. An installed Julia 1.12 or later is
@@ -55,7 +55,7 @@ r = ws.solve(tstop=100e-15)
 r.ahead.flux / mp.incident_spectrum(pulse, wavelengths)     # array([0.1412, 0.1114, 0.0898])
 ```
 
-The notebook [first_simulation.ipynb](https://github.com/physarief78/MagnetoPhotonic.jl/blob/v1-dev/python/notebooks/first_simulation.ipynb)
+The notebook [first_simulation.ipynb](https://github.com/physarief78/MagnetoPhotonic.jl/blob/v1.0.0-rc1/python/notebooks/first_simulation.ipynb)
 explains this simulation step by step and varies the film and the grid. Two further notebooks switch a magnet with light and design a flat lens. They
 require Jupyter, Matplotlib and SciPy. [Examples](@ref) lists them together with five scripts, one of which computes the light scattered by a glass rod
 and compares it with the exact series:

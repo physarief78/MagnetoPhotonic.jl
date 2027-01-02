@@ -4,9 +4,9 @@ Features take priority over speed. Each idea for higher speed is tried at most t
 
 # Before the release of 1.0
 
-- The tests of the Python package on GitHub, for Linux and Windows, have to pass.
-- The revision `v1-dev` in `python/src/magnetophotonic/_environment.py`, in the documentation and in the notebooks has to be
-  replaced by the tag of each release.
+- The installation from the tag `v1.0.0-rc1` has to be tested in Julia and in Python.
+- The revision `v1.0.0-rc1` in `python/src/magnetophotonic/_environment.py`, in the documentation and in the notebooks has to be
+  replaced by `v1.0.0`, and later by the tag of each release.
 
 # After the release: other graphics cards and larger machines
 
