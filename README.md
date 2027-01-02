@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/src/assets/magnetophotonic-dark.png">
+    <img src="docs/src/assets/magnetophotonic.png" width="460" alt="MagnetoPhotonic.jl: a laser pulse is reflected by a magnetic film and turns the spins of one domain from down to up">
+  </picture>
+</p>
+
 # MagnetoPhotonic.jl
 
 [![CI](https://github.com/physarief78/MagnetoPhotonic.jl/actions/workflows/CI.yml/badge.svg)](https://github.com/physarief78/MagnetoPhotonic.jl/actions/workflows/CI.yml)

@@ -1,5 +1,12 @@
 # MagnetoPhotonic.jl
 
+```@raw html
+<p style="text-align: center">
+<img class="docs-light-only" src="assets/magnetophotonic.png" width="460" alt="MagnetoPhotonic.jl: a laser pulse is reflected by a magnetic film and turns the spins of one domain from down to up">
+<img class="docs-dark-only" src="assets/magnetophotonic-dark.png" width="460" alt="MagnetoPhotonic.jl: a laser pulse is reflected by a magnetic film and turns the spins of one domain from down to up">
+</p>
+```
+
 MagnetoPhotonic.jl simulates light in structures that contain magnets. It solves Maxwell's equations in the time domain together with the heat and the
 magnetization of the magnets, within a single time loop. A light pulse can therefore heat a film and reverse its magnetization, and a second pulse can
 subsequently read the new state.
