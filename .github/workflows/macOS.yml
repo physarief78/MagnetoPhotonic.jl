@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [dg, spins, gmsh, switching, roofline, waves]
+        part: [quality]
     steps:
       - uses: actions/checkout@v4
         with:

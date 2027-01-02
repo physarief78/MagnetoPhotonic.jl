@@ -220,7 +220,10 @@ hybrid_models() = (first(hybrid_2d_gold()), first(hybrid_2d_bloch()), first(hybr
     # The same for a step of the way back through a DynamicLLG ferromagnet.
     for run in spin_runs()
         back, n = spin_way_back(run)
-        back_step(k) = MP.take_spin_step_back!(back, 0, k)
+        function back_step(k)
+            MP.ensure_stage_currents!(back.run, 0, n, k)        # as in `go_back!`
+            MP.take_spin_step_back!(back, 0, k)
+        end
         foreach(back_step, n-1:-1:n-5)
         @test minimum(k -> @allocated(back_step(k)), n-6:-1:n-10) == 0
         @test_opt target_modules = (MagnetoPhotonic,) MP.take_spin_step_back!(back, 0, n - 11)
