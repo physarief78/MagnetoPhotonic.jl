@@ -35,7 +35,7 @@ leaves the results unchanged and is accompanied by a measurement of the time per
 Each of the following items is in use at DFTK.jl or at the Atomic Simulation Environment and is still missing here:
 
 - A rule on GitHub that permits a merge into `main` only after selected jobs have passed.
-- Tests of the Julia package on Windows and macOS. At present they run on Linux only, and the Python package is tested on Linux and Windows.
+- Tests of the Julia package on Windows. At present they run on Linux, and on macOS after each change of `main`.
 - A measurement of the share of the code that the tests cover.
 - Style and type checks of the Python package with ruff and mypy.
 - Tests with the oldest supported versions of the dependencies. At present only the oldest version of Julia is tested.

@@ -21,6 +21,24 @@ The CUDA extension gives it for `CUDABackend`.
 free_memory(backend) = nothing
 
 """
+    free_host_memory() -> bytes
+
+Memory of the computer that new arrays can occupy. `Sys.free_memory` counts only the unused
+pages of a Mac. macOS also gives the inactive pages to a program that asks for memory.
+"""
+function free_host_memory()
+    Sys.isapple() || return Sys.free_memory()
+    HOST_VM_INFO = 2                        # selects `vm_statistics`, which has 15 numbers
+    pages = zeros(UInt32, 15)               # free, active, inactive, wired, ...
+    number = Ref(UInt32(length(pages)))
+    host = ccall(:mach_host_self, Cuint, ())
+    failed = ccall(:host_statistics, Cint, (Cuint, Cint, Ptr{UInt32}, Ref{UInt32}),
+                   host, HOST_VM_INFO, pages, number)
+    failed == 0 || return Sys.free_memory()
+    return (UInt64(pages[1]) + pages[3]) * UInt64(ccall(:getpagesize, Cint, ()))
+end
+
+"""
     collect_memory(backend)
 
 Give back the memory of a device that arrays of earlier runs still hold. Something that wants a large part of the memory calls it first: on Windows a card that is full goes on

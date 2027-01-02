@@ -177,7 +177,7 @@ function spin_dot_error(scene, settings, boundaries, medium; has_poles = false, 
         copyto!(ws_δ.q, δf.q); MP.fill_halo!(ws_δ)
         p = MP.maybe_pole_state(ws_δ); p === nothing || (copyto!(p.J, δf.J); copyto!(p.P, δf.P))
     end
-    h = 1e-6
+    h = 1e-3              # for smaller steps, rounding outweighs the error of the transpose
     sm_scale = perturb_m ? 1.0 : 0.0
     J_s(s) = begin
         w = load(s, sm_scale * s)
@@ -248,15 +248,15 @@ end
     mesh3 = box_mesh_3d(size = (0.2e-6, 0.2e-6, 0.2e-6), n = (2, 2, 2))
     sc3d = Scene(s -> add!(s, Box(diel; from = (0.0, 0.0, 0.0), to = (0.2e-6, 0.1e-6, 0.2e-6))); size = (0.2e-6, 0.2e-6, 0.2e-6))
     sc3m = Scene(s -> add!(s, Box(mag; from = (0.0, 0.0, 0.0), to = (0.2e-6, 0.1e-6, 0.2e-6))); size = (0.2e-6, 0.2e-6, 0.2e-6))
-    @test spin_dot_error(sc1d, YeeFDTD(dx = 10e-9), (), diel) < 1e-8
-    @test spin_dot_error(sc1d, YeeFDTD(dx = 10e-9), (), diel; has_ife = true) < 1e-8
-    @test spin_dot_error(sc1m, YeeFDTD(dx = 10e-9), (), mag; has_poles = true, has_voigt = true, has_ife = true) < 1e-6
+    @test spin_dot_error(sc1d, YeeFDTD(dx = 10e-9), (), diel) < 1e-9
+    @test spin_dot_error(sc1d, YeeFDTD(dx = 10e-9), (), diel; has_ife = true) < 1e-9
+    @test spin_dot_error(sc1m, YeeFDTD(dx = 10e-9), (), mag; has_poles = true, has_voigt = true, has_ife = true) < 1e-7
     @test spin_dot_error(sc1m, YeeFDTD(dx = 10e-9), (), mag; has_poles = true, has_voigt = true, has_ife = true, reverse = false) > 1e-4
-    @test spin_dot_error(sc3s, YeeFDTD(dx = 10e-9, subpixel = AnisotropicSubpixel()), (), diel; has_ife = true) < 1e-7
-    @test spin_dot_error(sc3d, NodalDGTD(mesh = mesh3, degree = 2), (), diel; has_ife = true) < 1e-7
-    @test spin_dot_error(sc3m, NodalDGTD(mesh = mesh3, degree = 2), (), mag; has_poles = true, has_voigt = true, has_ife = true, perturb_m = false) < 1e-8
+    @test spin_dot_error(sc3s, YeeFDTD(dx = 10e-9, subpixel = AnisotropicSubpixel()), (), diel; has_ife = true) < 1e-9
+    @test spin_dot_error(sc3d, NodalDGTD(mesh = mesh3, degree = 2), (), diel; has_ife = true) < 1e-9
+    @test spin_dot_error(sc3m, NodalDGTD(mesh = mesh3, degree = 2), (), mag; has_poles = true, has_voigt = true, has_ife = true, perturb_m = false) < 1e-9
     @test spin_dot_error(sc3m, NodalDGTD(mesh = mesh3, degree = 2), (), mag; has_poles = true, has_voigt = true, has_ife = true, perturb_m = false, reverse = false) > 1e-3
-    @test spin_dot_error(sc3m, NodalDGTD(mesh = mesh3, degree = 2), (), mag; has_poles = true, has_voigt = true, has_ife = true) < 1e-7
+    @test spin_dot_error(sc3m, NodalDGTD(mesh = mesh3, degree = 2), (), mag; has_poles = true, has_voigt = true, has_ife = true) < 1e-9
 end
 
 @testset "6.3-B. derivatives of coupled DynamicLLG runs on Yee grids" begin

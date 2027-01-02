@@ -186,7 +186,7 @@ end
 "The way back of a `spin_run` or `spin_mesh_run` at its end, and its total number of steps."
 function spin_way_back(run; backend = BACKEND)
     options = (; backend, precision = Float64Precision(), units = OpticalUnits(), verbose = false)
-    there = MP.magnet_run(run.model(run.θ), run.settings, run.tstop, options, nothing)
+    there = MP.magnet_run(run.model(run.θ), run.settings, run.tstop, options, WHOLE_RUN)
     seen = MP.objective_view(there)
     slopes = only(last(MP.objective_slopes(run.objective, (seen,))))
     sides = [(; s.p, s.width, models = map(only, s.models)) for s in MP.parameter_sides(MP.design_models(run.model, run.θ), collect(values(run.θ)), nothing)]

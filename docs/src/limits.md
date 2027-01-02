@@ -100,5 +100,5 @@ Runs on the processor and on a graphics card agree to rounding error but are not
 
 ## Hardware
 
-The package is tested on Windows and Linux processors and on NVIDIA graphics cards. Support for other cards is planned. The extent of the tests with
-MPI is described in [Restart files and several processes](@ref).
+The package is tested on processors under Linux, Windows and macOS, and on NVIDIA graphics cards. Support for other cards is planned. The extent of
+the tests with MPI is described in [Restart files and several processes](@ref).

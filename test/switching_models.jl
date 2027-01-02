@@ -137,10 +137,13 @@ function switching_check(run; backend = BACKEND, precision = Float64Precision(),
     return (; back.value, plain = value(run.θ), gradient, differences = slopes, names = together ? (:together,) : keys(run.θ))
 end
 
+"More steps than any run here, so that its record holds all of them with little memory too."
+const WHOLE_RUN = 10^9
+
 "The way back of a [`switching_run`](@ref) at its end, and the number of windows that it goes through."
 function way_back(run; backend = BACKEND)
     options = (; backend, precision = Float64Precision(), units = OpticalUnits(), verbose = false)
-    there = MP.SwitchingRun(run.model(run.θ), run.settings, run.tstop, options, nothing)
+    there = MP.SwitchingRun(run.model(run.θ), run.settings, run.tstop, options, WHOLE_RUN)
     seen = MP.objective_view(there)
     slopes = only(last(MP.objective_slopes(run.objective, (seen,))))
     sides = [(; s.p, s.width, models = map(only, s.models)) for s in MP.parameter_sides(MP.design_models(run.model, run.θ), collect(values(run.θ)), nothing)]

@@ -170,7 +170,8 @@ The page [Python reference](@ref) is generated from the docstrings of the Python
 `python docs/python_reference.py` writes it again. The notebooks are stored with their outputs, so they have to be run from the first to the last cell before a
 change is committed.
 
-GitHub runs the Julia tests on Linux and the Python tests on Linux and Windows. The installation jobs also build and install a wheel.
+GitHub runs the Julia tests on Linux and the Python tests on Linux and Windows. Both also run on a Mac with an Apple processor after each change of
+`main` and on request, since GitHub has few such computers. The installation jobs also build and install a wheel.
 On a branch or pull request they pair that wheel with the Julia source from the same checkout, even before the release tag exists.
 On a tag they check that the wheel names this exact tag and let it fetch the Julia package as it would for a user.
 

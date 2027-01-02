@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.0.0 - 2027-01-02
+## v1.0.0 - 2027-01-03
 
 Version 1 is a new code with a new interface, and scripts and restart files of v0.3.0 are not compatible with it. The research paper is based on
 v0.3.0, which remains available at its tag. The correspondence of the names is given on the documentation page "Coming from v0.3.0".
@@ -32,7 +32,7 @@ v0.3.0, which remains available at its tag. The correspondence of the names is g
 - **Performance reports:** `step_work` estimates the work of a step, and `roofline_report` measures its speed.
 - **A Python package**, `magnetophotonic`, describes and runs the same models from Python and returns NumPy arrays, on the
   processor and on NVIDIA cards. Initial fields, magnetizations and the objectives of inverse design can be functions in Python. The site contains a
-  guide and a reference, three notebooks introduce the package, and its tests run on Linux and Windows.
+  guide and a reference, three notebooks introduce the package, and its tests run on Linux, Windows and macOS.
 - **A public protocol** allows users to define terms, monitors and magnetic energies. `test/public_api.jl` contains the list of public names, which
   remain valid throughout version 1.
 - The package now has a documentation site, 23 examples that share one environment, and scripts that determine the accuracy of each solver

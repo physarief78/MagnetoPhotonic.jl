@@ -170,9 +170,10 @@ peak(v) = maximum(abs, v)
         function run_layer(L, n, d; alpha = 0.0)
             c = L / 2
             scene = Scene(size = (L, L))
+            # The trace is taken at the nearest node, which is the same one in both domains.
             ws = dg_workspace(scene, rectangle_mesh(size = (L, L), n = (n, n)); degree = 3,
                               boundaries = d === nothing ? () : (CPML(; thickness = d, reflection = 1e-6, alpha),),
-                              monitors = (probe = FieldTrace(position = (c + 0.35e-6, c), component = :Hz),))
+                              monitors = (probe = FieldTrace(position = (c + 0.33e-6, c), component = :Hz),))
             set_fields!(ws, (x, y) -> (0.0, 0.0, exp(-((x - c)^2 + (y - c)^2) / (0.1e-6)^2)))
             solve!(ws; tstop = 3e-6 / MP.c₀).probe
         end

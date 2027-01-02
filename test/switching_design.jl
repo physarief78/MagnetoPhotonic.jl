@@ -98,6 +98,7 @@ end
 end
 
 @testset "6.2-K. what the gradient of a switching run holds" begin
+    @test 0 < MP.free_host_memory() ≤ Sys.total_memory()
     options = (; backend = BACKEND, verbose = false)
     run = switching_run(:film)
     (; model, θ, settings, tstop, objective) = run
