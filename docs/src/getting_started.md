@@ -1,106 +1,97 @@
-# Getting Started
+# Getting started
 
-## Installation
+This page simulates a gold film in one dimension and compares the result with the exact solution. The complete calculation takes a few seconds.
 
-`MagnetoPhotonic` targets **Julia ≥ 1.12**. It is **not yet in the General registry**, so install
-it directly from the GitHub repository:
+## Describe the scene
+
+All inputs are given in SI units. Below its interband transitions, gold behaves as a Drude metal:
+
+```@example film
+using MagnetoPhotonic, Printf
+
+gold = Medium("Au"; eps_inf = 1.1431, poles = (Drude(omega_p = 1.3202e16, gamma = 1.0805e14),))
+
+with_film = Scene(size = 4e-6) do s
+    add!(s, Slab(gold; from = 2.0e-6, to = 2.02e-6))
+end
+empty_line = Scene(size = 4e-6)
+nothing # hide
+```
+
+The number of lengths passed as `size` determines the dimension of the scene: one length defines a line, two a plane and three a box.
+
+## Write the model
+
+A [`MaxwellModel`](@ref) comprises the physics of the problem, namely its terms, sources, boundaries and monitors. It is independent of the grid,
+which is introduced only in the next step.
+
+```@example film
+wavelengths = [700e-9, 800e-9, 900e-9]
+
+model(scene) = MaxwellModel(scene;
+    terms = (LinearMaxwell(), DispersivePoles()),
+    sources = (PlaneWavePulse(wavelength = 800e-9, duration = 5e-15, position = 1e-6),),
+    boundaries = (MurBoundary(),),
+    monitors = (back = FluxSpectrum(; position = 0.8e-6, wavelengths, field_domain = :scattered),
+                ahead = FluxSpectrum(; position = 3.2e-6, wavelengths)))
+nothing # hide
+```
+
+- [`LinearMaxwell`](@ref) is part of every model, whereas [`DispersivePoles`](@ref) adds the currents that flow in the gold. Without the latter, the
+  gold would act as a plain dielectric; the package therefore stops with an error if the term is missing.
+- The pulse enters at 1 µm. Ahead of this plane the computed field is the total field, while behind it only the reflected light is present. The
+  keyword `field_domain` states which of the two a monitor records.
+
+## Solve it
+
+[`discretize`](@ref) places the model on a grid, checks it and prints a summary. [`solve!`](@ref) then performs the run and returns the results under
+the names of the monitors:
+
+```@example film
+ws = discretize(model(with_film), YeeFDTD(dx = 1e-9, courant = 1.0))
+film = solve!(ws; tstop = 100e-15)
+nothing # hide
+```
+
+A second run without the film provides the incident light:
+
+```@example film
+empty = solve!(discretize(model(empty_line), YeeFDTD(dx = 1e-9, courant = 1.0); verbose = false); tstop = 100e-15)
+R = -film.back.flux ./ empty.ahead.flux
+T = film.ahead.flux ./ empty.ahead.flux
+nothing # hide
+```
+
+The minus sign in `R` arises because the reflected light flows towards smaller x.
+
+## Compare with the exact film
+
+```@example film
+function exact(λ; d = 20e-9)
+    n = sqrt(permittivity(gold, 2π * 299792458 / λ))
+    r, phase = (1 - n) / (1 + n), cis(2π * n * d / λ)
+    return abs2(r * (1 - phase^2) / (1 - r^2 * phase^2)), abs2((1 - r^2) * phase / (1 - r^2 * phase^2))
+end
+for (i, λ) in enumerate(wavelengths)
+    @printf("%3.0f nm   R = %.4f (exact %.4f)   T = %.4f (exact %.4f)\n", 1e9λ, R[i], exact(λ)[1], T[i], exact(λ)[2])
+end
+```
+
+## Run it on a graphics card
+
+To use a graphics card, load CUDA.jl and pass its backend to `discretize`. The model itself remains unchanged:
 
 ```julia
-using Pkg
-Pkg.add(url="https://github.com/physarief78/MagnetoPhotonic.jl")
+using CUDA
+ws = discretize(model(with_film), YeeFDTD(dx = 1e-9); backend = CUDABackend(), precision = MixedPrecision())
 ```
 
-or, equivalently, from the Pkg REPL (press `]`):
+[`Float64Precision`](@ref) is the default on every backend. [`MixedPrecision`](@ref) stores the fields in single precision while retaining double
+precision for the sums, which makes runs on consumer cards considerably faster. The choice is discussed in [Performance](@ref).
 
-```
-pkg> add https://github.com/physarief78/MagnetoPhotonic.jl
-```
+## Where to go next
 
-Then load it:
-
-```julia
-using MagnetoPhotonic
-```
-
-### Optional extensions
-
-The CPU path needs nothing else. GPU execution, HDF5 I/O, and plotting are **optional weak
-dependencies** loaded as package extensions — add the one you want and it activates automatically:
-
-```julia
-Pkg.add("CUDA")        # CUDA GPU backend
-Pkg.add("HDF5")        # HDF5 schema I/O
-Pkg.add("CairoMakie")  # figures / field video
-```
-
-See [Capabilities](@ref) for the backend and precision details.
-
-### Developing the package
-
-To hack on the package or run its test suite, clone it and use its own project:
-
-```julia
-# git clone https://github.com/physarief78/MagnetoPhotonic.jl
-julia --project=MagnetoPhotonic.jl -e 'using Pkg; Pkg.instantiate(); Pkg.test()'
-```
-
-## Anatomy of a `Simulation`
-
-The general EM entry point is the `Simulation` constructor. You provide:
-
-| Keyword | Meaning |
-|---|---|
-| `cell` | physical extent — `(Lx,)`, `(Lx,Ly)` or `(Lx,Ly,Lz)` |
-| `dx` (or `resolution`) | uniform cell size |
-| `dimension` | `1`, `2`, or `3` |
-| `mode` | `:TM` (`Ez,Hx,Hy`) or `:TE` (`Hz,Ex,Ey`) — 2-D only |
-| `geometry` | a `Scene` of shapes + materials (default: empty/vacuum) |
-| `sources` | a vector of `PointSource` / `PlaneSource` |
-| `boundary` | `PML(n)`, `PEC()`, or `Periodic()` |
-| `courant` | CFL fraction (default `0.5`) |
-
-`dimension` defaults to `length(cell)`, and `dt` is set automatically from the CFL condition.
-
-## Your first simulation
-
-```julia
-using MagnetoPhotonic
-
-p = FDTDParams()
-pulse = GaussianPulse(; amplitude=1.0, tau=4e-15, t0=16e-15, omega=2pi*p.c0/800e-9)
-
-sim = Simulation(; cell=(4e-6,), dx=10e-9, dimension=1,
-                 sources=[PointSource(pulse, :Ez, 2e-6)],
-                 boundary=PML(20), courant=0.5)
-
-mon = PointMonitor(:Ez, 3e-6)        # probe the field at x = 3 µm
-run!(sim; until=120e-15, monitors=[mon])
-
-using Printf
-@printf("peak |Ez| = %.3f\n", maximum(abs, mon.values))
-```
-
-```text
-peak |Ez| = 1.942
-```
-
-## Stepping and running
-
-- `step!(sim)` advances one time step.
-- `run!(sim, nsteps; monitors=…, callback=…)` runs a fixed number of steps.
-- `run!(sim; until=T, monitors=…)` runs until physical time `T`.
-
-A `callback` receives the `sim` each step — handy for custom diagnostics:
-
-```julia
-peak = Ref(0.0)
-run!(sim, 2000; callback = s -> (peak[] = max(peak[], field_energy(s.fields, s.grid, p))))
-```
-
-## Where next
-
-- [Fundamentals](@ref) — the physics & numerics behind the solver.
-- [EM-FDTD Tutorial](@ref) — 1-D/2-D/3-D, materials, boundaries, monitors, validation.
-- [Magneto-Optic Switching](@ref) — the coupled 4TM + LLB all-optical switching model.
-- [Capabilities](@ref) — what the package can compute, backends/GPU, performance, validation.
-- [API Reference](@ref) — the full public surface.
+- [Choosing a solver](@ref) compares the grid, the mesh and the combination of the two.
+- [Magnetophotonics](@ref) introduces magnets into a scene.
+- [Examples](@ref) lists the complete scripts in the repository.
+- [Numerical limits](@ref) identifies the cases in which results require particular care.

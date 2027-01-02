@@ -1,825 +1,1011 @@
+"""
+HDF5 weak extension for persistent, atomic, schema-versioned MagnetoPhotonic checkpoints.
+Activated automatically when the user runs `using HDF5`.
+"""
 module MagnetoPhotonicHDF5Ext
 
+using HDF5
 using MagnetoPhotonic
-using Dates
-import HDF5
+using MagnetoPhotonic.KernelAbstractions: synchronize
 
-_scalar(x) = x isa Number || x isa AbstractString || x isa Symbol || x isa Bool ||
-             x isa DataType || x === nothing
-_h5_value(x) = x
-_h5_value(x::Symbol) = String(x)
-_h5_value(x::DataType) = string(x)
-_h5_value(::Nothing) = "nothing"
-_h5_value(x::Tuple) = all(v -> v isa Number || v isa Bool, x) ? collect(x) : string(x)
+const MP = MagnetoPhotonic
 
-function _write_any!(h5, path::AbstractString, x)
-    xh = MagnetoPhotonic.to_host(x)
-    if _scalar(xh) || xh isa Tuple
-        h5[path] = _h5_value(xh)
-    elseif xh isa AbstractVector && !isbitstype(eltype(xh))
-        for (i, item) in enumerate(xh)
-            _write_any!(h5, "$path/$i", item)
-        end
-    elseif xh isa AbstractArray
-        h5[path] = xh
-    elseif xh isa NamedTuple
-        for k in keys(xh)
-            _write_any!(h5, "$path/$(String(k))", getproperty(xh, k))
-        end
-    elseif xh isa AbstractDict
-        for (k, v) in xh
-            _write_any!(h5, "$path/$(String(k))", v)
-        end
-    elseif isstructtype(typeof(xh))
-        for f in fieldnames(typeof(xh))
-            _write_any!(h5, "$path/$(String(f))", getfield(xh, f))
-        end
-    else
-        h5[path] = string(xh)
+# ---------------------------------------------------------------------------------------
+# Atomic file write and portable HDF5 value encoding.
+
+function write_atomic_hdf5(f::Function, path::AbstractString)
+    dest = abspath(path)
+    isdir(dest) && throw(ArgumentError("checkpoint destination is a directory: $dest"))
+    dir = dirname(dest)
+    mkpath(dir)
+    tmp, handle = mktemp(dir; cleanup = false)
+    try
+        close(handle)
+        HDF5.h5open(f, tmp, "w")
+        # Both paths are on the same filesystem. mv(force=true) can delete the
+        # destination or fall back to a copy after a failed rename.
+        Base.Filesystem.rename(tmp, dest)
+    catch
+        rm(tmp; force = true)
+        rethrow()
     end
-    return h5
+    return dest
 end
 
-function _write_state!(h5, state)
-    _write_any!(h5, "state/n", state.n)
-    _write_any!(h5, "state/dt", state.dt)
-    _write_any!(h5, "state/backend", typeof(state.backend))
-    _write_any!(h5, "state/compute_T", state.compute_T)
-    for component in (:Ex, :Ey, :Ez, :Hx, :Hy, :Hz, :Dx, :Dy, :Dz)
-        _write_any!(h5, "state/fields/$(String(component))", getfield(state.fields, component))
-    end
-    state.thermal === nothing || _write_any!(h5, "state/thermal", state.thermal)
-    state.mag === nothing || _write_any!(h5, "state/magnetization", state.mag)
-    _write_any!(h5, "state/region", state.region)
-    return h5
+function eltype_tag(::Type{T}) where {T}
+    T === Float64 && return "Float64"
+    T === Float32 && return "Float32"
+    T === ComplexF64 && return "ComplexF64"
+    T === ComplexF32 && return "ComplexF32"
+    T === Int64 && return "Int64"
+    T === Int32 && return "Int32"
+    T === UInt64 && return "UInt64"
+    T === UInt32 && return "UInt32"
+    T === UInt8 && return "UInt8"
+    T === Bool && return "Bool"
+    return string(T)
 end
 
-function MagnetoPhotonic.save_hdf5_state(filename::AbstractString, result; overwrite::Bool=true)
-    mode = overwrite ? "w" : "cw"
-    HDF5.h5open(filename, mode) do h5
-        _write_any!(h5, "provenance/package", "MagnetoPhotonic")
-        _write_any!(h5, "provenance/version", string(pkgversion(MagnetoPhotonic)))
-        _write_any!(h5, "provenance/saved_at", string(now()))
-        if result isa MagnetoPhotonic.Result
-            _write_any!(h5, "config", result.cfg)
-            _write_any!(h5, "summary", result.summary)
-            _write_any!(h5, "phase_results", result.phase_results)
-            _write_any!(h5, "monitors", result.monitor_data)
-            _write_state!(h5, result.state)
-        elseif result isa MagnetoPhotonic.FDTDState
-            _write_state!(h5, result)
-        else
-            _write_any!(h5, "result", result)
-            hasproperty(result, :state) && _write_state!(h5, getproperty(result, :state))
-        end
-    end
-    return filename
+function parse_eltype_tag(tag::AbstractString)
+    tag == "Float64" && return Float64
+    tag == "Float32" && return Float32
+    tag == "ComplexF64" && return ComplexF64
+    tag == "ComplexF32" && return ComplexF32
+    tag == "Int64" && return Int64
+    tag == "Int32" && return Int32
+    tag == "UInt16" && return UInt16
+    tag == "Int8" && return Int8
+    tag == "Int16" && return Int16
+    tag == "UInt64" && return UInt64
+    tag == "UInt32" && return UInt32
+    tag == "UInt8" && return UInt8
+    tag == "Bool" && return Bool
+    throw(ArgumentError("unsupported empty array eltype tag in checkpoint: $(repr(tag))"))
 end
 
-_read_node(obj::HDF5.Dataset) = HDF5.read(obj)
-function _read_node(obj)
-    out = Dict{Symbol,Any}()
-    for k in keys(obj)
-        out[Symbol(k)] = _read_node(obj[k])
+function set_dataset_kind!(parent, name::AbstractString, kind::String)
+    ds = parent[name]
+    try
+        HDF5.attrs(ds)["mp_kind"] = kind
+    finally
+        close(ds)
     end
-    return out
-end
-
-function MagnetoPhotonic.load_hdf5_state(filename::AbstractString)
-    HDF5.h5open(filename, "r") do h5
-        return _read_node(h5)
-    end
-end
-
-function _ensure_group(parent, path::AbstractString)
-    isempty(path) && return parent
-    g = parent
-    for part in split(path, '/')
-        isempty(part) && continue
-        if !(part in keys(g))
-            HDF5.create_group(g, part)
-        end
-        g = g[part]
-    end
-    return g
-end
-
-function _put!(h5, path::AbstractString, value)
-    parts = split(path, '/')
-    name = String(parts[end])
-    group_path = join(parts[1:end-1], '/')
-    g = _ensure_group(h5, group_path)
-    g[name] = _h5_value(MagnetoPhotonic.to_host(value))
-    return h5
-end
-
-_get(nt, key::Symbol, default=nothing) = nt === nothing ? default :
-    nt isa AbstractDict ? get(nt, key, default) :
-    hasproperty(nt, key) ? getproperty(nt, key) : default
-
-function _public_path_label(path)
-    path === nothing && return ""
-    value = String(path)
-    return isempty(value) ? "" : basename(normpath(value))
-end
-
-_vec(nt, key::Symbol, n::Integer; fill_value=NaN) = begin
-    v = _get(nt, key, nothing)
-    v === nothing ? fill(Float64(fill_value), n) : Float64.(MagnetoPhotonic.to_host(v))
-end
-_ivec(nt, key::Symbol, n::Integer; fill_value=0) = begin
-    v = _get(nt, key, nothing)
-    v === nothing ? fill(Int(fill_value), n) : Int.(MagnetoPhotonic.to_host(v))
-end
-_f32movie(nt, key::Symbol, dims::NTuple{3,Int}) = begin
-    v = _get(nt, key, nothing)
-    v === nothing ? zeros(Float32, dims) : Float32.(MagnetoPhotonic.to_host(v))
-end
-
-function _put_empty_dataset!(h5, path::AbstractString, ::Type{T}, dims::NTuple{N,Int};
-                             chunk=nothing) where {T,N}
-    parts = split(path, '/')
-    name = String(parts[end])
-    group_path = join(parts[1:end-1], '/')
-    g = _ensure_group(h5, group_path)
-    if chunk === nothing
-        HDF5.create_dataset(g, name, T, dims)
-    else
-        HDF5.create_dataset(g, name, T, dims; chunk=chunk)
-    end
-    return h5
-end
-
-function _h5_dataset_exists(h5, path::AbstractString)
-    g = h5
-    for part in split(path, '/')
-        isempty(part) && continue
-        part in keys(g) || return false
-        g = g[part]
-    end
-    return true
-end
-
-# Movie dims follow the reference layout: spatial-slice-major, frame LAST —
-# (Nx, Ny, nf) / (Nx, Nz, nf) / (Ny, Nz, nf), chunked one full slice per frame.
-function _put_movie!(h5, path::AbstractString, source, key::Symbol, dims::NTuple{3,Int})
-    # The pump movie datasets may already exist (streamed during the run by the
-    # production frame writer) — leave them untouched.
-    _h5_dataset_exists(h5, path) && return h5
-    chunk = (max(1, dims[1]), max(1, dims[2]), 1)
-    v = _get(source, key, nothing)
-    if v === nothing
-        any(==(0), dims) && return _put!(h5, path, zeros(Float32, dims))
-        return _put_empty_dataset!(h5, path, Float32, dims; chunk=chunk)
-    end
-    vh = MagnetoPhotonic.to_host(v)
-    if vh isa AbstractArray && any(==(0), size(vh)) && all(>(0), dims)
-        return _put_empty_dataset!(h5, path, Float32, dims; chunk=chunk)
-    end
-    return _put!(h5, path, Float32.(vh))
-end
-
-function _dims_from_state(state)
-    grid = state.grid
-    return (length(grid.x.centers), length(grid.y.centers), length(grid.z.centers),
-            getproperty(state.region, :n_material))
-end
-
-# Permittivity slices in the reference's native orientation — eps_z_xy is
-# (Nx, Ny) at the waveguide mid-height plane (slice_z_pos), eps_z_xz is (Nx, Nz)
-# at y = slice_y_pos, the yz slices are (Ny, Nz). No transposes.
-function _eps_slices(state; x_um=(10.0, 20.0, 30.0, 40.0), slice_z_pos=nothing, slice_y_pos=0.0)
-    eps = Float64.(MagnetoPhotonic.to_host(state.epsr))
-    grid = state.grid
-    kz = slice_z_pos === nothing ? cld(length(grid.z.centers), 2) :
-         MagnetoPhotonic._source_index(grid.z, slice_z_pos)
-    jy = MagnetoPhotonic._source_index(grid.y, slice_y_pos)
-    xy = eps[:, :, kz]
-    xz = eps[:, jy, :]
-    yz = Dict{Int,Any}()
-    for x in x_um
-        idx = MagnetoPhotonic._source_index(grid.x, x * 1e-6)
-        yz[Int(round(x))] = eps[idx, :, :]
-    end
-    return xy, xz, yz
-end
-
-function _write_metadata!(h5, state; metadata=NamedTuple(), frame_count::Integer=0)
-    Nx, Ny, Nz, _ = _dims_from_state(state)
-    xy, xz, yz = _eps_slices(state; slice_z_pos=_get(metadata, :eps_slice_z, nothing),
-                             slice_y_pos=_get(metadata, :eps_slice_y, 0.0))
-    p = state.params
-    gd = state.model isa MagnetoPhotonic.MagnetoOpticModel ? state.model.params : MagnetoPhotonic.FerrimagnetParameters()
-    scalars = Dict{String,Any}(
-        "Nx"=>Nx, "Ny"=>Ny, "Nz"=>Nz, "dt"=>state.dt,
-        "eps_r_vac"=>p.epsr_vac, "eps_r_sio2"=>p.epsr_sio2,
-        "Q_voigt_TM"=>gd.Q_voigt_TM, "Q_voigt_RE"=>gd.Q_voigt_RE,
-        "Hsw0_T"=>gd.Hsw0, "pump_E_scale"=>_get(metadata, :pump_E_scale, 1.0),
-        "target_F_abs_mJcm2"=>_get(metadata, :target_F_abs_mJcm2, NaN),
-        "E_amplitude_base"=>_get(metadata, :E_amplitude_base, NaN),
-        "E_amplitude_scale_to_target_F_abs"=>_get(metadata, :E_amplitude_scale_to_target_F_abs, 1.0),
-        "E_amplitude"=>_get(metadata, :E_amplitude, NaN),
-        "absorbed_fluence_avg_mJcm2"=>_get(metadata, :absorbed_fluence_avg_mJcm2, NaN),
-        "absorbed_fluence_local_max_mJcm2"=>_get(metadata, :absorbed_fluence_local_max_mJcm2, NaN),
-        "fluence_scale_from_base"=>_get(metadata, :fluence_scale_from_base, _get(metadata, :E_amplitude_scale_to_target_F_abs, 1.0)),
-        "U_abs_local_max_Jm3"=>_get(metadata, :U_abs_local_max_Jm3, NaN),
-        "absorption_model_id"=>state.absorption_model === :ade_work ? 2 : 1,
-        "brillouin_iters"=>state.brillouin_iters,
-        "debug_max_probe_steps"=>_get(metadata, :debug_max_probe_steps, 0),
-        "debug_max_pump_steps"=>_get(metadata, :debug_max_pump_steps, 0),
-        "debug_nan_trace_dense_steps"=>_get(metadata, :debug_nan_trace_dense_steps, 0),
-        "debug_nan_trace_interval"=>_get(metadata, :debug_nan_trace_interval, 0),
-        "debug_nan_trace_steps"=>_get(metadata, :debug_nan_trace_steps, 0),
-        "debug_progress_interval"=>_get(metadata, :debug_progress_interval, 0),
-        "frame_skip"=>_get(metadata, :frame_skip, 0),
-        "initial_m_RE_x_reduced"=>_get(metadata, :initial_m_RE_x_reduced, -1.0),
-        "initial_m_TM_x_reduced"=>_get(metadata, :initial_m_TM_x_reduced, 1.0),
-        "n_relaxation_trajectories"=>_get(metadata, :n_relaxation_trajectories, 1),
-        "probe_amplitude_V_m"=>_get(metadata, :probe_amplitude_V_m, 1.0e6),
-        "probe_duration_s"=>_get(metadata, :probe_duration_s, 0.6e-12),
-        "probe_lambda_nm"=>_get(metadata, :probe_lambda_nm, 532.0),
-        "probe_post_x_um_requested"=>_get(metadata, :probe_post_x_um_requested, 48.0),
-        "probe_pre_x_um_requested"=>_get(metadata, :probe_pre_x_um_requested, 33.0),
-        "probe_spectrum_bins"=>_get(metadata, :probe_spectrum_bins, 5),
-        "probe_trace_stride"=>_get(metadata, :probe_trace_stride, 10),
-        "pump_MLUPS"=>_get(metadata, :pump_MLUPS, NaN),
-        "pump_elapsed_s"=>_get(metadata, :pump_elapsed_s, NaN),
-        "pump_ns_per_cell_step"=>_get(metadata, :pump_ns_per_cell_step, NaN),
-        "steps_pump_nominal"=>_get(metadata, :steps_pump_nominal, state.n),
-        "steps_pump_run"=>_get(metadata, :steps_pump_run, state.n),
-        # Boolean run-flags are stored as Int8 in the reference HDF5 (see
-        # pump_probe_switching_empirical_params.jl `g_meta[...] = Int8(...)`); match
-        # the dtype exactly so a strict (require_types=true) schema check passes.
-        "debug_disable_ade"=>Int8(0), "debug_disable_multiphysics"=>Int8(0), "debug_disable_source"=>Int8(0),
-        "debug_nan_trace"=>Int8(0), "debug_skip_equilibration"=>Int8(0), "debug_stop_after_pump"=>Int8(0),
-        "debug_stop_after_pump_effective"=>Int8(0), "deterministic_relaxation"=>Int8(1),
-        "async_frame_io"=>Int8(0), "run_probe"=>Int8(1), "save_probe_frames"=>Int8(1),
-        "save_pump_frames"=>Int8(frame_count > 0 ? 1 : 0),
-        "use_split_maxwell_pml_effective"=>Int8(0),
-    )
-    strings = Dict{String,Any}(
-        "Hsw_role"=>"Hsw0 is a parameter record; no applied switching field during optical run",
-        "Q_spin_formula"=>"Q_spin reservoirs follow the coupled four-temperature spin-bath energy exchange",
-        "Q_spin_units"=>"J/m^3",
-        "absorption_ade_work_formula"=>"positive local E dot J_ADE work accumulated in active magneto-optic cells",
-        "absorption_ade_work_note"=>"matches the production :ade_work fluence path; nonpositive local work is clipped for heating",
-        "absorption_cycle_average_formula"=>"0.5*omega*eps0*eps_imag*|E|^2",
-        "absorption_model"=>String(state.absorption_model),
-        "ade_precision"=>string(state.compute_T), "ade_update_model"=>"diagonal ADE polarization current",
-        "cpml_precision"=>string(state.compute_T), "em_field_storage_precision"=>string(eltype(state.fields.Ez)),
-        "field_precision"=>string(eltype(state.fields.Ez)), "magnetization_internal_units"=>"reduced sublattice moments",
-        "magnetization_model"=>"two-sublattice ferrimagnet LLB with 4TM reservoirs",
-        "magnetization_model_source"=>"MagnetoPhotonic generalized ferrimagnet model",
-        "magnetization_physical_units"=>"A/m", "magnetization_precision"=>string(state.compute_T),
-        "maxwell_coef_precision"=>string(state.compute_T), "maxwell_update_model"=>"Yee + CPML + ADE + MO",
-        "pml_launch_model"=>"KernelAbstractions",
-        "precision"=>"storage Float32 / selectable compute precision",
-        "production_curve_cleanup"=>"package production replication writer",
-        "pump_coupling"=>"mode source into NOT-gate arm",
-        "pump_frame_hdf5_chunking"=>"frame-major float32 movies",
-        "pump_frame_storage_precision"=>"Float32",
-        "thermal_precision"=>string(state.compute_T),
-        "use_split_maxwell_pml_requested"=>"false",
-        "initial_magnetization_source"=>"ferrimagnet equilibrium at T0",
-    )
-    for (k, v) in scalars
-        _put!(h5, "metadata/$k", v)
-    end
-    for (k, v) in strings
-        _put!(h5, "metadata/$k", v)
-    end
-    _put!(h5, "metadata/bulk_grid_shape", Int[Nx, Ny, Nz])
-    _put!(h5, "metadata/pml_cells_xyz", Int[_get(metadata, :pml_x, 0), _get(metadata, :pml_y, 0), _get(metadata, :pml_z, 0)])
-    _put!(h5, "metadata/pml_thickness_nm_xyz", Float64[_get(metadata, :pml_x_nm, NaN), _get(metadata, :pml_y_nm, NaN), _get(metadata, :pml_z_nm, NaN)])
-    _put!(h5, "metadata/threads_3d", Int[8, 8, 4])
-    # The reference stores cell-centre coordinates in micrometres (the package grid is in
-    # SI metres); scale by 1e6 so this metadata is bit-identical to the reference file and
-    # the existing archive/ analysis reads package output unchanged.
-    _put!(h5, "metadata/x_coords", state.grid.x.centers .* 1e6)
-    _put!(h5, "metadata/y_coords", state.grid.y.centers .* 1e6)
-    _put!(h5, "metadata/z_coords", state.grid.z.centers .* 1e6)
-    _put!(h5, "metadata/eps_z_xy", xy)
-    _put!(h5, "metadata/eps_z_xz", xz)
-    for key in (10, 20, 30, 40)
-        _put!(h5, "metadata/eps_z_yz_$key", yz[key])
-    end
-end
-
-const _FILM_TS_KEYS = (
-    :mag_time, :mx_TM, :mx_RE,
-    :m_TM_x_reduced, :m_TM_y_reduced, :m_TM_z_reduced,
-    :m_RE_x_reduced, :m_RE_y_reduced, :m_RE_z_reduced,
-    :M_TM_x_Apm, :M_TM_y_Apm, :M_TM_z_Apm,
-    :M_RE_x_Apm, :M_RE_y_Apm, :M_RE_z_Apm,
-    :M_net_x_Apm, :M_net_y_Apm, :M_net_z_Apm,
-    :Te_K, :Tl_K, :Ts_TM_K, :Ts_RE_K, :Te_avg, :Tl_avg, :Ts_avg,
-    :mag_TM_norm_avg, :mag_RE_norm_avg,
-)
-
-function _write_film_timeseries!(h5, group::AbstractString, data; n::Integer=0)
-    n = n > 0 ? n : length(_vec(data, :mag_time, 0))
-    for key in _FILM_TS_KEYS
-        _put!(h5, "$group/$(String(key))", _vec(data, key, n))
-    end
-end
-
-function _write_pump_group!(h5, state; data=NamedTuple(), active=NamedTuple(), movies=NamedTuple())
-    Nx, Ny, Nz, Na = _dims_from_state(state)
-    n = length(_vec(data, :mag_time, 0))
-    _write_film_timeseries!(h5, "pump", data; n=n)
-    for key in (:m_TM_x_reduced_active_cells, :m_TM_y_reduced_active_cells, :m_TM_z_reduced_active_cells,
-                :m_RE_x_reduced_active_cells, :m_RE_y_reduced_active_cells, :m_RE_z_reduced_active_cells,
-                :M_TM_x_Apm_active_cells, :M_TM_y_Apm_active_cells, :M_TM_z_Apm_active_cells,
-                :M_RE_x_Apm_active_cells, :M_RE_y_Apm_active_cells, :M_RE_z_Apm_active_cells,
-                :M_net_x_Apm_active_cells, :M_net_y_Apm_active_cells, :M_net_z_Apm_active_cells,
-                :mag_TM_norm_active_cells, :mag_RE_norm_active_cells,
-                :Te_active_cells, :Tl_active_cells, :Ts_TM_active_cells, :Ts_RE_active_cells)
-        _put!(h5, "pump/$(String(key))", _vec(active, key, Na))
-    end
-    for key in (:U_abs_J_m3, :U_abs_active_cells, :active_cell_volume_m3, :pabs_peak_W_m3, :pabs_peak_active_cells)
-        _put!(h5, "pump/$(String(key))", _vec(active, key, Na; fill_value=0.0))
-    end
-    _put!(h5, "pump/active_linear_index", _ivec(active, :active_linear_index, Na))
-    _put!(h5, "pump/hot_cell_index", Int(_get(active, :hot_cell_index, 1)))
-    nf = Int(_get(movies, :frame_count, 0))
-    _put_movie!(h5, "pump/Ez_xy", movies, :Ez_xy, (Nx, Ny, nf))
-    _put_movie!(h5, "pump/Ez_xz", movies, :Ez_xz, (Nx, Nz, nf))
-    for key in (:Ez_yz_10, :Ez_yz_20, :Ez_yz_30, :Ez_yz_40)
-        _put_movie!(h5, "pump/$(String(key))", movies, key, (Ny, Nz, nf))
-    end
-end
-
-function _write_relax_group!(h5, group::AbstractString, data; elapsed_s=NaN)
-    _write_film_timeseries!(h5, group, data)
-    _put!(h5, "$group/elapsed_s", elapsed_s)
-end
-
-function _write_shot_group!(h5, state; data=NamedTuple(), active=NamedTuple(), elapsed_s=NaN)
-    Nx, Ny, Nz, Na = _dims_from_state(state)
-    _write_relax_group!(h5, "shot_1", data; elapsed_s=elapsed_s)
-    for key in (:final_Te_K_active, :final_Tl_K_active, :final_Ts_RE_K_active, :final_Ts_TM_K_active,
-                :final_U_abs_J_m3_active, :final_m_RE_x_reduced_active, :final_m_RE_y_reduced_active,
-                :final_m_RE_z_reduced_active, :final_m_TM_x_reduced_active, :final_m_TM_y_reduced_active,
-                :final_m_TM_z_reduced_active)
-        fallback = startswith(String(key), "final_m_RE_x") ? _vec(active, :m_RE_x_reduced_active_cells, Na) :
-                   startswith(String(key), "final_m_RE_y") ? _vec(active, :m_RE_y_reduced_active_cells, Na) :
-                   startswith(String(key), "final_m_RE_z") ? _vec(active, :m_RE_z_reduced_active_cells, Na) :
-                   startswith(String(key), "final_m_TM_x") ? _vec(active, :m_TM_x_reduced_active_cells, Na) :
-                   startswith(String(key), "final_m_TM_y") ? _vec(active, :m_TM_y_reduced_active_cells, Na) :
-                   startswith(String(key), "final_m_TM_z") ? _vec(active, :m_TM_z_reduced_active_cells, Na) :
-                   zeros(Float64, Na)
-        _put!(h5, "shot_1/$(String(key))", _get(active, key, fallback))
-    end
-    for key in (:active_cell_MLUPS, :core_Uabs_fraction_of_max, :final_core_switch_fraction,
-                :final_switch_fraction, :final_core_mean_m_RE_x, :final_core_mean_m_TM_x,
-                :final_mixture_check_m_RE_x, :final_mixture_check_m_TM_x,
-                :final_re_reversed_fraction, :final_switched_cell_mean_m_RE_x,
-                :final_switched_cell_mean_m_TM_x, :final_tm_reversed_fraction,
-                :final_unswitched_cell_mean_m_RE_x, :final_unswitched_cell_mean_m_TM_x,
-                :ns_per_active_cell_step)
-        _put!(h5, "shot_1/$(String(key))", Float64(_get(active, key, NaN)))
-    end
-    _put!(h5, "shot_1/final_core_cell_count", Int(_get(active, :final_core_cell_count, Na)))
-    _put!(h5, "shot_1/hot_cell_index", Int(_get(active, :hot_cell_index, 1)))
-    n = length(_vec(data, :mag_time, 0))
-    _put!(h5, "shot_1/hot_cell_Te_K", _vec(active, :hot_cell_Te_K, n))
-    _put!(h5, "shot_1/hot_cell_mx_RE", _vec(active, :hot_cell_mx_RE, n))
-    _put!(h5, "shot_1/hot_cell_mx_TM", _vec(active, :hot_cell_mx_TM, n))
-    _put!(h5, "shot_1/switched_fraction_TM_time", _vec(active, :switched_fraction_TM_time, n; fill_value=NaN))
-end
-
-function _write_probe_metadata_only!(h5, state; metadata=NamedTuple())
-    gd = state.model isa MagnetoPhotonic.MagnetoOpticModel ? state.model.params : MagnetoPhotonic.FerrimagnetParameters()
-    p = MagnetoPhotonic.FDTDParams(532e-9)
-    dp = MagnetoPhotonic.build_probe_poles(state.dt, p.eps0, gd)
-    mp = MagnetoPhotonic.build_probe_mo_poles(state.dt, p.eps0, gd)
-    _put!(h5, "probe/Hsw0_T_for_parameter_record", gd.Hsw0)
-    _put!(h5, "probe/Q_voigt_RE", gd.Q_voigt_RE)
-    _put!(h5, "probe/Q_voigt_TM", gd.Q_voigt_TM)
-    _put!(h5, "probe/absorption_model", String(state.absorption_model))
-    _put!(h5, "probe/absorption_model_id", state.absorption_model === :ade_work ? 2 : 1)
-    _put!(h5, "probe/eps_probe_target_re_im", [gd.eps_real_probe, gd.eps_imag_probe])
-    _put!(h5, "probe/final_core_switch_fraction_from_shot_1", _get(metadata, :final_core_switch_fraction, NaN))
-    _put!(h5, "probe/final_switch_fraction_from_shot_1", _get(metadata, :final_switch_fraction, NaN))
-    _put!(h5, "probe/geometry_note", "60um NOT-gate Y-branch waveguide with active GdFeCo film")
-    _put!(h5, "probe/mo_coupling", "off-diagonal magneto-optic ADE coupling from frozen sublattice magnetization")
-    _put!(h5, "probe/output_h5", _public_path_label(_get(metadata, :output_h5, "")))
-    _put!(h5, "probe/source_h5", _public_path_label(_get(metadata, :source_h5, "")))
-    _put!(h5, "probe/probe_run_mode", "gold_standard_probe_only")
-    _put!(h5, "probe/probe_tau_note", "probe_tau is the Gaussian envelope tau used by the reference probe")
-    _put!(h5, "probe/probe_tau_s", _get(metadata, :probe_tau_s, 24e-15))
-    _put!(h5, "probe/readout_scope", "mode-overlap DFT, net flux energies, Jones Faraday/Kerr readout")
-    _put!(h5, "probe/tra_method", "bare-waveguide reference netflux normalization with initial/switched contrast")
-    # Reference layout: one ROW per pole, columns (C1, C2, C3) — shape (n_poles, 3).
-    _put!(h5, "probe/probe_diag_poles_C1_C2_C3", reduce(vcat, ([p.C1 p.C2 p.C3] for p in dp)))
-    _put!(h5, "probe/probe_mo_poles_C1_C2_C3", reduce(vcat, ([p.C1 p.C2 p.C3] for p in mp)))
-    _put!(h5, "probe/probe_pole_positions_omega0_gamma", Float64[0.0 3.0e14; 4.0e15 8.0e14])
-end
-
-# `pump_active` is the post-pump (pre-relax) active-cell snapshot (the reference's
-# pump group) and `shot_active` the post-relax one (shot_1); both default to the
-# legacy single `active` payload. With `overwrite=false` an existing file is
-# opened read-write so movie datasets streamed during the run are preserved.
-function MagnetoPhotonic.write_production_h5(path::AbstractString, state;
-        pump=NamedTuple(), relaxation=NamedTuple(), shot_1=relaxation, active=NamedTuple(),
-        pump_active=active, shot_active=active,
-        movies=NamedTuple(), metadata=NamedTuple(), overwrite::Bool=true)
-    mode = overwrite ? "w" : "cw"
-    HDF5.h5open(path, mode) do h5
-        _write_metadata!(h5, state; metadata=metadata, frame_count=Int(_get(movies, :frame_count, 0)))
-        _write_pump_group!(h5, state; data=pump, active=pump_active, movies=movies)
-        _write_relax_group!(h5, "relaxation", relaxation; elapsed_s=_get(metadata, :relaxation_elapsed_s, NaN))
-        _write_shot_group!(h5, state; data=shot_1, active=shot_active, elapsed_s=_get(metadata, :shot_elapsed_s, NaN))
-        _write_probe_metadata_only!(h5, state; metadata=metadata)
-        _put!(h5, "probe/reference/Q_voigt_RE", state.model.params.Q_voigt_RE)
-        _put!(h5, "probe/reference/Q_voigt_TM", state.model.params.Q_voigt_TM)
-        _put!(h5, "probe/reference/dt", state.dt)
-        _put!(h5, "probe/reference/lambda_nm", 532.0)
-        _put!(h5, "probe/reference/omega_bins_rad_s", (2pi * MagnetoPhotonic.FDTDParams().c0 / 532e-9) .* (1 .+ range(-0.04, 0.04; length=5)))
-        _put!(h5, "probe/reference/pole_fit_note", "probe poles fitted at lambda_probe")
-        _put!(h5, "probe/reference/probe_amplitude_V_m", _get(metadata, :probe_amplitude_V_m, 1.0e6))
-        _put!(h5, "probe/reference/probe_frame_count", 0)
-        _put!(h5, "probe/reference/probe_frame_skip", 0)
-        _put!(h5, "probe/reference/probe_frame_target", _get(metadata, :probe_frame_target, 903))
-        _put!(h5, "probe/reference/probe_tau_fs", 24.0)
-        _put!(h5, "probe/reference/state_label", "reference")
-        _put!(h5, "probe/reference/steps_probe", _get(metadata, :steps_probe, 0))
-        _put!(h5, "probe/reference/x_post_um", 48.0)
-        _put!(h5, "probe/reference/x_pre_um", 33.0)
-        _put!(h5, "phase2_resume_finalization/Hsw0_T", state.model.params.Hsw0)
-        _put!(h5, "phase2_resume_finalization/dt_relax_s", _get(metadata, :dt_relax_s, NaN))
-        _put!(h5, "phase2_resume_finalization/elapsed_s", _get(metadata, :phase2_elapsed_s, NaN))
-        _put!(h5, "phase2_resume_finalization/final_core_switch_fraction", _get(shot_active, :final_core_switch_fraction, NaN))
-        _put!(h5, "phase2_resume_finalization/final_switch_fraction", _get(shot_active, :final_switch_fraction, NaN))
-        _put!(h5, "phase2_resume_finalization/source_h5", _public_path_label(_get(metadata, :source_h5, "")))
-        _put!(h5, "phase2_resume_finalization/status", "complete")
-        _put!(h5, "phase2_resume_finalization/steps_relax", _get(metadata, :steps_relax, 0))
-    end
-    return path
-end
-
-function _write_probe_shot!(h5, group::AbstractString, shot; state=nothing, write_movies::Bool=false,
-                            eps_slice_z=nothing)
-    for key in (:A, :R, :T, :T_plus_R_plus_A, :absorbed_energy_J, :dt,
-                :ellipticity_faraday_deg, :ellipticity_kerr_deg, :group_delay_fs,
-                :incident_energy_J, :input_pulse_rms_fs, :lambda_nm,
-                :net_energy_post_J, :net_energy_pre_J, :probe_amplitude_V_m,
-                :probe_frame_count, :probe_frame_skip, :probe_frame_target,
-                :probe_tau_fs, :probe_trace_stride, :pulse_broadening_fs,
-                :reflected_energy_J, :steps_probe, :theta_faraday_deg, :theta_kerr_deg,
-                :theta_kerr_reflected_deg, :ellipticity_kerr_reflected_deg,
-                :kerr_reflected_mode_amplitude_ratio,
-                :throughput_loss, :transmitted_energy_J, :transmitted_pulse_rms_fs,
-                :x_post_um, :x_pre_um)
-        _put!(h5, "$group/$(String(key))", _get(shot, key, NaN))
-    end
-    _put!(h5, "$group/is_reference", Int8(_get(shot, :is_reference, 0)))
-    _put!(h5, "$group/Q_voigt_RE", state === nothing ? NaN : state.model.params.Q_voigt_RE)
-    _put!(h5, "$group/Q_voigt_TM", state === nothing ? NaN : state.model.params.Q_voigt_TM)
-    for key in (:T_omega, :R_omega, :Sx_incident_im, :Sx_incident_re,
-                :Sx_post_net_im, :Sx_post_net_re, :Sx_pre_net_im, :Sx_pre_net_re,
-                :jones_faraday_Ey_re_im, :jones_faraday_Ez_re_im,
-                :jones_kerr_Ey_re_im, :jones_kerr_Ez_re_im,
-                :jones_kerr_reflected_Ey_re_im, :jones_kerr_reflected_Ez_re_im,
-                :omega_bins_rad_s, :Ey_trace_post, :Ey_trace_pre,
-                :Ez_trace_post, :Ez_trace_pre, :trace_time_s)
-        _put!(h5, "$group/$(String(key))", _get(shot, key, Float64[]))
-    end
-    _put!(h5, "$group/normalization_method", _get(shot, :normalization_method, "gold_standard_bare_waveguide_reference_netflux"))
-    _put!(h5, "$group/pole_fit_note", _get(shot, :pole_fit_note, "probe ADE poles fitted at lambda_probe"))
-    _put!(h5, "$group/state_label", _get(shot, :state_label, group))
-    if write_movies && hasproperty(shot, :probe_frame_indices)
-        _put!(h5, "$group/probe_frame_indices", shot.probe_frame_indices)
-    end
-    if write_movies && hasproperty(shot, :probe_frame_times_s)
-        _put!(h5, "$group/probe_frame_times_s", shot.probe_frame_times_s)
-    end
-    if write_movies
-        frames = _get(shot, :frames, NamedTuple())
-        frame_count = Int(_get(shot, :probe_frame_count, 0))
-        if state === nothing
-            for key in (:Ey_xy, :Ez_xy, :Ey_yz_post, :Ey_yz_pre, :Ez_yz_post, :Ez_yz_pre)
-                _put_movie!(h5, "$group/$(String(key))", frames, key, (frame_count, 0, 0))
-            end
-        else
-            Nx, Ny, Nz, _ = _dims_from_state(state)
-            _put_movie!(h5, "$group/Ey_xy", frames, :Ey_xy, (Nx, Ny, frame_count))
-            _put_movie!(h5, "$group/Ez_xy", frames, :Ez_xy, (Nx, Ny, frame_count))
-            _put_movie!(h5, "$group/Ey_yz_post", frames, :Ey_yz_post, (Ny, Nz, frame_count))
-            _put_movie!(h5, "$group/Ey_yz_pre", frames, :Ey_yz_pre, (Ny, Nz, frame_count))
-            _put_movie!(h5, "$group/Ez_yz_post", frames, :Ez_yz_post, (Ny, Nz, frame_count))
-            _put_movie!(h5, "$group/Ez_yz_pre", frames, :Ez_yz_pre, (Ny, Nz, frame_count))
-        end
-        if state !== nothing
-            xpre = _get(shot, :x_pre_um, 33.0)
-            xpost = _get(shot, :x_post_um, 48.0)
-            xy, _, yz = _eps_slices(state; x_um=(xpre, xpost), slice_z_pos=eps_slice_z)
-            _put!(h5, "$group/eps_xy", xy)
-            _put!(h5, "$group/eps_yz_post", yz[Int(round(xpost))])
-            _put!(h5, "$group/eps_yz_pre", yz[Int(round(xpre))])
-        end
-    end
-end
-
-"""
-    append_probe_shot_h5!(path, label, shot; state=nothing)
-
-Append one completed probe shot below `/probe/<label>` and close the file before
-returning. This provides a durable checkpoint between long sequential probe runs.
-"""
-function MagnetoPhotonic.append_probe_shot_h5!(path::AbstractString, label::AbstractString, shot;
-                                                state=nothing)
-    group = startswith(label, "probe/") ? String(label) : "probe/$(String(label))"
-    HDF5.h5open(path, "r+") do h5
-        haskey(h5, group) && error("probe shot group already exists: /$group")
-        _write_probe_shot!(h5, group, shot; state=state, write_movies=false)
-    end
-    return path
-end
-
-function MagnetoPhotonic.write_goldstd_h5(path::AbstractString, shots; state=nothing,
-        reference=getproperty(shots, :reference), initial=getproperty(shots, :initial),
-        switched=getproperty(shots, :switched), contrast=MagnetoPhotonic.probe_contrast(initial, switched),
-        metadata=NamedTuple(), overwrite::Bool=true)
-    mode = overwrite ? "w" : "cw"
-    HDF5.h5open(path, mode) do h5
-        if state !== nothing
-            _write_probe_metadata_only!(h5, state; metadata=merge((output_h5=path,), metadata))
-        end
-        slice_z = _get(metadata, :eps_slice_z, nothing)
-        _write_probe_shot!(h5, "probe/reference", reference; state=state, write_movies=false)
-        _write_probe_shot!(h5, "probe/initial", initial; state=state, write_movies=true, eps_slice_z=slice_z)
-        _write_probe_shot!(h5, "probe/switched", switched; state=state, write_movies=true, eps_slice_z=slice_z)
-        for key in (:delta_A, :delta_R, :delta_T, :delta_ellipticity_faraday_deg,
-                    :delta_ellipticity_kerr_deg, :delta_ellipticity_kerr_reflected_deg,
-                    :delta_group_delay_fs,
-                    :delta_pulse_broadening_fs, :delta_theta_faraday_deg,
-                    :delta_theta_kerr_deg, :delta_theta_kerr_reflected_deg,
-                    :initial_T_R_A, :initial_T_plus_R_plus_A,
-                    :switched_T_R_A, :switched_T_plus_R_plus_A)
-            _put!(h5, "probe/contrast/$(String(key))", _get(contrast, key, NaN))
-        end
-    end
-    return path
-end
-
-# Streaming pump-movie writer. Creates (or opens) the production HDF5 with the
-# six |Ez| movie datasets in the reference layout — Ez_xy (Nx,Ny,nf),
-# Ez_xz (Nx,Nz,nf), Ez_yz_10..40 (Ny,Nz,nf), chunked one slice per frame — and
-# fills one frame per call during the pump loop, like the reference does in-loop
-# (buffering ~5 GB of frames in RAM is not an option). Typical use:
-#   w = production_frame_writer(path, state; frame_count=903, slice_z_pos=0.2e-6)
-#   Pump(monitors=[..., CallbackMonitor(sim -> record_production_frame!(w, sim.state); every=79)])
-#   ...run pump...; close_frame_writer!(w)
-# then write_production_h5(path, ...; overwrite=false) fills in everything else.
-mutable struct ProductionFrameWriter
-    h5::HDF5.File
-    dsets::Dict{Symbol,HDF5.Dataset}
-    kz::Int
-    jy::Int
-    ix::NTuple{4,Int}
-    frame_idx::Int
-    frame_count::Int
-    # Preallocated |Ez| staging buffers (reference's Ez_*_abs_gpu / cpu_Ez_* pattern):
-    # abs runs device-side into dev_*, one copyto! lands it in host_*, the HDF5 write
-    # reads host_*. Allocating these fresh per frame (the old Array(Float32.(abs.(view))))
-    # churned ~230 MB/1000 steps of host garbage → 4-6 s of GC pauses per 1000 steps.
-    dev_xy::Any
-    dev_xz::Any
-    dev_yz::Any
-    host_xy::Matrix{Float32}
-    host_xz::Matrix{Float32}
-    host_yz::Matrix{Float32}
-end
-
-function MagnetoPhotonic.production_frame_writer(path::AbstractString, state;
-        frame_count::Integer, slice_z_pos::Real=NaN, slice_y_pos::Real=0.0,
-        x_um=(10.0, 20.0, 30.0, 40.0))
-    grid = state.grid
-    Nx = length(grid.x.centers)
-    Ny = length(grid.y.centers)
-    Nz = length(grid.z.centers)
-    kz = isnan(Float64(slice_z_pos)) ? cld(Nz, 2) : MagnetoPhotonic._source_index(grid.z, slice_z_pos)
-    jy = MagnetoPhotonic._source_index(grid.y, slice_y_pos)
-    ix = (MagnetoPhotonic._source_index(grid.x, x_um[1] * 1e-6),
-          MagnetoPhotonic._source_index(grid.x, x_um[2] * 1e-6),
-          MagnetoPhotonic._source_index(grid.x, x_um[3] * 1e-6),
-          MagnetoPhotonic._source_index(grid.x, x_um[4] * 1e-6))
-    nf = Int(frame_count)
-    h5 = HDF5.h5open(path, "cw")
-    g = _ensure_group(h5, "pump")
-    d = Dict{Symbol,HDF5.Dataset}()
-    d[:Ez_xy] = HDF5.create_dataset(g, "Ez_xy", Float32, (Nx, Ny, nf); chunk=(Nx, Ny, 1))
-    d[:Ez_xz] = HDF5.create_dataset(g, "Ez_xz", Float32, (Nx, Nz, nf); chunk=(Nx, Nz, 1))
-    for key in (:Ez_yz_10, :Ez_yz_20, :Ez_yz_30, :Ez_yz_40)
-        d[key] = HDF5.create_dataset(g, String(key), Float32, (Ny, Nz, nf); chunk=(Ny, Nz, 1))
-    end
-    Ez = state.fields.Ez
-    return ProductionFrameWriter(h5, d, kz, jy, ix, 1, nf,
-                                 similar(Ez, Float32, (Nx, Ny)),
-                                 similar(Ez, Float32, (Nx, Nz)),
-                                 similar(Ez, Float32, (Ny, Nz)),
-                                 Matrix{Float32}(undef, Nx, Ny),
-                                 Matrix{Float32}(undef, Nx, Nz),
-                                 Matrix{Float32}(undef, Ny, Nz))
-end
-
-# Stage |field| through the writer's preallocated device + host buffers, then write the
-# HDF5 slab — zero per-frame allocations (on CPU backends `dev` is a host Matrix and the
-# same code path applies).
-function _stage_abs_frame!(dset, frame_idx::Int, dev, host, plane)
-    dev .= abs.(plane)
-    copyto!(host, dev)
-    dset[:, :, frame_idx] = host
     return nothing
 end
 
-function MagnetoPhotonic.record_production_frame!(w::ProductionFrameWriter, state)
-    w.frame_idx <= w.frame_count || return w
-    Ez = state.fields.Ez
-    _stage_abs_frame!(w.dsets[:Ez_xy], w.frame_idx, w.dev_xy, w.host_xy, view(Ez, :, :, w.kz))
-    _stage_abs_frame!(w.dsets[:Ez_xz], w.frame_idx, w.dev_xz, w.host_xz, view(Ez, :, w.jy, :))
-    for (key, i) in zip((:Ez_yz_10, :Ez_yz_20, :Ez_yz_30, :Ez_yz_40), w.ix)
-        _stage_abs_frame!(w.dsets[key], w.frame_idx, w.dev_yz, w.host_yz, view(Ez, i, :, :))
-    end
-    w.frame_idx += 1
-    return w
-end
-
-MagnetoPhotonic.close_frame_writer!(w::ProductionFrameWriter) = (close(w.h5); w)
-
-# Streaming probe-movie writer: per-shot |Ey|/|Ez| frames at the waveguide xy plane
-# and the pre/post readout yz planes, in the reference GOLDSTD layout (Ey_xy/Ez_xy
-# (Nx,Ny,nf), *_yz_pre/post (Ny,Nz,nf)). The goldstd writer later opens the same
-# file with overwrite=false and skips these datasets via the existence guard.
-mutable struct ProbeFrameWriter
-    h5::HDF5.File
-    dsets::Dict{Symbol,HDF5.Dataset}
-    kz::Int
-    ipre::Int
-    ipost::Int
-    frame_idx::Int
-    frame_count::Int
-    # Preallocated staging buffers, shared by the Ey/Ez planes (see ProductionFrameWriter).
-    dev_xy::Any
-    dev_yz::Any
-    host_xy::Matrix{Float32}
-    host_yz::Matrix{Float32}
-end
-
-function MagnetoPhotonic.probe_frame_writer(path::AbstractString, state; group::AbstractString,
-        frame_count::Integer, slice_z_pos::Real=NaN, pre_x::Real, post_x::Real)
-    grid = state.grid
-    Nx = length(grid.x.centers)
-    Ny = length(grid.y.centers)
-    Nz = length(grid.z.centers)
-    kz = isnan(Float64(slice_z_pos)) ? cld(Nz, 2) : MagnetoPhotonic._source_index(grid.z, slice_z_pos)
-    ipre = MagnetoPhotonic._source_index(grid.x, pre_x)
-    ipost = MagnetoPhotonic._source_index(grid.x, post_x)
-    nf = Int(frame_count)
-    h5 = HDF5.h5open(path, "cw")
-    g = _ensure_group(h5, group)
-    d = Dict{Symbol,HDF5.Dataset}()
-    d[:Ey_xy] = HDF5.create_dataset(g, "Ey_xy", Float32, (Nx, Ny, nf); chunk=(Nx, Ny, 1))
-    d[:Ez_xy] = HDF5.create_dataset(g, "Ez_xy", Float32, (Nx, Ny, nf); chunk=(Nx, Ny, 1))
-    for key in (:Ey_yz_pre, :Ez_yz_pre, :Ey_yz_post, :Ez_yz_post)
-        d[key] = HDF5.create_dataset(g, String(key), Float32, (Ny, Nz, nf); chunk=(Ny, Nz, 1))
-    end
-    Ez = state.fields.Ez
-    return ProbeFrameWriter(h5, d, kz, ipre, ipost, 1, nf,
-                            similar(Ez, Float32, (Nx, Ny)),
-                            similar(Ez, Float32, (Ny, Nz)),
-                            Matrix{Float32}(undef, Nx, Ny),
-                            Matrix{Float32}(undef, Ny, Nz))
-end
-
-function MagnetoPhotonic.record_probe_frame!(w::ProbeFrameWriter, state)
-    w.frame_idx <= w.frame_count || return w
-    Ey = state.fields.Ey
-    Ez = state.fields.Ez
-    _stage_abs_frame!(w.dsets[:Ey_xy], w.frame_idx, w.dev_xy, w.host_xy, view(Ey, :, :, w.kz))
-    _stage_abs_frame!(w.dsets[:Ez_xy], w.frame_idx, w.dev_xy, w.host_xy, view(Ez, :, :, w.kz))
-    _stage_abs_frame!(w.dsets[:Ey_yz_pre], w.frame_idx, w.dev_yz, w.host_yz, view(Ey, w.ipre, :, :))
-    _stage_abs_frame!(w.dsets[:Ez_yz_pre], w.frame_idx, w.dev_yz, w.host_yz, view(Ez, w.ipre, :, :))
-    _stage_abs_frame!(w.dsets[:Ey_yz_post], w.frame_idx, w.dev_yz, w.host_yz, view(Ey, w.ipost, :, :))
-    _stage_abs_frame!(w.dsets[:Ez_yz_post], w.frame_idx, w.dev_yz, w.host_yz, view(Ez, w.ipost, :, :))
-    w.frame_idx += 1
-    return w
-end
-
-MagnetoPhotonic.close_frame_writer!(w::ProbeFrameWriter) = (close(w.h5); w)
-
-function MagnetoPhotonic.save_magnetization(path::AbstractString, state; overwrite::Bool=true)
-    state.mag === nothing && throw(ArgumentError("state has no magnetization"))
-    snap = MagnetoPhotonic.magnetization_snapshot(state)
-    mode = overwrite ? "w" : "cw"
-    HDF5.h5open(path, mode) do h5
-        _write_any!(h5, "magnetization", snap)
-    end
-    return path
-end
-
-function MagnetoPhotonic.load_magnetization(path::AbstractString; group::AbstractString="magnetization")
-    HDF5.h5open(path, "r") do h5
-        return _read_node(h5[group])
-    end
-end
-
-# Load the post-pump (switched) sublattice magnetization straight out of a *production*
-# HDF5 file (the `shot_1/final_m_*_reduced_active` per-active-cell arrays), aligned to
-# `state`'s active cells via the full-grid linear index (`pump/active_linear_index`).
-# This mirrors the reference `run_probe_analysis_sim(h5_in)`, which reads the frozen
-# magnetization out of the production file rather than re-running the pump. The grid
-# stored in the file must match `state`'s grid, since the mapping is by linear index;
-# unmatched cells fall back to the as-grown equilibrium recorded in the file metadata.
-function MagnetoPhotonic.load_production_magnetization(path::AbstractString; state,
-        group::AbstractString="shot_1")
-    state.mag === nothing &&
-        throw(ArgumentError("state has no magnetization to populate (n_material == 0)"))
-    cells = Int.(MagnetoPhotonic.to_host(state.region.material_cells))
-    n = length(cells)
-    gNx = length(state.grid.x.centers)
-    gNy = length(state.grid.y.centers)
-    gNz = length(state.grid.z.centers)
-    HDF5.h5open(path, "r") do h5
-        meta = h5["metadata"]
-        Nx = Int(HDF5.read(meta["Nx"])); Ny = Int(HDF5.read(meta["Ny"])); Nz = Int(HDF5.read(meta["Nz"]))
-        (Nx, Ny, Nz) == (gNx, gNy, gNz) ||
-            throw(ArgumentError("production h5 grid ($(Nx)x$(Ny)x$(Nz)) != state grid " *
-                "($(gNx)x$(gNy)x$(gNz)); frozen magnetization can only be mapped by linear " *
-                "index on an identical mesh (the package grid generator does not reproduce " *
-                "the reference mesh — run the package's own production tier first)."))
-        idx = Int.(HDF5.read(h5["pump"]["active_linear_index"]))
-        g = h5[group]
-        sTMx = Float64.(HDF5.read(g["final_m_TM_x_reduced_active"]))
-        sTMy = Float64.(HDF5.read(g["final_m_TM_y_reduced_active"]))
-        sTMz = Float64.(HDF5.read(g["final_m_TM_z_reduced_active"]))
-        sREx = Float64.(HDF5.read(g["final_m_RE_x_reduced_active"]))
-        sREy = Float64.(HDF5.read(g["final_m_RE_y_reduced_active"]))
-        sREz = Float64.(HDF5.read(g["final_m_RE_z_reduced_active"]))
-        im_tm = "initial_m_TM_x_reduced" in keys(meta) ? Float64(HDF5.read(meta["initial_m_TM_x_reduced"])) : 1.0
-        im_re = "initial_m_RE_x_reduced" in keys(meta) ? Float64(HDF5.read(meta["initial_m_RE_x_reduced"])) : -1.0
-        lut = Dict{Int,Int}(idx[i] => i for i in eachindex(idx))
-        out = (m_TM_x=fill(im_tm, n), m_TM_y=zeros(n), m_TM_z=zeros(n),
-               m_RE_x=fill(im_re, n), m_RE_y=zeros(n), m_RE_z=zeros(n))
-        matched = 0
-        for p in 1:n
-            j = get(lut, cells[p], 0)
-            if j != 0
-                out.m_TM_x[p] = sTMx[j]; out.m_TM_y[p] = sTMy[j]; out.m_TM_z[p] = sTMz[j]
-                out.m_RE_x[p] = sREx[j]; out.m_RE_y[p] = sREy[j]; out.m_RE_z[p] = sREz[j]
-                matched += 1
+function write_value!(parent, name::AbstractString, val)
+    (isempty(name) || name in (".", "..") || occursin('/', name) || occursin('\0', name)) &&
+        throw(ArgumentError("checkpoint key must be one nonempty HDF5 name, got $(repr(name))"))
+    if val isa AbstractArray
+        arr = val isa Array ? val : Array(val)
+        if isempty(arr)
+            g = HDF5.create_group(parent, name)
+            try
+                HDF5.attrs(g)["mp_kind"] = "EmptyArray"
+                tag = eltype_tag(eltype(arr))
+                parse_eltype_tag(tag)  # Never emit an empty array that cannot be restored.
+                HDF5.attrs(g)["eltype"] = tag
+                HDF5.attrs(g)["dims"] = Int64[size(arr)...]
+            finally
+                close(g)
             end
-        end
-        @info "load_production_magnetization" file=basename(path) active_cells=n matched=matched source_cells=length(idx)
-        matched == 0 && @warn "no active-cell linear indices matched between the production h5 and the state; magnetization left at as-grown equilibrium"
-        return out
-    end
-end
-
-function _schema_visit!(rows, prefix, obj)
-    for k in keys(obj)
-        path = isempty(prefix) ? String(k) : "$prefix/$(String(k))"
-        child = obj[k]
-        if child isa HDF5.Dataset
-            push!(rows, (path=path, shape=Tuple(size(child)), dtype=string(eltype(child))))
+        elseif eltype(arr) <: Complex
+            g = HDF5.create_group(parent, name)
+            try
+                HDF5.attrs(g)["mp_kind"] = "ComplexArray"
+                g["re"] = real(arr)
+                g["im"] = imag(arr)
+            finally
+                close(g)
+            end
+        elseif eltype(arr) === Bool
+            parent[name] = UInt8.(arr)
+            set_dataset_kind!(parent, name, "BoolArray")
+        elseif isbitstype(eltype(arr))
+            parent[name] = arr
+            set_dataset_kind!(parent, name, "Array")
         else
-            _schema_visit!(rows, path, child)
+            throw(ArgumentError("unsupported array element type $(eltype(arr)) for checkpoint key $(repr(name))"))
+        end
+    elseif val isa Bool
+        parent[name] = UInt8(val)
+        set_dataset_kind!(parent, name, "Bool")
+    elseif val isa Complex
+        g = HDF5.create_group(parent, name)
+        try
+            HDF5.attrs(g)["mp_kind"] = "ComplexScalar"
+            g["re"] = real(val)
+            g["im"] = imag(val)
+        finally
+            close(g)
+        end
+    elseif val isa Real && isbitstype(typeof(val))
+        parent[name] = val
+        set_dataset_kind!(parent, name, "Scalar")
+    elseif val isa AbstractString
+        parent[name] = String(val)
+        set_dataset_kind!(parent, name, "String")
+    elseif val isa Tuple && all(x -> x isa Real && isbitstype(typeof(x)), val)
+        write_value!(parent, name, collect(val))
+    else
+        throw(ArgumentError("unsupported value type $(typeof(val)) for checkpoint key $(repr(name))"))
+    end
+    return nothing
+end
+
+function read_value(parent, name::AbstractString)
+    obj = parent[name]
+    try
+        kind = haskey(HDF5.attrs(obj), "mp_kind") ? String(HDF5.read_attribute(obj, "mp_kind")) : "Array"
+        if kind == "EmptyArray"
+            T = parse_eltype_tag(String(HDF5.read_attribute(obj, "eltype")))
+            dims = Tuple(Int.(HDF5.read_attribute(obj, "dims")))
+            all(≥(0), dims) && any(iszero, dims) ||
+                throw(ArgumentError("invalid empty array dimensions for checkpoint key $name"))
+            return Array{T}(undef, dims...)
+        elseif kind == "ComplexArray"
+            re = read(obj["re"])
+            im_ = read(obj["im"])
+            size(re) == size(im_) || throw(ArgumentError("complex array shape mismatch for checkpoint key $name"))
+            return complex.(re, im_)
+        elseif kind == "BoolArray"
+            return Bool.(read(obj))
+        elseif kind == "Bool"
+            return read(obj) != 0
+        elseif kind == "ComplexScalar"
+            return complex(read(obj["re"]), read(obj["im"]))
+        else
+            return read(obj)
+        end
+    finally
+        close(obj)
+    end
+end
+
+# Keep a compact description of each payload so a missing key or truncated array
+# can be rejected before applying any component, including a user-defined one.
+function payload_layout(d)
+    io = IOBuffer()
+    for k in sort!(collect(keys(d)))
+        v = d[k]
+        shape = v isa AbstractArray ? size(v) : v isa Tuple ? (length(v),) : ()
+        println(io, repr(k), " ", shape)
+    end
+    return String(take!(io))
+end
+
+function write_dict!(group, d::AbstractDict{String})
+    isempty(d) || (HDF5.attrs(group)["payload_layout"] = payload_layout(d))
+    for k in sort!(collect(keys(d)))
+        write_value!(group, k, d[k])
+    end
+    return nothing
+end
+
+function read_dict(group)
+    d = Dict{String,Any}()
+    for k in keys(group)
+        d[k] = read_value(group, k)
+    end
+    if haskey(HDF5.attrs(group), "payload_layout")
+        String(HDF5.read_attribute(group, "payload_layout")) == payload_layout(d) ||
+            throw(ArgumentError("missing or misshapen checkpoint data in $(HDF5.name(group))"))
+    end
+    return d
+end
+
+function write_metadata!(file, metadata)
+    metadata === nothing && return nothing
+    mg = HDF5.create_group(file, "metadata")
+    if metadata isa NamedTuple
+        for (k, v) in pairs(metadata)
+            write_value!(mg, string(k), v)
+        end
+    elseif metadata isa AbstractDict
+        for (k, v) in pairs(metadata)
+            write_value!(mg, string(k), v)
+        end
+    else
+        throw(ArgumentError("checkpoint metadata must be nothing, a NamedTuple, or an AbstractDict; got $(typeof(metadata))"))
+    end
+    return nothing
+end
+
+# ---------------------------------------------------------------------------------------
+# Provenance, clock, geometry, terms, monitors and refinement writers.
+
+function write_root_header!(file, kind::String)
+    HDF5.attrs(file)["format"] = MP.CHECKPOINT_FORMAT
+    HDF5.attrs(file)["schema_version"] = MP.CHECKPOINT_SCHEMA_VERSION
+    HDF5.attrs(file)["kind"] = kind
+    return nothing
+end
+
+# The active environment may be a workspace or use a version-specific manifest.
+# Record only its digest. Different CPU/GPU environments can share a checkpoint.
+function manifest_hash()
+    project = Base.active_project()
+    project === nothing && return "unknown"
+    manifest = Base.project_file_manifest_path(project)
+    return manifest === nothing ? "unknown" : MP.sha256_hex(read(manifest))
+end
+
+function write_provenance!(file, obj; backend_name::String, precision_str::String,
+                           field_type_str::String, accum_type_str::String,
+                           complex_flag::Bool, units_L0::Float64, units_E0::Float64, dim::Int)
+    pg = HDF5.create_group(file, "provenance")
+    a = HDF5.attrs(pg)
+    a["package_version"] = MP.package_version_string()
+    a["git_sha"] = MP.package_git_sha()
+    a["julia_version"] = string(VERSION)
+    a["timestamp_utc"] = MP.utc_timestamp_iso8601()
+    a["backend"] = backend_name
+    a["precision"] = precision_str
+    a["field_type"] = field_type_str
+    a["accum_type"] = accum_type_str
+    a["complex_fields"] = UInt8(complex_flag)
+    a["units_L0"] = units_L0
+    a["units_E0"] = units_E0
+    a["dimension"] = Int64(dim)
+    hashes = MP.checkpoint_fingerprints(obj)
+    a["manifest_hash"] = manifest_hash()
+    a["mesh_hash"] = hashes.mesh_hash
+    a["solver_fingerprint"] = hashes.solver_fingerprint
+    a["mpi_ranks"] = Int64(1)
+    return nothing
+end
+
+function write_clock!(file; step::Int, t_internal::Float64, t_si::Float64,
+                      dt_internal::Float64, dt_si::Float64,
+                      dg_step::Union{Nothing,Int} = nothing,
+                      dg_t_internal::Union{Nothing,Float64} = nothing,
+                      dg_dt_internal::Union{Nothing,Float64} = nothing)
+    cg = HDF5.create_group(file, "clock")
+    a = HDF5.attrs(cg)
+    a["step"] = Int64(step)
+    a["t_internal"] = t_internal
+    a["t_si"] = t_si
+    a["dt_internal"] = dt_internal
+    a["dt_si"] = dt_si
+    if dg_step !== nothing
+        a["dg_step"] = Int64(dg_step)
+        a["dg_t_internal"] = Float64(dg_t_internal)
+        a["dg_dt_internal"] = Float64(dg_dt_internal)
+    end
+    return nothing
+end
+
+function write_yee_geometry!(gg, ws::MP.YeeWorkspace{N}) where {N}
+    g = ws.grid
+    a = HDF5.attrs(gg)
+    a["dimension"] = Int64(N)
+    a["ncells"] = Int64[MP.ncells(g)...]
+    a["nsites"] = Int64[map(MP.nsites, g.axes)...]
+    a["periodic"] = UInt8[MP.periodic_axes(g)...]
+    a["dt_internal"] = g.dt
+    a["has_tensor"] = UInt8(ws.material.tensor !== nothing)
+    gg["nodes_x"] = copy(g.axes[1].nodes)
+    gg["nodes_y"] = copy(g.axes[2].nodes)
+    gg["nodes_z"] = copy(g.axes[3].nodes)
+    return nothing
+end
+
+function write_dg_geometry!(gg, ws::MP.DGWorkspace)
+    m = ws.mesh
+    a = HDF5.attrs(gg)
+    a["dimension"] = Int64(MP.dimension(m))
+    a["degree"] = Int64(m.ref.N)
+    a["nnodes"] = Int64(MP.nnodes(m))
+    a["nelements"] = Int64(MP.nelements(m))
+    a["ncopies"] = Int64(MP.ncopies(m))
+    a["nghosts"] = Int64(MP.nghosts(m))
+    a["has_film"] = UInt8(m.film !== nothing)
+    a["has_local_steps"] = UInt8(ws.steps !== nothing)
+    a["has_refinement"] = UInt8(ws.refinement !== nothing)
+    a["dt_internal"] = m.dt
+    return nothing
+end
+
+# Periodic saves may fall between the solver's scheduled stability checks.
+# Check the canonical host data here to avoid another device transfer or kernel.
+function checked_field(key, a)
+    eltype(a) <: Union{Float32,Float64,ComplexF32,ComplexF64} && all(isfinite, a) ||
+        throw(ArgumentError("checkpoint field $key has nonfinite values or an invalid element type"))
+    return a
+end
+
+function write_yee_fields!(fg, ws::MP.YeeWorkspace)
+    write_value!(fg, "E", checked_field("E", MP.host_array(ws.E)))
+    write_value!(fg, "H", checked_field("H", MP.host_array(ws.H)))
+    return nothing
+end
+
+function write_dg_fields!(fg, ws::MP.DGWorkspace)
+    write_value!(fg, "q", checked_field("q", MP.extract_dg_fields(ws.q, ws.mesh; alias = true)))
+    if ws.steps !== nothing
+        s = ws.steps
+        has_sample = !isempty(s.sample)
+        if has_sample && !s.fresh[] && !isnan(s.reached[])
+            MP.sampled_fields(ws)
+            synchronize(ws.backend)
+        end
+        fresh = has_sample && s.fresh[]
+        HDF5.attrs(fg)["local_steps_fresh"] = UInt8(fresh)
+        HDF5.attrs(fg)["local_steps_reached"] = s.reached[]
+        if fresh
+            sample = MP.extract_dg_fields(s.sample, ws.mesh; alias = true)
+            write_value!(fg, "local_steps_sample", checked_field("local_steps_sample", sample))
         end
     end
-    return rows
+    return nothing
 end
 
-function MagnetoPhotonic.h5_schema_signature(path::AbstractString)
-    HDF5.h5open(path, "r") do h5
-        return _schema_visit!(NamedTuple[], "", h5)
+function write_terms!(tg, ws)
+    HDF5.attrs(tg)["count"] = Int64(length(ws.states))
+    for (i, s) in enumerate(ws.states)
+        sub = HDF5.create_group(tg, lpad(i, 3, '0'))
+        HDF5.attrs(sub)["index"] = Int64(i)
+        HDF5.attrs(sub)["name"] = ws.term_names[i]
+        HDF5.attrs(sub)["state_type"] = string(nameof(typeof(s)))
+        write_dict!(sub, MP.checkpoint_state_io(s, ws))
+    end
+    return nothing
+end
+
+function write_monitors!(mg, ws)
+    mnames = MP.monitor_keys(ws.monitors)
+    mons = Tuple(ws.monitors)
+    HDF5.attrs(mg)["count"] = Int64(length(mons))
+    for (i, m) in enumerate(mons)
+        sub = HDF5.create_group(mg, lpad(i, 3, '0'))
+        HDF5.attrs(sub)["index"] = Int64(i)
+        HDF5.attrs(sub)["name"] = mnames[i]
+        HDF5.attrs(sub)["state_type"] = string(nameof(typeof(m)))
+        write_dict!(sub, MP.checkpoint_state(m, ws))
+    end
+    return nothing
+end
+
+function write_medium_group!(parent, name::AbstractString, m::MP.Medium)
+    g = HDF5.create_group(parent, name)
+    d = MP.pack_medium(m)
+    HDF5.attrs(g)["name"] = d["name"]
+    HDF5.attrs(g)["eps_inf"] = d["eps_inf"]
+    pg = HDF5.create_group(g, "poles")
+    poles = d["poles"]
+    HDF5.attrs(pg)["count"] = Int64(length(poles))
+    for (i, p) in enumerate(poles)
+        write_dict!(HDF5.create_group(pg, lpad(i, 3, '0')), p)
+    end
+    return nothing
+end
+
+function read_medium_group(g)
+    name = String(HDF5.read_attribute(g, "name"))
+    eps_inf = Float64(HDF5.read_attribute(g, "eps_inf"))
+    pg = g["poles"]
+    n = Int(HDF5.read_attribute(pg, "count"))
+    poles = [read_dict(pg[lpad(i, 3, '0')]) for i in 1:n]
+    return MP.unpack_medium(Dict{String,Any}("name" => name, "eps_inf" => eps_inf, "poles" => poles))
+end
+
+# ---------------------------------------------------------------------------------------
+# Top-level checkpoint writers for all 5 checkpointable types.
+
+function write_checkpoint(path::String, ws::MP.YeeWorkspace{N}, metadata) where {N}
+    synchronize(ws.backend)
+    return write_atomic_hdf5(path) do file
+        write_root_header!(file, "yee")
+        write_provenance!(file, ws;
+            backend_name = string(nameof(typeof(ws.backend))),
+            precision_str = MP.precision_name(ws.precision),
+            field_type_str = string(MP.field_type(ws.precision)),
+            accum_type_str = string(MP.accum_type(ws.precision)),
+            complex_flag = MP.workspace_complex_fields(ws),
+            units_L0 = ws.units.L₀,
+            units_E0 = ws.units.E₀,
+            dim = N)
+        write_clock!(file;
+            step = ws.n,
+            t_internal = ws.t,
+            t_si = MP.si(ws.units, ws.t, MP.Time()),
+            dt_internal = ws.grid.dt,
+            dt_si = MP.si(ws.units, ws.grid.dt, MP.Time()))
+        write_yee_geometry!(HDF5.create_group(file, "geometry"), ws)
+        write_yee_fields!(HDF5.create_group(file, "fields"), ws)
+        write_terms!(HDF5.create_group(file, "terms"), ws)
+        write_monitors!(HDF5.create_group(file, "monitors"), ws)
+        write_metadata!(file, metadata)
     end
 end
 
-# Collapse every HDF5 string flavor (variable-length String, fixed-length
-# FixedString{N}, Cstring, …) to a single logical "String" so a fixed-length string
-# of one capacity is not flagged as a type mismatch against a different capacity.
-function _normalize_dtype(s::AbstractString)
-    (occursin("String", s) || occursin("Cstring", s) || occursin("Char", s)) && return "String"
+function write_checkpoint(path::String, ws::MP.DGWorkspace, metadata)
+    synchronize(ws.backend)
+    return write_atomic_hdf5(path) do file
+        write_root_header!(file, "dg")
+        write_provenance!(file, ws;
+            backend_name = string(nameof(typeof(ws.backend))),
+            precision_str = MP.precision_name(ws.precision),
+            field_type_str = string(MP.field_type(ws.precision)),
+            accum_type_str = string(MP.accum_type(ws.precision)),
+            complex_flag = MP.workspace_complex_fields(ws),
+            units_L0 = ws.units.L₀,
+            units_E0 = ws.units.E₀,
+            dim = MP.dimension(ws))
+        write_clock!(file;
+            step = ws.n,
+            t_internal = ws.t,
+            t_si = MP.si(ws.units, ws.t, MP.Time()),
+            dt_internal = ws.mesh.dt,
+            dt_si = MP.si(ws.units, ws.mesh.dt, MP.Time()))
+        write_dg_geometry!(HDF5.create_group(file, "geometry"), ws)
+        if ws.refinement !== nothing
+            write_dict!(HDF5.create_group(file, "refinement"), MP.extract_refinement_state(ws.refinement))
+        end
+        write_dg_fields!(HDF5.create_group(file, "fields"), ws)
+        write_terms!(HDF5.create_group(file, "terms"), ws)
+        write_monitors!(HDF5.create_group(file, "monitors"), ws)
+        write_metadata!(file, metadata)
+    end
+end
+
+function write_checkpoint(path::String, ws::MP.HybridWorkspace{N}, metadata) where {N}
+    synchronize(ws.yee.backend)
+    return write_atomic_hdf5(path) do file
+        write_root_header!(file, "hybrid")
+        write_provenance!(file, ws;
+            backend_name = string(nameof(typeof(ws.yee.backend))),
+            precision_str = MP.precision_name(ws.yee.precision),
+            field_type_str = string(MP.field_type(ws.yee.precision)),
+            accum_type_str = string(MP.accum_type(ws.yee.precision)),
+            complex_flag = MP.workspace_complex_fields(ws),
+            units_L0 = ws.yee.units.L₀,
+            units_E0 = ws.yee.units.E₀,
+            dim = N)
+        write_clock!(file;
+            step = ws.n,
+            t_internal = ws.t,
+            t_si = MP.si(ws.yee.units, ws.t, MP.Time()),
+            dt_internal = ws.yee.grid.dt,
+            dt_si = MP.si(ws.yee.units, ws.yee.grid.dt, MP.Time()),
+            dg_step = ws.dg.n,
+            dg_t_internal = ws.dg.t,
+            dg_dt_internal = ws.dg.mesh.dt)
+        gg = HDF5.create_group(file, "geometry")
+        ga = HDF5.attrs(gg)
+        ga["dimension"] = Int64(N)
+        ga["m_half"] = Int64(ws.m_half)
+        ga["m_sub"] = Int64(ws.m_sub)
+        ga["box_lo_si"] = Float64[ws.box[1]...]
+        ga["box_hi_si"] = Float64[ws.box[2]...]
+        write_yee_geometry!(HDF5.create_group(gg, "yee"), ws.yee)
+        write_dg_geometry!(HDF5.create_group(gg, "dg"), ws.dg)
+        fg = HDF5.create_group(file, "fields")
+        write_yee_fields!(HDF5.create_group(fg, "yee"), ws.yee)
+        write_dg_fields!(HDF5.create_group(fg, "dg"), ws.dg)
+        tg = HDF5.create_group(file, "terms")
+        write_terms!(HDF5.create_group(tg, "yee"), ws.yee)
+        write_terms!(HDF5.create_group(tg, "dg"), ws.dg)
+        mg = HDF5.create_group(file, "monitors")
+        write_monitors!(HDF5.create_group(mg, "yee"), ws.yee)
+        write_monitors!(HDF5.create_group(mg, "dg"), ws.dg)
+        write_metadata!(file, metadata)
+    end
+end
+
+function write_magnetic_grid!(gg, grid::MP.MagneticCells, number::Vector{Int}, volume::Vector{Float64})
+    a = HDF5.attrs(gg)
+    a["grid_lo"] = Float64[grid.lo...]
+    a["grid_width"] = Float64[grid.width...]
+    a["grid_count"] = Int64[grid.count...]
+    a["grid_period"] = Float64[grid.period...]
+    a["ncells"] = Int64(length(number))
+    gg["number"] = Int64.(number)
+    gg["volume"] = copy(volume)
+    return nothing
+end
+
+function read_magnetic_grid(gg)
+    lo = Tuple(Float64.(HDF5.read_attribute(gg, "grid_lo")))
+    width = Tuple(Float64.(HDF5.read_attribute(gg, "grid_width")))
+    count = Tuple(Int.(HDF5.read_attribute(gg, "grid_count")))
+    period = Tuple(Float64.(HDF5.read_attribute(gg, "grid_period")))
+    number = Int.(read(gg["number"]))
+    volume = Float64.(read(gg["volume"]))
+    grid = MP.MagneticCells(lo, width, count, period)
+    all(>(0), count) && all(w -> isfinite(w) && w > 0, width) && !isempty(number) &&
+        length(number) == length(volume) == Int(HDF5.read_attribute(gg, "ncells")) &&
+        all(n -> 1 ≤ n ≤ length(grid), number) && all(v -> isfinite(v) && v > 0, volume) ||
+        throw(ArgumentError("invalid magnetic cell counts, indices or volumes in checkpoint"))
+    return grid, number, volume
+end
+
+function write_checkpoint(path::String, s::MP.MagneticState, metadata)
+    return write_atomic_hdf5(path) do file
+        write_root_header!(file, "magnetic_state")
+        write_provenance!(file, s;
+            backend_name = "Host",
+            precision_str = "Float64Precision",
+            field_type_str = "Float64",
+            accum_type_str = "Float64",
+            complex_flag = false,
+            units_L0 = 1.0,
+            units_E0 = 1.0,
+            dim = 3)
+        write_clock!(file; step = s.substeps, t_internal = s.t, t_si = s.t, dt_internal = 0.0, dt_si = 0.0)
+        write_magnetic_grid!(HDF5.create_group(file, "geometry"), s.grid, s.number, s.volume)
+        mg = HDF5.create_group(file, "magnet")
+        HDF5.attrs(mg)["easy_axis"] = Int64(s.easy_axis)
+        HDF5.attrs(mg)["seed"] = UInt64(s.seed)
+        HDF5.attrs(mg)["has_medium"] = UInt8(s.medium !== nothing)
+        write_dict!(HDF5.create_group(mg, "ferrimagnet"), MP.pack_ferrimagnet(s.magnet))
+        s.medium === nothing || write_medium_group!(mg, "medium", s.medium)
+        write_dict!(HDF5.create_group(file, "fields"), MP.pack_magnet_cells(s.cells))
+        write_metadata!(file, metadata)
+    end
+end
+
+function write_checkpoint(path::String, s::MP.SpinState, metadata)
+    return write_atomic_hdf5(path) do file
+        write_root_header!(file, "spin_state")
+        write_provenance!(file, s;
+            backend_name = "Host",
+            precision_str = "Float64Precision",
+            field_type_str = "Float64",
+            accum_type_str = "Float64",
+            complex_flag = false,
+            units_L0 = 1.0,
+            units_E0 = 1.0,
+            dim = 3)
+        write_clock!(file; step = s.steps, t_internal = s.t, t_si = s.t, dt_internal = 0.0, dt_si = 0.0)
+        write_magnetic_grid!(HDF5.create_group(file, "geometry"), s.grid, s.number, s.volume)
+        mg = HDF5.create_group(file, "magnet")
+        HDF5.attrs(mg)["seed"] = UInt64(s.seed)
+        HDF5.attrs(mg)["has_medium"] = UInt8(s.medium !== nothing)
+        lg = HDF5.create_group(mg, "law")
+        la = HDF5.attrs(lg)
+        la["saturation"] = s.law.saturation
+        la["damping"] = s.law.damping
+        la["gyromagnetic_ratio"] = s.law.gyromagnetic_ratio
+        la["demagnetization"] = Float64[s.law.demagnetization...]
+        la["temperature"] = s.law.temperature
+        eg = HDF5.create_group(lg, "energies")
+        HDF5.attrs(eg)["count"] = Int64(length(s.law.energies))
+        for (i, e) in enumerate(s.law.energies)
+            write_dict!(HDF5.create_group(eg, lpad(i, 3, '0')), MP.pack_magnetic_energy(e))
+        end
+        s.medium === nothing || write_medium_group!(mg, "medium", s.medium)
+        fg = HDF5.create_group(file, "fields")
+        write_value!(fg, "m", MP.pack_vec3(s.m))
+        write_metadata!(file, metadata)
+    end
+end
+
+# ---------------------------------------------------------------------------------------
+# Validation and lightweight inspection (`checkpoint_info`).
+
+function open_checked_hdf5(f::Function, path::String)
+    isfile(path) || throw(ArgumentError("checkpoint file does not exist: $(path)"))
+    return HDF5.h5open(path, "r") do file
+        haskey(HDF5.attrs(file), "format") || throw(ArgumentError("not a MagnetoPhotonic checkpoint file (missing format attribute): $(path)"))
+        fmt = String(HDF5.read_attribute(file, "format"))
+        fmt == MP.CHECKPOINT_FORMAT || throw(ArgumentError(
+            "unexpected checkpoint format $(repr(fmt)) in $(path); expected $(repr(MP.CHECKPOINT_FORMAT))"))
+        haskey(HDF5.attrs(file), "schema_version") || throw(ArgumentError("checkpoint file missing schema_version: $(path)"))
+        ver = Int(HDF5.read_attribute(file, "schema_version"))
+        ver == Int(MP.CHECKPOINT_SCHEMA_VERSION) || throw(ArgumentError(
+            "unsupported checkpoint schema_version = $ver in $(path) (supported version is $(MP.CHECKPOINT_SCHEMA_VERSION))"))
+        ranks = Int(HDF5.read_attribute(file["provenance"], "mpi_ranks"))
+        ranks == 1 || throw(ArgumentError("only single-rank checkpoints are supported, got mpi_ranks = $ranks"))
+        clock = HDF5.attrs(file["clock"])
+        step = Int(clock["step"])
+        t, dt = Float64(clock["t_internal"]), Float64(clock["dt_internal"])
+        step ≥ 0 && isfinite(t) && t ≥ 0 && isfinite(dt) && dt ≥ 0 &&
+            isfinite(clock["t_si"]) && clock["t_si"] ≥ 0 ||
+            throw(ArgumentError("invalid checkpoint clock"))
+        kind = String(HDF5.read_attribute(file, "kind"))
+        if kind in ("yee", "dg", "hybrid")
+            dt > 0 && t == step * dt && isfinite(clock["dt_si"]) && clock["dt_si"] > 0 &&
+                isapprox(clock["t_si"], step * clock["dt_si"]; rtol = 1e-12) ||
+                throw(ArgumentError("inconsistent checkpoint step, time or time step"))
+        elseif kind in ("magnetic_state", "spin_state")
+            dt == clock["dt_si"] == 0 && t == clock["t_si"] ||
+                throw(ArgumentError("inconsistent standalone checkpoint clock"))
+        else
+            throw(ArgumentError("unknown checkpoint kind $(repr(kind))"))
+        end
+        f(file)
+    end
+end
+
+function inspect_group_entries(g)
+    n = Int(HDF5.read_attribute(g, "count"))
+    return [string(HDF5.read_attribute(g[lpad(i, 3, '0')], "name"), ":",
+                   HDF5.read_attribute(g[lpad(i, 3, '0')], "state_type")) for i in 1:n]
+end
+
+function inspect_checkpoint(path::String)
+    return open_checked_hdf5(path) do file
+        kind = String(HDF5.read_attribute(file, "kind"))
+        ver = Int(HDF5.read_attribute(file, "schema_version"))
+        pg = file["provenance"]
+        cg = file["clock"]
+        pa, ca = HDF5.attrs(pg), HDF5.attrs(cg)
+        terms = if kind == "hybrid"
+            vcat(["yee/" * s for s in inspect_group_entries(file["terms"]["yee"])],
+                 ["dg/" * s for s in inspect_group_entries(file["terms"]["dg"])])
+        elseif haskey(file, "terms")
+            inspect_group_entries(file["terms"])
+        else
+            String[]
+        end
+        monitors = if kind == "hybrid"
+            vcat(["yee/" * s for s in inspect_group_entries(file["monitors"]["yee"])],
+                 ["dg/" * s for s in inspect_group_entries(file["monitors"]["dg"])])
+        elseif haskey(file, "monitors")
+            inspect_group_entries(file["monitors"])
+        else
+            String[]
+        end
+        metadata = haskey(file, "metadata") ? read_dict(file["metadata"]) : Dict{String,Any}()
+        return (;
+            format = MP.CHECKPOINT_FORMAT,
+            schema_version = ver,
+            kind,
+            dimension = Int(pa["dimension"]),
+            package_version = String(pa["package_version"]),
+            git_sha = String(pa["git_sha"]),
+            julia_version = String(pa["julia_version"]),
+            timestamp_utc = String(pa["timestamp_utc"]),
+            backend = String(pa["backend"]),
+            precision = String(pa["precision"]),
+            field_type = String(pa["field_type"]),
+            accum_type = String(pa["accum_type"]),
+            complex_fields = pa["complex_fields"] != 0,
+            units_L0 = Float64(pa["units_L0"]),
+            units_E0 = Float64(pa["units_E0"]),
+            manifest_hash = haskey(pa, "manifest_hash") ? String(pa["manifest_hash"]) : "unknown",
+            mesh_hash = haskey(pa, "mesh_hash") ? String(pa["mesh_hash"]) : "unknown",
+            solver_fingerprint = String(pa["solver_fingerprint"]),
+            mpi_ranks = Int(pa["mpi_ranks"]),
+            step = Int(ca["step"]),
+            t = Float64(ca["t_si"]),
+            t_internal = Float64(ca["t_internal"]),
+            dt = Float64(ca["dt_si"]),
+            dt_internal = Float64(ca["dt_internal"]),
+            terms,
+            monitors,
+            refined = haskey(file, "refinement"),
+            metadata,
+        )
+    end
+end
+
+function check_workspace_compatibility(file, ws, expected_kind::String, dt_ws::Float64, check_model::Bool)
+    kind = String(HDF5.read_attribute(file, "kind"))
+    kind == expected_kind || throw(ArgumentError(
+        "checkpoint kind mismatch: file holds $(repr(kind)), target workspace is $(repr(expected_kind))"))
+    pg = file["provenance"]
+    cg = file["clock"]
+    saved_dim = Int(HDF5.read_attribute(pg, "dimension"))
+    ws_dim = MP.dimension(ws)
+    saved_dim == ws_dim || throw(ArgumentError(
+        "checkpoint dimension mismatch: file is $(saved_dim)D, target workspace is $(ws_dim)D"))
+    saved_cplx = HDF5.read_attribute(pg, "complex_fields") != 0
+    ws_cplx = MP.workspace_complex_fields(ws)
+    saved_cplx == ws_cplx || throw(ArgumentError(
+        "checkpoint field-type mismatch: file has $(saved_cplx ? "complex (Bloch)" : "real") fields, " *
+        "target workspace has $(ws_cplx ? "complex (Bloch)" : "real") fields"))
+    saved_L0 = Float64(HDF5.read_attribute(pg, "units_L0"))
+    saved_E0 = Float64(HDF5.read_attribute(pg, "units_E0"))
+    u = ws isa MP.HybridWorkspace ? ws.yee.units : ws.units
+    (isapprox(saved_L0, u.L₀; rtol = 1e-12) && isapprox(saved_E0, u.E₀; rtol = 1e-12)) || throw(ArgumentError(
+        "checkpoint OpticalUnits mismatch: file has (L₀ = $saved_L0, E₀ = $saved_E0), target has (L₀ = $(u.L₀), E₀ = $(u.E₀))"))
+
+    saved_dt = Float64(HDF5.read_attribute(cg, "dt_internal"))
+    isapprox(saved_dt, dt_ws; rtol = 1e-12, atol = 0.0) || throw(ArgumentError(
+        "checkpoint time-step mismatch: file has Δt = $saved_dt (internal), target has $dt_ws; " *
+        "ensure the model, discretization settings and Courant factor match"))
+    check_model || return nothing
+
+    haskey(HDF5.attrs(pg), "mesh_hash") || throw(ArgumentError(
+        "this early schema-v1 checkpoint lacks a mesh hash. Verify its original inputs before using check_model = false"))
+    hashes = MP.checkpoint_fingerprints(ws)
+    String(HDF5.read_attribute(pg, "mesh_hash")) == hashes.mesh_hash ||
+        throw(ArgumentError("checkpoint grid or root mesh mismatch"))
+    saved_fp = String(HDF5.read_attribute(pg, "solver_fingerprint"))
+    ws_fp = hashes.solver_fingerprint
+    saved_fp == ws_fp || throw(ArgumentError(
+        "checkpoint model/discretization mismatch (solver_fingerprint differs: file $(first(saved_fp, 12))… vs target $(ws_fp[1:12])…); " *
+        "ensure precision, materials, sources, terms, boundaries and monitors match the checkpointed run"))
+    return nothing
+end
+
+# ---------------------------------------------------------------------------------------
+# Term, monitor, and sub-workspace restoration.
+
+function read_components(group, states, names, kind, check_model)
+    n = Int(HDF5.read_attribute(group, "count"))
+    n == length(states) == length(group) || throw(ArgumentError(
+        "checkpoint $kind count mismatch: file declares $n, target expects $(length(states))"))
+    data = Dict{String,Any}[]
+    for (i, state) in enumerate(states)
+        key = lpad(i, 3, '0')
+        haskey(group, key) || throw(ArgumentError("missing checkpoint $kind $i"))
+        sub = group[key]
+        st = String(HDF5.read_attribute(sub, "state_type"))
+        expected = string(nameof(typeof(state)))
+        st == expected || throw(ArgumentError(
+            "checkpoint $kind $i type mismatch: file has $st, target expects $expected"))
+        if check_model
+            nm = String(HDF5.read_attribute(sub, "name"))
+            nm == names[i] || throw(ArgumentError(
+                "checkpoint $kind $i name mismatch: file has $(repr(nm)), target expects $(repr(names[i]))"))
+        end
+        push!(data, read_dict(sub))
+    end
+    return data
+end
+
+function read_field(fg, key, dims)
+    haskey(fg, key) || throw(ArgumentError("missing checkpoint field $key"))
+    a = read_value(fg, key)
+    a isa AbstractArray && size(a) == dims ||
+        throw(ArgumentError("checkpoint field $key must have size $dims"))
+    return checked_field(key, a)
+end
+
+function read_fields(fg, ws::MP.YeeWorkspace)
+    E = read_field(fg, "E", size(ws.E))
+    H = read_field(fg, "H", size(ws.H))
+    return (; E, H)
+end
+
+function read_fields(fg, ws::MP.DGWorkspace)
+    dims = (MP.nnodes(ws.mesh), MP.ncomponents(ws.mesh), MP.nelements(ws.mesh))
+    q = read_field(fg, "q", dims)
+    fresh, reached, sample = false, NaN, nothing
+    if ws.steps !== nothing
+        fresh = Bool(HDF5.read_attribute(fg, "local_steps_fresh"))
+        reached = Float64(HDF5.read_attribute(fg, "local_steps_reached"))
+        fresh && (sample = read_field(fg, "local_steps_sample", dims))
+    end
+    return (; q, fresh, reached, sample)
+end
+
+function read_sub(ws, fg, tg, mg, check_model)
+    terms = read_components(tg, ws.states, ws.term_names, "term", check_model)
+    monitors = read_components(mg, Tuple(ws.monitors), MP.monitor_keys(ws.monitors), "monitor", check_model)
+    fields = read_fields(fg, ws)
+    return (; fields, terms, monitors)
+end
+
+function restore_fields!(ws::MP.YeeWorkspace, data)
+    MP.copy_to_device!(ws.E, data.E)
+    MP.copy_to_device!(ws.H, data.H)
+    return nothing
+end
+
+function restore_fields!(ws::MP.DGWorkspace, data)
+    MP.restore_dg_fields!(ws.q, data.q, ws.mesh)
+    MP.zero_array!(ws.res)
+    ws.q_next === nothing || MP.zero_array!(ws.q_next)
+    MP.fill_halo!(ws)
+    if ws.steps !== nothing
+        s = ws.steps
+        if data.fresh && !isempty(s.sample)
+            MP.restore_dg_fields!(s.sample, data.sample, ws.mesh)
+            MP.fill_halo!(ws, s.sample)
+        else
+            MP.zero_array!(s.sample)
+        end
+        s.fresh[] = data.fresh && !isempty(s.sample)
+        s.reached[] = data.reached
+    end
+    return nothing
+end
+
+function restore_sub!(ws, data, step, t_internal)
+    restore_fields!(ws, data.fields)
+    for (s, d) in zip(ws.states, data.terms)
+        MP.restore_checkpoint_state!(s, d, ws)
+    end
+    for s in ws.states
+        MP.post_restore_term!(s, ws)
+    end
+    ws.n = step
+    ws.t = t_internal
+    for (m, d) in zip(Tuple(ws.monitors), data.monitors)
+        MP.restore_checkpoint_state!(m, d, ws)
+    end
+    return nothing
+end
+
+# ---------------------------------------------------------------------------------------
+# Top-level readers (`read_checkpoint!` and `read_standalone_checkpoint`).
+
+function read_checkpoint!(ws::MP.YeeWorkspace, path::String; check_model::Bool = true)
+    open_checked_hdf5(path) do file
+        check_workspace_compatibility(file, ws, "yee", ws.grid.dt, check_model)
+        cg = file["clock"]
+        step = Int(HDF5.read_attribute(cg, "step"))
+        t_internal = Float64(HDF5.read_attribute(cg, "t_internal"))
+        data = read_sub(ws, file["fields"], file["terms"], file["monitors"], check_model)
+        restore_sub!(ws, data, step, t_internal)
+    end
+    synchronize(ws.backend)
+    return ws
+end
+
+function read_checkpoint!(ws::MP.DGWorkspace, path::String; check_model::Bool = true)
+    open_checked_hdf5(path) do file
+        check_workspace_compatibility(file, ws, "dg", ws.mesh.dt, check_model)
+        has_ref = haskey(file, "refinement")
+        if has_ref && ws.refinement === nothing
+            throw(ArgumentError("checkpoint contains adaptive refinement state, but target DGWorkspace has no RefinementPolicy"))
+        elseif !has_ref && ws.refinement !== nothing
+            throw(ArgumentError("target DGWorkspace has a RefinementPolicy, but checkpoint was saved without one"))
+        end
+        cg = file["clock"]
+        step = Int(HDF5.read_attribute(cg, "step"))
+        t_internal = Float64(HDF5.read_attribute(cg, "t_internal"))
+        function restore!(target)
+            data = read_sub(target, file["fields"], file["terms"], file["monitors"], check_model)
+            restore_sub!(target, data, step, t_internal)
+        end
+        if has_ref
+            MP.restore_refinement!(restore!, ws, read_dict(file["refinement"]))
+        else
+            restore!(ws)
+        end
+    end
+    synchronize(ws.backend)
+    return ws
+end
+
+function read_checkpoint!(ws::MP.HybridWorkspace, path::String; check_model::Bool = true)
+    open_checked_hdf5(path) do file
+        check_workspace_compatibility(file, ws, "hybrid", ws.yee.grid.dt, check_model)
+        cg = file["clock"]
+        step = Int(HDF5.read_attribute(cg, "step"))
+        t_internal = Float64(HDF5.read_attribute(cg, "t_internal"))
+        dg_step = Int(HDF5.read_attribute(cg, "dg_step"))
+        dg_t_internal = Float64(HDF5.read_attribute(cg, "dg_t_internal"))
+        fg, tg, mg = file["fields"], file["terms"], file["monitors"]
+        dg_dt = Float64(HDF5.read_attribute(cg, "dg_dt_internal"))
+        dg_step == step * ws.m_sub && dg_t_internal == dg_step * dg_dt &&
+            isapprox(dg_t_internal, t_internal; rtol = 1e-12) &&
+            isapprox(dg_dt, ws.dg.mesh.dt; rtol = 1e-12) ||
+            throw(ArgumentError("inconsistent hybrid Yee and DG checkpoint clocks"))
+        yee = read_sub(ws.yee, fg["yee"], tg["yee"], mg["yee"], check_model)
+        dg = read_sub(ws.dg, fg["dg"], tg["dg"], mg["dg"], check_model)
+        restore_sub!(ws.yee, yee, step, t_internal)
+        restore_sub!(ws.dg, dg, dg_step, dg_t_internal)
+        MP.zero_array!(ws.coupler.e_col)
+        MP.zero_array!(ws.coupler.h_col)
+        ws.n = step
+        ws.t = t_internal
+    end
+    synchronize(ws.yee.backend)
+    return ws
+end
+
+function read_checkpoint!(s::MP.MagneticState, path::String; check_model::Bool = true)
+    open_checked_hdf5(path) do file
+        kind = String(HDF5.read_attribute(file, "kind"))
+        kind == "magnetic_state" || throw(ArgumentError(
+            "checkpoint kind mismatch: file holds $(repr(kind)), target is MagneticState"))
+        grid, number, volume = read_magnetic_grid(file["geometry"])
+        length(number) == length(s.cells) || throw(ArgumentError(
+            "MagneticState cell count mismatch: file has $(length(number)), target has $(length(s.cells))"))
+        if check_model
+            mg = file["magnet"]
+            magnet = MP.unpack_ferrimagnet(read_dict(mg["ferrimagnet"]))
+            easy_axis = Int(HDF5.read_attribute(mg, "easy_axis"))
+            seed = UInt64(HDF5.read_attribute(mg, "seed"))
+            has_med = HDF5.read_attribute(mg, "has_medium") != 0
+            med = has_med ? read_medium_group(mg["medium"]) : nothing
+            (grid == s.grid && number == s.number && volume == s.volume &&
+             magnet == s.magnet && easy_axis == s.easy_axis && seed == s.seed && med == s.medium) ||
+                throw(ArgumentError("MagneticState metadata mismatch between checkpoint and target (pass check_model = false to override)"))
+        end
+        cells = MP.unpack_magnet_cells(read_dict(file["fields"]))
+        length(cells) == length(number) || throw(ArgumentError("checkpoint field count differs from magnetic grid"))
+        copyto!(s.cells, cells)
+        cg = file["clock"]
+        s.t = Float64(HDF5.read_attribute(cg, "t_si"))
+        s.substeps = Int(HDF5.read_attribute(cg, "step"))
+    end
     return s
 end
 
-function MagnetoPhotonic.assert_h5_schema_compatible(candidate::AbstractString, reference::AbstractString;
-                                                     require_shapes::Bool=true, require_types::Bool=true)
-    cand = Dict(r.path => r for r in MagnetoPhotonic.h5_schema_signature(candidate))
-    ref = Dict(r.path => r for r in MagnetoPhotonic.h5_schema_signature(reference))
-    missing = setdiff(keys(ref), keys(cand))
-    isempty(missing) || error("HDF5 schema missing datasets: $(sort!(collect(missing)))")
-    bad = String[]
-    for (path, rr) in ref
-        cr = cand[path]
-        require_shapes && cr.shape != rr.shape && push!(bad, "$path shape $(cr.shape) != $(rr.shape)")
-        if require_types && _normalize_dtype(cr.dtype) != _normalize_dtype(rr.dtype)
-            push!(bad, "$path dtype $(cr.dtype) != $(rr.dtype)")
+function read_checkpoint!(s::MP.SpinState, path::String; check_model::Bool = true)
+    open_checked_hdf5(path) do file
+        kind = String(HDF5.read_attribute(file, "kind"))
+        kind == "spin_state" || throw(ArgumentError(
+            "checkpoint kind mismatch: file holds $(repr(kind)), target is SpinState"))
+        grid, number, volume = read_magnetic_grid(file["geometry"])
+        length(number) == length(s.m) || throw(ArgumentError(
+            "SpinState cell count mismatch: file has $(length(number)), target has $(length(s.m))"))
+        if check_model
+            mg = file["magnet"]
+            seed = UInt64(HDF5.read_attribute(mg, "seed"))
+            has_med = HDF5.read_attribute(mg, "has_medium") != 0
+            med = has_med ? read_medium_group(mg["medium"]) : nothing
+            la = HDF5.attrs(mg["law"])
+            same_law = (Float64(la["saturation"]) == s.law.saturation &&
+                        Float64(la["damping"]) == s.law.damping &&
+                        Float64(la["gyromagnetic_ratio"]) == s.law.gyromagnetic_ratio &&
+                        Tuple(Float64.(la["demagnetization"])) == s.law.demagnetization &&
+                        Float64(la["temperature"]) == s.law.temperature)
+            eg = mg["law/energies"]
+            energies = s.law.energies
+            same_energies = length(eg) == Int(HDF5.read_attribute(eg, "count")) == length(energies) &&
+                all(i -> read_dict(eg[lpad(i, 3, '0')]) == MP.pack_magnetic_energy(energies[i]), eachindex(energies))
+            (grid == s.grid && number == s.number && volume == s.volume &&
+             same_law && same_energies && seed == s.seed && med == s.medium &&
+             String(HDF5.read_attribute(file["provenance"], "solver_fingerprint")) == MP.solver_fingerprint(s)) ||
+                throw(ArgumentError("SpinState metadata mismatch between checkpoint and target (pass check_model = false to override)"))
+        end
+        m = MP.unpack_vec3(read_value(file["fields"], "m"))
+        length(m) == length(number) || throw(ArgumentError("checkpoint field count differs from magnetic grid"))
+        copyto!(s.m, m)
+        cg = file["clock"]
+        s.t = Float64(HDF5.read_attribute(cg, "t_si"))
+        s.steps = Int(HDF5.read_attribute(cg, "step"))
+    end
+    return s
+end
+
+function read_standalone_checkpoint(path::String)
+    return open_checked_hdf5(path) do file
+        kind = String(HDF5.read_attribute(file, "kind"))
+        if kind == "magnetic_state"
+            grid, number, volume = read_magnetic_grid(file["geometry"])
+            mg = file["magnet"]
+            magnet = MP.unpack_ferrimagnet(read_dict(mg["ferrimagnet"]))
+            easy_axis = Int(HDF5.read_attribute(mg, "easy_axis"))
+            seed = UInt64(HDF5.read_attribute(mg, "seed"))
+            has_med = HDF5.read_attribute(mg, "has_medium") != 0
+            med = has_med ? read_medium_group(mg["medium"]) : nothing
+            cells = MP.unpack_magnet_cells(read_dict(file["fields"]))
+            cg = file["clock"]
+            t = Float64(HDF5.read_attribute(cg, "t_si"))
+            substeps = Int(HDF5.read_attribute(cg, "step"))
+            length(cells) == length(number) || throw(ArgumentError("checkpoint field count differs from magnetic grid"))
+            return MP.MagneticState(med, magnet, easy_axis, grid, number, volume, cells, seed, t, substeps)
+        elseif kind == "spin_state"
+            grid, number, volume = read_magnetic_grid(file["geometry"])
+            mg = file["magnet"]
+            seed = UInt64(HDF5.read_attribute(mg, "seed"))
+            has_med = HDF5.read_attribute(mg, "has_medium") != 0
+            med = has_med ? read_medium_group(mg["medium"]) : nothing
+            lg = mg["law"]
+            la = HDF5.attrs(lg)
+            eg = lg["energies"]
+            ne = Int(HDF5.read_attribute(eg, "count"))
+            ne == length(eg) || throw(ArgumentError("inconsistent number of magnetic energies"))
+            energies = Tuple(MP.unpack_magnetic_energy(read_dict(eg[lpad(i, 3, '0')])) for i in 1:ne)
+            law = MP.SpinLaw(
+                Float64(la["saturation"]),
+                Float64(la["damping"]),
+                Float64(la["gyromagnetic_ratio"]),
+                Tuple(Float64.(la["demagnetization"])),
+                Float64(la["temperature"]),
+                energies,
+            )
+            m = MP.unpack_vec3(read_value(file["fields"], "m"))
+            cg = file["clock"]
+            t = Float64(HDF5.read_attribute(cg, "t_si"))
+            steps = Int(HDF5.read_attribute(cg, "step"))
+            length(m) == length(number) || throw(ArgumentError("checkpoint field count differs from magnetic grid"))
+            return MP.SpinState(med, law, grid, number, volume, m, seed, t, steps)
+        else
+            throw(ArgumentError(
+                "$(path) holds a $(repr(kind)) workspace checkpoint; pass `model` and `settings` via " *
+                "`resume_from(path, model, settings)` or load into an existing workspace with `load_checkpoint!(ws, path)`"))
         end
     end
-    isempty(bad) || error("HDF5 schema mismatches: $bad")
-    return true
 end
 
 end

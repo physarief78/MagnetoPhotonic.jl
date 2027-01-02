@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, v1-dev]
     tags: ['*']
   pull_request:
     branches: [main]
@@ -16,13 +16,16 @@ concurrency:
 
 jobs:
   test:
-    name: Julia ${{ matrix.version }} - ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+    name: Julia ${{ matrix.version }} - ${{ matrix.part }}
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         version: ['1.12', '1']   # lowest supported Julia and the latest 1.x release
-        os: [ubuntu-latest]
+        part: [yee, dg, films, ports, waves, magnets, steps, refinement, design, shapes, switching, spins, hybrid, checkpoint, roofline, ranks, ranks_dg, quality]   # of test/runtests.jl
+        include:
+          - {version: '1', part: gmsh}   # the optional meshing, with tests of its own
+          - {version: '1', part: mpi}    # all distributed cases on 2 MPI processes and a subset on 4
     steps:
       - uses: actions/checkout@v4
         with:
@@ -31,5 +34,22 @@ jobs:
         with:
           version: ${{ matrix.version }}
       - uses: julia-actions/cache@v2
+        with:
+          cache-name: tests-${{ matrix.version }}   # the parts share one
+          include-matrix: false
       - uses: julia-actions/julia-buildpkg@v1
       - uses: julia-actions/julia-runtest@v1
+        if: matrix.part != 'gmsh' && matrix.part != 'mpi'
+        with:
+          test_args: ${{ matrix.part }}
+          coverage: false
+      - name: Test optional Gmsh meshing
+        if: matrix.part == 'gmsh'
+        run: |
+          julia --project=test/gmsh -e 'using Pkg; Pkg.instantiate()'
+          julia --project=test/gmsh test/gmsh/runtests.jl
+      - name: Test runs on several processes
+        if: matrix.part == 'mpi'
+        run: |
+          julia --project=test/mpi -e 'using Pkg; Pkg.instantiate()'
+          julia --project=test/mpi test/mpi/runtests.jl

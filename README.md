@@ -1,24 +1,106 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/src/assets/magnetophotonic-dark.png">
+    <img src="docs/src/assets/magnetophotonic.png" width="460" alt="MagnetoPhotonic.jl: a laser pulse is reflected by a magnetic film and turns the spins of one domain from down to up">
+  </picture>
+</p>
+
 # MagnetoPhotonic.jl
 
-A Julia package for **magneto-photonic time-domain electromagnetics**: a general,
-Meep-like **1-D / 2-D / 3-D FDTD** engine *coupled* to a tunable, **dynamical magneto-optic**
-material model — four-temperature electron–lattice–spin dynamics + two-sublattice
-Landau–Lifshitz–Bloch magnetization + magnetization-dependent (Kerr/Faraday) gyrotropy — for
-simulating **all-optical magnetization switching** in integrated photonic devices.
-
+[![CI](https://github.com/physarief78/MagnetoPhotonic.jl/actions/workflows/CI.yml/badge.svg)](https://github.com/physarief78/MagnetoPhotonic.jl/actions/workflows/CI.yml)
+[![Documentation](https://img.shields.io/badge/docs-stable-blue.svg)](https://physarief78.github.io/MagnetoPhotonic.jl/stable)
 ![Julia](https://img.shields.io/badge/julia-%E2%89%A51.12-blue.svg)
 ![License: GPL v3](https://img.shields.io/badge/license-GPL--3.0-blue.svg)
-![Tests](https://img.shields.io/badge/tests-passing-brightgreen.svg)
-![Backends](https://img.shields.io/badge/backends-CPU%20%7C%20CUDA-blue.svg)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.21866442.svg)](https://doi.org/10.5281/zenodo.21866442)
 
-> `MagnetoPhotonic` is an umbrella package for magneto-photonic solvers. It ships an
-> **FDTD** solver today; a **Discontinuous Galerkin Time-Domain (DGTD)** solver is planned.
+MagnetoPhotonic.jl is a Julia package that simulates light in structures containing magnets. It solves Maxwell's equations in the time domain together
+with the heat and the magnetization of the magnets, within a single time loop. A light pulse can therefore heat a film and reverse its magnetization,
+and a second pulse can subsequently read the new state.
 
-📖 **Full documentation:** <https://physarief78.github.io/MagnetoPhotonic.jl> &nbsp;·&nbsp;
-*Introduction → Fundamentals → Getting Started → Tutorials → Capabilities → API.*
+The physics is described once, in SI units, and the solver is then chosen to suit the scene:
 
----
+| Solver | Use it for |
+|---|---|
+| `YeeFDTD` | Cartesian grids in 1D, 2D and 3D: guides, gratings, layered films, design by density |
+| `NodalDGTD` | triangles and tetrahedra that follow curved metals, thin films and narrow gaps |
+| `HybridFDTD_DGTD` | a large scene on a Yee grid with one small box of curved or magnetic detail |
+
+All three run on the processor and on NVIDIA graphics cards.
+
+> **Code of the research paper:** the paper is based on version 0.3.0, which can be installed with
+> `Pkg.add(url = "https://github.com/physarief78/MagnetoPhotonic.jl", rev = "v0.3.0")`. The README at the
+> [tag v0.3.0](https://github.com/physarief78/MagnetoPhotonic.jl/tree/v0.3.0) explains how to reproduce the results.
+> Version 1 has a new interface, and scripts written for 0.3.0 do not run with it.
+
+## Getting started
+
+The package requires Julia 1.12 or later and is installed from GitHub:
+
+```julia
+using Pkg
+Pkg.add(url = "https://github.com/physarief78/MagnetoPhotonic.jl")
+```
+
+The following example computes the light transmitted through a gold film of 20 nm in one dimension:
+
+```julia
+using MagnetoPhotonic
+
+gold  = Medium("Au"; eps_inf = 1.1431, poles = (Drude(omega_p = 1.3202e16, gamma = 1.0805e14),))
+scene = Scene(s -> add!(s, Slab(gold; from = 2.0e-6, to = 2.02e-6)); size = 4e-6)
+
+model = MaxwellModel(scene;
+    terms      = (LinearMaxwell(), DispersivePoles()),
+    sources    = (PlaneWavePulse(wavelength = 800e-9, duration = 5e-15, position = 1e-6),),
+    boundaries = (MurBoundary(),),
+    monitors   = (; ahead = FluxSpectrum(position = 3.2e-6, wavelengths = [700e-9, 800e-9, 900e-9])))
+
+ws = discretize(model, YeeFDTD(dx = 1e-9, courant = 1.0))
+r = solve!(ws; tstop = 100e-15)
+r.ahead.flux
+```
+
+To use a graphics card, load CUDA.jl and pass `backend = CUDABackend()` to `discretize`. Further optional packages add automatic meshes (Gmsh.jl),
+restart files (HDF5.jl), runs on several processes (MPI.jl) and inputs with units (Unitful.jl).
+
+The package is also available in Python. The folder [python](python) contains the package `magnetophotonic`, which runs the same simulations and
+returns NumPy arrays. Three [notebooks](python/notebooks) introduce it.
+
+The [documentation](https://physarief78.github.io/MagnetoPhotonic.jl/stable) provides a guide to every part of the package, the underlying equations
+and a complete reference. Ready-to-run scripts are available in the folder [examples](examples).
+
+## Capabilities
+
+- **Media** with Drude, Lorentz and critical-point dispersion, including the magneto-optic response of a magnetized medium.
+- **Magnets that change under light:** the heat and magnetization of a ferrimagnet, the precession of a ferromagnet, and the inverse Faraday effect.
+- **Sources:** plane waves and Gaussian beams of any direction and polarization, dipoles, and the guided modes of waveguides.
+- **Results:** spectra, scattering parameters, far fields, diffraction orders, energy balances, and the history of the magnet.
+- **Inverse design:** the derivatives of a result with respect to a material pattern, to shapes, or to the parameters of the pulse and the magnet.
+- **Long and large runs:** restart files, and simulations shared among several processes with MPI.
+- **Extensions:** new terms, monitors and magnetic energies, defined through a small public protocol.
+
+## Accuracy
+
+Every solver has been tested against exact solutions. The table lists the relative errors over 550 to 850 nm for the cylinder and 500 to 750 nm for
+the sphere:
+
+| Scene | Yee grid, whole cells | Mesh | Hybrid |
+|---|---|---|---|
+| Gold cylinder in 2D, scattered light | 4.3 % (2.5 nm cells, 61 s) | 0.001 % (8 s) | 0.27 % (14 s) |
+| Gold cylinder in 2D, absorbed light | 7.6 % | 0.001 % | 0.12 % |
+| Gold sphere in 3D, scattered light | 39 % (5 nm cells, 147 s) | 0.08 % (551 s) | 1.8 % (50 s) |
+| Gold sphere in 3D, absorbed light | 44 % | 0.05 % | 0.37 % |
+
+The cylinder was computed on six threads of a Ryzen 5 8500G, and the sphere on an RTX 3050 in mixed precision. Curved metals are a demanding case for
+a Yee grid, whereas flat films are reproduced accurately. For a metal film of 20 nm on cells of 1.25 nm, the error is 4e-5, and for an 8 nm film of
+GdFeCo on cells of 1 nm, the rotation of the light agrees with the exact angle to 0.0001°. The scripts are available in the folder
+[validation](validation).
+
+The complete results are presented in [Verification](https://physarief78.github.io/MagnetoPhotonic.jl/stable/verification/), and the cases in which
+results require particular care are described in [Numerical limits](https://physarief78.github.io/MagnetoPhotonic.jl/stable/limits/).
+
+Two limitations should be noted from the outset: the rule that switches GdFeCo is calibrated to experiments, and the speed on several graphics cards
+has not been measured.
 
 ## Philosophy & origin
 
@@ -30,7 +112,7 @@ that writes a magnetic state through all-optical switching in a GdFeCo film, fol
 separate magneto-optical probe that reads the relaxed state on a silicon-nitride (Si₃N₄) platform.
 
 That study could not be done with an off-the-shelf electromagnetic solver. Established FDTD
-packages (Meep, commercial tools) treat magneto-optics as a **static** input — you fix a
+packages (Meep, commercial tools) treat magneto-optics as a **static** input: you fix a
 magnetization or bias field and they compute the Faraday/Kerr response of that frozen state.
 All-optical switching is the opposite problem: the magnetization is a **dynamical unknown** that
 *reverses* because the guided pulse heats the film through its Curie point. Capturing that needs
@@ -38,342 +120,55 @@ the electromagnetic field, the absorbed-power → temperature path, and the magn
 **self-consistently, in one time loop**.
 
 So the thesis built that loop *from scratch in Julia*, on a consumer GPU, “to ensure full
-transparency and control over all numerical assumptions.” **MagnetoPhotonic.jl is that solver,
-generalized** — refactored from a single-purpose research script into a modular, tested,
-backend-portable library, while reproducing the thesis’s production results to ~0.1 %.
+transparency and control over all numerical assumptions.” Version 0.3.0 turned that solver into a
+library. Version 1 is a new code that pursues the same aim with one model, several solvers and physics that users can extend.
 
 The design principles inherited from the thesis:
 
-1. **Transparency over black-box.** Every kernel — Yee leap-frog, CFS-CPML, Drude–Lorentz ADE,
-   4-temperature bath, LLB, gyrotropic coupling — is readable Julia you can audit and modify.
+1. **Transparency over black-box.** Every kernel is readable Julia you can audit and modify.
 2. **Coupled multiphysics as a first-class citizen,** not a post-processing add-on.
-3. **Runs on accessible hardware.** The reference results were produced on a 6 GB consumer
-   GeForce RTX 3050; the GPU path is tuned to fit and run there.
-4. **Internally validated.** A Cauchy grid-refinement convergence study, a CPU test suite, and a
-   bit-level comparison against the production CUDA reference.
+3. **Runs on accessible hardware.** The reference results come from a 6 GB consumer GeForce RTX 3050.
+4. **Internally validated,** against exact solutions, energy balances and a second solver.
 
 ## Relationship to Meep
 
-The **electromagnetic core is deliberately Meep-like**, so if you have used [Meep](https://meep.readthedocs.io/)
-the mental model carries over: a Yee-grid FDTD `Simulation` you build from a cell, a resolution,
-geometry, sources and a boundary, then `run!`; PML/CPML absorbers; dispersive media; sources; and
-flux/DFT monitors.
-
-**What is the same**
-
-| Capability | Meep | MagnetoPhotonic.jl |
-|---|---|---|
-| Yee-grid FDTD, 1-D/2-D/3-D | ✅ | ✅ (non-uniform grid) |
-| PML / CPML absorbing boundaries | ✅ | ✅ (CFS-CPML, ψ-convolution) |
-| Dispersive materials | ✅ (Lorentz/Drude) | ✅ (Drude–Lorentz ADE) |
-| Sources, flux & DFT monitors | ✅ | ✅ |
-| Subpixel permittivity averaging | ✅ | ✅ |
-
-**What is different — the reason this package exists**
+[Meep](https://meep.readthedocs.io/) is a mature and general FDTD package and the better choice for general nanophotonics. MagnetoPhotonic.jl is
+intended for problems in which the magnetization has to *evolve*, and for those to which a mesh and a graphics card are better suited.
 
 | | Meep | MagnetoPhotonic.jl |
 |---|---|---|
-| Magnetization | **static** input (fixed bias / saturated gyrotropy) | **dynamical** field, evolved by 4TM + LLB |
-| Thermal model | none | 4-temperature (electron / lattice / TM-spin / RE-spin) |
-| All-optical switching | not modelable | **the headline use case** |
-| Read-out | manual | built-in pump–probe + polarimetric T/R/A, Faraday/Kerr |
-| Language / stack | C++ core, Python/Scheme front-end | pure **Julia** |
-| GPU | MPI/CPU clusters | **GPU-native** (KernelAbstractions + native CUDA fast path) |
+| Magnetization | **static** input (fixed bias / saturated gyrotropy) | **dynamical**, coupled to light and heat |
+| Discretization | Yee grid | Yee grid, curved mesh, or both in one run |
+| Hardware | clusters of processors with MPI | processors and NVIDIA cards, with MPI for both |
+| Inverse design | adjoint solver | adjoint solver, also through runs that change a magnet |
+| Language | C++ core, Python/Scheme front-end | pure **Julia** |
 
-**Advantages.** It models the *write* step, not just the *read* (the gyrotropic permittivity is
-recomputed every step from the *current* magnetization, which the pump can reverse); it is a
-single inspectable Julia stack; it is GPU-native on a laptop-class card; and it is reproducible
-and validated end-to-end against a CUDA production reference.
+Meep offers cylindrical coordinates, nonlinear media and a library of materials, and it has a large community and years of use on large clusters.
 
-**Where Meep is still ahead — honestly.** Meep is far more mature, with adjoint/inverse design,
-eigenmode decomposition, near-to-far transforms, cylindrical coordinates, large-scale MPI, and a
-big material library and community. MagnetoPhotonic.jl is a young (v0.3), focused, single-node
-solver specialized for **coupled magneto-optic switching**. Use Meep for general nanophotonics;
-use this when the magnetization must *evolve*.
+## Contributing
 
----
+Error reports, corrections and new physics are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to submit them.
 
-## Get started
+## Use of AI assistants
 
-The package targets **Julia ≥ 1.12**. It is **not yet in the General registry**, so install it
-straight from the GitHub repository:
-
-```julia
-using Pkg
-Pkg.add(url="https://github.com/physarief78/MagnetoPhotonic.jl")
-```
-
-or, equivalently, from the Pkg REPL (press `]`):
-
-```
-pkg> add https://github.com/physarief78/MagnetoPhotonic.jl
-```
-
-Then load it:
-
-```julia
-using MagnetoPhotonic
-```
-
-The CPU path needs nothing else. GPU, HDF5 I/O, and plotting are **optional extensions** — add the
-package you want and the corresponding extension loads automatically:
-
-```julia
-Pkg.add("CUDA")        # CUDA GPU backend
-Pkg.add("HDF5")        # HDF5 schema I/O
-Pkg.add("CairoMakie")  # figures / field video
-```
-
-A minimal run — a Gaussian pulse launched into a 1-D domain and absorbed by a CPML boundary:
-
-```julia
-using MagnetoPhotonic
-p = FDTDParams()
-pulse = GaussianPulse(; amplitude=1.0, tau=4e-15, t0=16e-15, omega=2pi*p.c0/800e-9)
-
-sim = Simulation(; cell=(4e-6,), dx=10e-9, dimension=1,
-                 sources=[PointSource(pulse, :Ez, 2e-6)], boundary=PML(20))
-mon = PointMonitor(:Ez, 3e-6)
-run!(sim; until=120e-15, monitors=[mon])      # peak |Ez| @ probe ≈ 1.942
-```
-
-> **Working on the package itself?** Clone it and use its own project to run the test suite:
-> ```
-> git clone https://github.com/physarief78/MagnetoPhotonic.jl
-> julia --project=MagnetoPhotonic.jl -e 'using Pkg; Pkg.instantiate(); Pkg.test()'
-> ```
-
-### What you can compute (at a glance)
-
-| Area | Capability |
-|---|---|
-| **Dimensions** | 1-D, 2-D (`:TM` / `:TE`), 3-D on a non-uniform Yee grid |
-| **Boundaries** | `PML` / CFS-CPML (ψ-convolution), `PEC`, `Periodic` |
-| **Materials** | by refractive index, or Drude–Lorentz **ADE** dispersion (all dimensions) |
-| **Sources** | Gaussian-pulse / continuous; point, plane-wave, guided **mode** |
-| **Monitors** | point probe, field-slice, signed **Poynting flux**, **DFT**, polarimetric **pump–probe** (T/R/A, Faraday/Kerr) |
-| **Magneto-optics** | tunable two-sublattice GdFeCo: 4-temperature bath + **LLB** + dynamical gyrotropy → **all-optical switching** |
-| **Geometry** | boxes, polygons, (tapered) waveguides, cylinders, letters; `Scene` builder; OBJ/SVG export; a device library |
-| **Backends** | CPU and CUDA via KernelAbstractions, with a native `@cuda` Maxwell fast path |
-| **I/O & viz** | HDF5 schema I/O, field video, device views (optional extensions) |
-
-> For everything beyond the snippet above — the physics, step-by-step tutorials, the full
-> capability matrix, and the API — read the **[documentation](https://physarief78.github.io/MagnetoPhotonic.jl)**.
-
----
-
-## The marquee: all-optical magnetization switching
-
-An ultrafast laser pulse deposits heat in a GdFeCo film, and the coupled **4-temperature + LLB**
-dynamics deterministically reverse both magnetic sublattices. Because the FeCo (TM) and Gd (RE)
-spin baths demagnetize on different timescales (≈100 fs vs ≈430 fs), **FeCo reverses first
-(~0.9 ps) and Gd follows (~1.5 ps)**, opening a transient-ferromagnetic window.
-
-![All-optical switching — asymmetric FeCo-first / Gd-delayed reversal + 4TM reservoirs](docs/src/assets/switching.svg)
-
-```text
-mean m_TM_x (FeCo) :  1.000  ->  -0.990     # FeCo reversed
-mean m_RE_x (Gd)   : -0.998  ->   0.968     # Gd reversed
-switched fraction  = 1.0                    # complete, deterministic switch
-```
-
-The full pump → relax → probe pipeline (Yee + CPML + ADE + magneto-optic gyration + 4TM + LLB)
-reproduces the production CUDA reference to ~0.1 % (switch fraction 0.7823 vs 0.7831, Faraday
-contrast 1.684° vs 1.690° with `mo_scheme = :v020`, the reference's magneto-optic update, which
-v0.3.0 corrects by default). See the **[Magneto-Optic Switching tutorial](https://physarief78.github.io/MagnetoPhotonic.jl)**
-for how to drive it.
-
----
-
-## Documentation
-
-The full site (built with [Documenter.jl](https://documenter.juliadocs.org/)) is published at
-**<https://physarief78.github.io/MagnetoPhotonic.jl>** and organized as:
-
-| Section | Contents |
-|---|---|
-| **Introduction** | motivation, thesis origin, where it sits next to Meep |
-| **Fundamentals** | the physics & numerics: Yee FDTD, CPML, ADE dispersion, 4TM, LLB, gyrotropy, units & precision |
-| **Getting Started** | install, the `Simulation` anatomy, your first run |
-| **Tutorials** | worked EM-FDTD (1-D/2-D/3-D) and magneto-optic switching examples |
-| **Capabilities** | the full capability matrix, backends/GPU, performance, validation |
-| **API Reference** | the complete public surface |
-
-Build it locally:
-
-```julia
-julia --project=docs -e 'using Pkg; Pkg.develop(path="."); Pkg.instantiate()'
-julia --project=docs docs/make.jl          # output in docs/build/index.html
-```
-
-Pull requests build the documentation without deployment credentials. Trusted
-pushes to `main` or a tag build and deploy the site to GitHub Pages with a
-job-scoped token.
-
----
-
-## Package layout
-
-```
-src/
-  core/        constants, config structs, materials, backend, precision
-  geometry/    Vec2, shapes, rasterizers (1D/2D/3D), Scene, device + reference geometry
-  grid/        Axis1D, Grid1D/2D/3D, uniform/graded/propagation axes, CFL
-  fdtd/        Fields, Maxwell (1D/2D/3D Yee), CPML, Boundary, Source, ModeSolver,
-               Dispersion, MagnetoOptic, Kernels (KernelAbstractions), Solver
-  physics/     Models (GdFeCo), Thermal (4TM), Magnetization (LLB), Coupling, Polarimetry
-  sim/         Simulation, Run, Monitors, ProbeReadout, Experiment   # the Meep-like layer
-  viz/         device views, field video, diagnostics
-  io/          HDF5 schema I/O
-  drivers/     run_pump_probe_sim, convergence_study, presets
-ext/           CUDA / HDF5 / CairoMakie extensions (optional weak deps)
-examples/      runnable 1D/2D/3D + device + pump-probe + perf-test scripts
-docs/          Documenter site
-test/          CPU test suite
-```
-
-## Status and roadmap
-
-- **GPU is implemented and validated.** All kernels run on CPU or CUDA via KernelAbstractions;
-  the two Maxwell kernels have a native `@cuda` fast path. The full pump → relax → probe pipeline
-  reproduces the production CUDA reference to ~0.1 %.
-- **AMD / other GPUs**: the kernels are backend-agnostic; adding an `AMDGPUBackend` is a small
-  extension (a backend struct + a ~40-line AMDGPU extension mirroring the CUDA one).
-- **CPU is the test-suite baseline.** CUDA / HDF5 / CairoMakie are optional weak-dependency
-  extensions (device arrays, HDF5 I/O, plotting/video).
-- **Planned**: a DGTD solver under the same umbrella; per-section mixed precision; broader
-  device/material libraries.
-
-## Reproducing the paper data
-
-### Revised manuscript (v0.3.0)
-
-The revised manuscript (J. Phys. D resubmission, December 2026) uses v0.3.0 and the scripts
-below. The campaign sets its own physics in the script: the Khorsand et al. (2012) optics,
-`absorption_model = :dissipation`, the sub-cell film raster (an 8 nm film) and
-`tau_sub = 50 ps`. The package defaults stay at their v0.2.0 values, apart from the corrected
-magneto-optic update. The pump and probe tiers need the CUDA and HDF5 weak dependencies and a
-CUDA-capable GPU.
-
-```powershell
-git checkout v0.3.0
-julia --project=. -e "using Pkg; Pkg.instantiate()"
-julia -t 12 --project=. examples/revision_campaign.jl queue
-julia --project=. examples/revision_analysis.jl
-```
-
-`REV_DEBUG=1` runs every tier with short durations into `revision_2026_12/debug`, as a plumbing
-test. Products that already exist are not recomputed. The other scripts read the recorded pumps
-or run on their own:
-
-| Script | Output under `PAPER_DATA_DIR` | Purpose |
-|---|---|---|
-| `revision_campaign.jl` | `revision_2026_12/` | Ez and Ey pumps, offline replays, probe shots |
-| `revision_analysis.jl` | `revision_2026_12/revision_summary.md`, `revision_numbers.csv` | campaign summary and the numbers the manuscript quotes from it |
-| `single_cell_studies.jl` | `single_cell/` | thresholds, cooling, latch and noise studies of the switching model |
-| `slab_benchmark.jl` | `slab_benchmark/` | 8 nm slab against the transfer-matrix solution |
-| `probe_refinement.jl` | `revision_2026_12/probe_refinement.csv` | grid refinement of the 532 nm readout |
-| `replay_traces.jl` | `revision_2026_12/traces_ez_op.csv` | time traces at the operating point |
-| `replay_window.jl` | `revision_2026_12/replay_<c>_window.csv`, `.h5` | switching window below the pump scan |
-| `zero_start_extra.jl` | `revision_2026_12/replay_ez_zero_extra.h5` | sixteen further zero starts |
-| `written_seeds.jl` | `revision_2026_12/replay_ez_written_seeds.h5` | thermal-noise spread of the written maps |
-
-The revised figures are rendered from these products by the scripts in
-`../ManuscriptWriting/revision/figures/scripts`.
-
-### First version (v0.2.0)
-
-The validation campaign used for the first version of the manuscript (arXiv v1) is
-implemented in [`examples/replicate_validation.jl`](examples/replicate_validation.jl). Run one
-phase per Julia invocation from the repository root. Production phases require
-the CUDA and HDF5 weak dependencies and a CUDA-capable GPU; P5 is a multi-hour,
-full-resolution pump-relax-probe calculation.
-
-```powershell
-git checkout v0.2.0
-julia --project=. -e "using Pkg; Pkg.instantiate()"
-julia --project=. examples/replicate_validation.jl P1
-```
-
-The available phases are:
-
-| Phase | Purpose |
-|---|---|
-| P1 | Forced-channel deterministic regression |
-| P2 / P2off | Fixed-temperature Langevin noise calibration, on/off |
-| P3up / P3down | Calibrated toggle from +M / -M |
-| P3rawup / P3rawdown | Pure-physical toggle baselines |
-| P4 | M=0 stochastic ensemble over a requested seed count |
-| P5 | M=0 seed-1001 pump-relax plus three-shot gold-standard probe |
-| P6 | Full-3D fluence anchors at requested pump-amplitude scales |
-
-Examples:
-
-```powershell
-julia --project=. examples/replicate_validation.jl P4 16
-julia --project=. examples/replicate_validation.jl P5
-julia --project=. examples/replicate_validation.jl P6 1.00 1.15 1.40 1.55
-```
-
-After P5 completes, validate its schema, reflected-Kerr scalars, streamed frame
-metadata, and frame-691 cross-polarized field maps before manuscript extraction:
-
-```powershell
-julia --project=. examples/verify_p5_output.jl
-```
-
-The verifier uses `ENGINE_GOLDSTD_H5` to override its engine-reference path.
-It reports the strict pointwise `max|difference| / peak(engine)` metric against
-a 1% target and applies a 2.5% hard guard, which covers the 1.5--2.0% spread
-measured between the pre-release package and engine files. Both thresholds can
-be overridden with `PROBE_FIELD_TARGET_RTOL` and `PROBE_FIELD_HARD_RTOL`.
-
-Output paths can be controlled without editing source files:
-
-- `PAPER_DATA_DIR`: default destination for all phase outputs. It defaults to
-  `Lab/PaperData` relative to this repository.
-- `MAG_SOURCE_H5`: optional P5 override for the frozen-magnetization source
-  consumed by the switched probe shot.
-- `GOLDSTD_OUT_H5`: optional P5 override for the three-shot probe HDF5 output;
-  it must resolve below `PAPER_DATA_DIR` / `PACKAGE_VALIDATION_DIR`.
-- `CONSIST_OUT_H5`: optional lower-level MO-consistency output; it is subject to
-  the same output-root restriction.
-- `ENGINE_GOLDSTD_H5`: engine reference used only by
-  `examples/verify_p5_output.jl`.
-- `PACKAGE_VALIDATION_DIR`: compatibility alias used by the lower-level
-  production harness; `PAPER_DATA_DIR` sets it automatically when absent.
-
-The manuscript-side extraction and rendering pipeline is in
-`../ManuscriptWriting/figures/scripts`. Its pinned Julia environment converts
-the large phase outputs into a compact `figdata.h5`, then renders the individual
-PDF/PNG panels and combined figures. The large raw HDF5 files are regenerable
-products and are not required in the source repository.
-
-For privacy, HDF5 provenance fields and example logs record file basenames, not
-host-specific absolute paths. `load_state` uses Julia's native serialization
-format and must only be used with trusted files; use the HDF5 APIs for durable
-or externally exchanged artifacts.
+Version 1 was developed with extensive use of AI assistants, which wrote large parts of the code, the tests and the documentation according to the
+specifications of the author. Claude Opus 5.5 and 5.6 managed and implemented the code, Gemini Neon 4 was used for literature research and for the first
+implementation of the physics, and GPT Astra 6.3 assessed the implemented code. The author is responsible for the physics, the mathematics, the
+verification and the review. [AI_POLICY.md](AI_POLICY.md) contains the full statement and the rules for contributions.
 
 ## Citing
 
-Cite the software record of the release you used. The concept DOI
-[10.5281/zenodo.21866442](https://doi.org/10.5281/zenodo.21866442) covers all versions and
-resolves to the latest; the Zenodo record lists the DOI of each version. The revised manuscript
-uses v0.3.0, version DOI [10.5281/zenodo.24913992](https://doi.org/10.5281/zenodo.24913992).
+Please cite the software record of the release that was used. The concept DOI [10.5281/zenodo.21866442](https://doi.org/10.5281/zenodo.21866442)
+covers all versions and resolves to the latest one, and the Zenodo record lists the DOI of each version.
 
 ```bibtex
 @software{Mulyana2026MagnetoPhotonicSoftware,
   author  = {Muhammad Arief Mulyana},
   title   = {MagnetoPhotonic.jl},
-  version = {0.3.0},
-  year    = {2026},
-  doi     = {10.5281/zenodo.24913992},
-  url     = {https://doi.org/10.5281/zenodo.24913992}
+  doi     = {10.5281/zenodo.21866442},
+  url     = {https://doi.org/10.5281/zenodo.21866442}
 }
 ```
-
-Results of the first version of the paper were produced with v0.2.0, version DOI
-[10.5281/zenodo.21866443](https://doi.org/10.5281/zenodo.21866443).
 
 Please also cite the related [research paper](https://arxiv.org/abs/2608.22969):
 
@@ -390,6 +185,9 @@ Please also cite the related [research paper](https://arxiv.org/abs/2608.22969):
   url           = {https://arxiv.org/abs/2608.22969}
 }
 ```
+
+The paper is based on version 0.3.0, with the version DOI [10.5281/zenodo.24913992](https://doi.org/10.5281/zenodo.24913992). The results of its first
+version were produced with v0.2.0, with the version DOI [10.5281/zenodo.21866443](https://doi.org/10.5281/zenodo.21866443).
 
 ## License
 

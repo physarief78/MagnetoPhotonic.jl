@@ -1,0 +1,98 @@
+name: macOS
+
+# Both packages on a Mac with an Apple processor. GitHub has few of these computers, so that a job can wait for hours or be
+# cancelled before it starts. The tests therefore run on `main` and on request, and no pull request waits for them.
+on:
+  push:
+    branches: [main]
+    paths: [src/**, ext/**, test/**, python/**, Project.toml, .github/workflows/macOS.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RUNS: python/tests/test_runs_yee.py python/tests/test_runs_dg.py python/tests/test_magnets.py python/tests/test_checkpoints.py python/tests/test_meshes.py
+  DESIGN: python/tests/test_design.py python/tests/test_design_models.py
+  NOTEBOOKS: python/tests/test_notebooks.py
+
+jobs:
+  julia:
+    name: Julia - ${{ matrix.part }}
+    runs-on: macos-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [yee, dg, films, ports, waves, magnets, steps, refinement, design, shapes, switching, spins, hybrid, checkpoint, roofline, ranks, ranks_dg, quality, gmsh, mpi]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v2
+        with:
+          cache-name: macos
+          include-matrix: false
+      - uses: julia-actions/julia-buildpkg@v1
+      - uses: julia-actions/julia-runtest@v1
+        if: matrix.part != 'gmsh' && matrix.part != 'mpi'
+        with:
+          test_args: ${{ matrix.part }}
+          coverage: false
+      - name: Test optional Gmsh meshing
+        if: matrix.part == 'gmsh'
+        run: |
+          julia --project=test/gmsh -e 'using Pkg; Pkg.instantiate()'
+          julia --project=test/gmsh test/gmsh/runtests.jl
+      - name: Test runs on several processes
+        if: matrix.part == 'mpi'
+        run: |
+          julia --project=test/mpi -e 'using Pkg; Pkg.instantiate()'
+          julia --project=test/mpi test/mpi/runtests.jl
+
+  python:
+    name: Python - ${{ matrix.part }}
+    runs-on: macos-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [interface, runs, design, notebooks]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v2
+        with:
+          cache-name: macos-python
+          include-matrix: false
+      - name: Install the package
+        run: |
+          python -m pip install -e "python[test,examples]"
+          python -m magnetophotonic --add gmsh hdf5
+      - name: Test
+        run: |
+          case "${{ matrix.part }}" in
+            runs)      files="$RUNS" ;;
+            design)    files="$DESIGN" ;;
+            notebooks) files="$NOTEBOOKS" ;;
+            interface) files="python/tests $(printf -- '--ignore=%s ' $RUNS $DESIGN $NOTEBOOKS)" ;;
+          esac
+          python -m pytest -ra --durations=10 $files

@@ -1,5 +1,78 @@
 # Changelog
 
+## v1.0.0 - 2027-01-03
+
+Version 1 is a new code with a new interface, and scripts and restart files of v0.3.0 are not compatible with it. The research paper is based on
+v0.3.0, which remains available at its tag. The correspondence of the names is given on the documentation page "Coming from v0.3.0".
+
+### New
+
+- **One model, three solvers.** `MaxwellModel` lists terms, sources, boundaries and monitors in SI units. `discretize` places the model on a Yee grid
+  in 1D, 2D or 3D (`YeeFDTD`), on triangles or tetrahedra (`NodalDGTD`), or on a grid with a mesh in one box (`HybridFDTD_DGTD`), and `solve!` runs it
+  on the processor or on an NVIDIA card.
+- **Yee grids** can be uniform or graded, with smoothed interfaces (`AnisotropicSubpixel`) and with curved metals built from whole cells
+  (`whole_cell_metals`).
+- **Meshes** support curved elements, automatic generation with Gmsh (`GmshMesher`), local time steps (`ADER_LTS`) and refinement that follows the
+  light (`RefinementPolicy`).
+- **Thin films** are represented as sheets (`SheetFilmGSTC`) or as flat elements (`VolumetricFilm`).
+- **Media** include Drude, Lorentz and critical-point poles, as well as magnetized media with any direction of the magnetization (`VoigtGyrotropy`).
+- **Magnets that change under light:** `FourTemperatureLLB` describes the heat and the switching of a ferrimagnet, `DynamicLLG` a ferromagnet with
+  Zeeman, anisotropy, exchange and user-defined energies, and `InverseFaradayTorque` the torque of circularly polarized light. `MagneticState` and
+  `SpinState` continue the evolution without light.
+- **Sources** comprise plane waves along an axis or in any direction, Gaussian beams, dipoles and guided modes. Scattered and total fields are
+  separated at a plane, a box or a sphere.
+- **Boundaries** comprise absorbing layers (`CPML`, `SphericalPML`) and periodic and Bloch-periodic cells.
+- **Monitors** record flux spectra, far fields and diffraction orders, scattering parameters, field traces and spectra, the history of a magnet, and
+  an energy ledger.
+- **Inverse design:** `design_gradient` returns the derivatives of a result with respect to a material pattern, to shapes on a mesh, or to the
+  parameters of the pulse and the magnet.
+- **Restart files** are written with HDF5, and a continued run on the same backend is exact.
+- **Runs on several processes** use MPI, for Yee grids and meshes. The results have been tested with 2 and 4 processes, whereas the speed on several
+  cards has not been measured.
+- **Performance reports:** `step_work` estimates the work of a step, and `roofline_report` measures its speed.
+- **A Python package**, `magnetophotonic`, describes and runs the same models from Python and returns NumPy arrays, on the
+  processor and on NVIDIA cards. Initial fields, magnetizations and the objectives of inverse design can be functions in Python. The site contains a
+  guide and a reference, three notebooks introduce the package, and its tests run on Linux, Windows and macOS.
+- **A public protocol** allows users to define terms, monitors and magnetic energies. `test/public_api.jl` contains the list of public names, which
+  remain valid throughout version 1.
+- The package now has a documentation site, 23 examples that share one environment, and scripts that determine the accuracy of each solver
+  (`validation`).
+- `CONTRIBUTING.md` describes how errors are reported and changes are submitted, and the documentation page "Notation and conventions" lists the
+  symbols, units and positions of the fields that the code uses.
+
+### Changed since v0.3.0
+
+- Fields vary as e^(−iωt), all spectra use e^(+iωt), and loss corresponds to Im ε > 0. v0.3.0 used both signs.
+- Float64 is the default precision on every backend. v0.3.0 computed in Float32 on a card, which corresponds to the fields of `MixedPrecision`.
+- μ₀ has the CODATA 2022 value. v0.3.0 used 4π × 10⁻⁷ H/m, which differs by 5.5e-10.
+- The `reflection` of an absorbing layer has the same meaning in every medium.
+- ForwardDiff and StaticArrays are new required packages. CUDA, Gmsh, HDF5, MPI and Unitful are optional.
+
+### Corrections to v0.3.0 (results change)
+
+- The anisotropy energy released by the spins now heats them. In v0.3.0 it was subtracted from their heat, in violation of energy conservation. In
+  four test pulses, the correction changed the electron temperature by at most 0.04 K and the magnetization by at most 1.3e-4.
+- The noise of the `FourTemperatureLLB` now leads to thermal equilibrium. In v0.3.0, the fluctuations across the easy axis were about 1.2 times too
+  strong at 300 K.
+- Close to full order, the `FourTemperatureLLB` stops only the growth of |m|. v0.3.0 also stopped the rotation of m, so a cold magnet remained static:
+  a field of 10 T applied for 100 fs rotated it by 1e-4 rad instead of 0.176 rad. Without noise and without a field across m, the state after a pulse
+  changes by less than 2e-6, and by 5e-4 at the threshold of switching.
+- With noise, the threshold of single cells is less sharp. For cells of 4 × 20 × 20 nm³, the switched fraction rises from 10 to 90 % between 217 and
+  228 MJ/m³ absorbed, compared with 216 to 218 MJ/m³ under the rules of v0.3.0.
+- The table of the equilibrium magnetization no longer contains zeros at 12 temperatures between 8 and 30 K.
+
+### Removed
+
+- The switching models `:forced` and `:physical`, the predefined devices and media, plotting and video output, and the scripts of the paper have been
+  removed. All of them remain available in v0.3.0.
+
+### For users of the branch `v1-dev` before the release
+
+- In 2D, `NodalDGTD` could become unstable at degree 1, and at degree 2 on flat triangles, because the default time step was up to 1.3 times the
+  stable one. Runs at these degrees now require 1.43 and 1.25 times as many steps, respectively. Runs of degree 3 and higher, and all runs in 3D, are
+  unchanged.
+- The examples have their own environment: `julia --project=examples`.
+
 ## v0.3.0 - 2026-12-07
 
 - Fixed (changes results): the magneto-optic probe update. In v0.2.0 the diagonal pole state

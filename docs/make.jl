@@ -1,44 +1,59 @@
-using Documenter
+# The documentation site. Every `@example` block runs during the build, and a broken link, a failing example or a public name
+# without an entry in the reference stops it.
+#     julia --project=docs docs/make.jl
+using Documenter, MagnetoPhotonic
 
-# Pull requests build the site without deployment credentials. Trusted push
-# jobs set DOCS_DEPLOY=true and use the job-scoped GITHUB_TOKEN to update the
-# gh-pages branch. GH_USER/GH_REPO must match the actual repository.
-const GH_USER = "physarief78"        # GitHub username (repo owner)
-const GH_REPO = "MagnetoPhotonic.jl" # repository name
+const REPO = Remotes.GitHub("physarief78", "MagnetoPhotonic.jl")
 
-makedocs(
+makedocs(;
     sitename = "MagnetoPhotonic.jl",
     authors = "Muhammad Arief Mulyana",
+    modules = [MagnetoPhotonic],
+    checkdocs = :public,
     build = get(ENV, "DOCS_BUILD_DIR", "build"),
-    repo = Remotes.GitHub(GH_USER, GH_REPO),
-    format = Documenter.HTML(
+    repo = REPO,
+    format = Documenter.HTML(;
         prettyurls = get(ENV, "CI", "false") == "true",
-        canonical = "https://$(GH_USER).github.io/$(GH_REPO)",  # VERIFY
+        canonical = "https://physarief78.github.io/MagnetoPhotonic.jl",
         edit_link = "main",
-        assets = String[],
+        size_threshold = 600_000,                 # the reference pages are long
+        size_threshold_warn = 400_000,
     ),
     pages = [
         "Home" => "index.md",
-        "Introduction" => "introduction.md",
-        "Fundamentals" => "fundamentals.md",
-        "Getting Started" => "getting_started.md",
-        "Tutorials" => [
-            "EM-FDTD" => "em_fdtd.md",
-            "Magneto-Optic Switching" => "magneto_optics.md",
+        "Getting started" => "getting_started.md",
+        "Choosing a solver" => "choosing_a_solver.md",
+        "Python" => ["Python guide" => "python.md", "Python reference" => "python_reference.md"],
+        "Guide" => [
+            "Scenes and media" => "guide/scenes_and_media.md",
+            "Sources, boundaries and monitors" => "guide/sources_and_monitors.md",
+            "Magnetophotonics" => "guide/magnetophotonics.md",
+            "Inverse design" => "guide/inverse_design.md",
+            "Advanced solvers" => "guide/advanced_solvers.md",
+            "Performance" => "guide/performance.md",
+            "Restart files and several processes" => "guide/distributed.md",
         ],
-        "Capabilities" => "capabilities.md",
-        "API Reference" => "api.md",
+        "Mathematical formulation" => "theory.md",
+        "Notation and conventions" => "notation.md",
+        "Verification" => "verification.md",
+        "Numerical limits" => "limits.md",
+        "Examples" => "examples.md",
+        "Developer guide" => "developer.md",
+        "Making a release" => "releasing.md",
+        "Coming from v0.3.0" => "migration.md",
+        "Reference" => [
+            "Models, scenes and media" => "api/models.md",
+            "Terms" => "api/terms.md",
+            "Sources, boundaries and ports" => "api/sources.md",
+            "Monitors" => "api/monitors.md",
+            "Solvers and runs" => "api/solvers.md",
+            "Design, restart and performance" => "api/tools.md",
+            "Extension protocol" => "api/protocol.md",
+            "Internals" => "api/internals.md",
+        ],
     ],
-    # Keep the build resilient: missing-docstring / cross-ref issues warn instead of
-    # erroring, so a local `docs/make.jl` run always produces a site.
-    warnonly = true,
 )
 
-# Deployment is opt-in so local and pull-request builds never attempt a push.
 if get(ENV, "DOCS_DEPLOY", "false") == "true"
-    deploydocs(
-        repo = "github.com/$(GH_USER)/$(GH_REPO).git",  # VERIFY
-        devbranch = "main",
-        push_preview = false,
-    )
+    deploydocs(; repo = "github.com/physarief78/MagnetoPhotonic.jl.git", devbranch = "main", push_preview = false)
 end

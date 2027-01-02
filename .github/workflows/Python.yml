@@ -1,0 +1,106 @@
+name: Python
+
+on:
+  push:
+    branches: [main, v1-dev]
+    tags: ['*']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RUNS: python/tests/test_runs_yee.py python/tests/test_runs_dg.py python/tests/test_magnets.py python/tests/test_checkpoints.py python/tests/test_meshes.py
+  DESIGN: python/tests/test_design.py python/tests/test_design_models.py
+  NOTEBOOKS: python/tests/test_notebooks.py
+
+jobs:
+  test:
+    name: ${{ matrix.setup.os }} - Python ${{ matrix.setup.python }} - ${{ matrix.part }}
+    runs-on: ${{ matrix.setup.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        setup:                      # the lowest supported versions, and the latest ones
+          - {os: ubuntu-latest, python: '3.10', julia: '1.12'}
+          - {os: ubuntu-latest, python: '3.14', julia: '1'}
+          - {os: windows-latest, python: '3.12', julia: '1'}
+        part: [interface, runs, design, notebooks]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.setup.python }}
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: ${{ matrix.setup.julia }}
+      - uses: julia-actions/cache@v2
+        with:
+          cache-name: python-${{ matrix.setup.python }}   # the parts share one
+          include-matrix: false
+      - name: Install the package
+        run: |
+          python -m pip install -e "python[test,examples]"
+          python -m magnetophotonic --add gmsh hdf5
+      - name: Test
+        run: |
+          case "${{ matrix.part }}" in
+            runs)      files="$RUNS" ;;
+            design)    files="$DESIGN" ;;
+            notebooks) files="$NOTEBOOKS" ;;
+            interface) files="python/tests $(printf -- '--ignore=%s ' $RUNS $DESIGN $NOTEBOOKS)" ;;   # all others
+          esac
+          python -m pytest -ra --durations=10 $files
+
+  install:                          # a regular wheel, without Julia preinstalled
+    name: Installation - ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install the wheel
+        run: python -m pip install ./python
+      - name: Select the Julia source for this wheel
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from magnetophotonic import _environment as env
+
+          assert env.checkout() is None, "expected a non-editable installation"
+          if os.environ["GITHUB_REF_TYPE"] == "tag":
+              # Exercise the published installation path without overrides.
+              assert env.SOURCE[1] == os.environ["GITHUB_REF_NAME"], "wheel must use its own Julia tag"
+          else:
+              # A release tag does not exist yet. Test this exact checkout, including pull requests.
+              env.SOURCE = (str(Path.cwd()), "")
+              program, project = env.locate()
+              with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
+                  print(f"PYTHON_JULIACALL_EXE={program}", file=output)
+                  print(f"PYTHON_JULIACALL_PROJECT={project}", file=output)
+          PY
+      - name: Check installation
+        run: python -m magnetophotonic
+      - name: Run the first example
+        run: python python/examples/gold_film.py
