@@ -10,7 +10,7 @@ runs and does not increase with the number of parameters.
 | numbers of the pulse and of the magnet, if light changes the magnet | both | depends on the record of the run |
 
 The package supplies the derivatives, while the search itself is left to the user. It may consist of a few lines of gradient ascent or rely on an
-optimizer such as Optim.jl or NLopt.jl.
+optimizer such as Optim.jl or NLopt.jl. In [Python](@ref), the objective can be written with NumPy.
 
 ## A pattern
 

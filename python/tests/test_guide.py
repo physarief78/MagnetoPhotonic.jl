@@ -28,7 +28,7 @@ def test_all_code_of_the_guide(tmp_path, monkeypatch, capsys, gmsh, hdf5):
     monkeypatch.chdir(tmp_path)
     text = (ROOT / "docs/src/python.md").read_text(encoding="utf-8")
     blocks = re.findall(r"```python\n(.*?)```", text, re.S)
-    assert len(blocks) == 7
+    assert len(blocks) == 10
     names = {}
     for block in blocks:
         if 'backend="cuda"' in block:
@@ -42,6 +42,7 @@ def test_all_code_of_the_guide(tmp_path, monkeypatch, capsys, gmsh, hdf5):
             names |= {"points": names["mesh"].points, "triangles": names["mesh"].elements}
     assert names["dark"].m_TM[0] > 0 > names["dark"].m_TM[-1]       # the film of the guide switches
     assert names["r"].magnet.t[-1] > 79e-15 and (tmp_path / "disk.msh").exists()
+    assert names["heated"].Te.max() > 1000 and names["design"].gradient.radius != 0
     capsys.readouterr()
 
 

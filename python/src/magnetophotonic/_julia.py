@@ -56,7 +56,7 @@ def _start():
         raise ImportError("juliacall already runs with a Julia environment that does not contain MagnetoPhotonic.jl. "
                           "Create an object of magnetophotonic before other packages start Julia.")
     session = Main.include(str(Path(__file__).with_name("_bridge.jl")))
-    session.use_record(Record._build)
+    session.use_classes(Record._build, _Unavailable)
     return session
 
 
@@ -150,6 +150,35 @@ class Table:
         self.items = list(items.items())
 
 
+class Function:
+    """A Python function for Julia, and what it returns: "vector", "number", "name", "models" or "objective"."""
+
+    def __init__(self, call, returns):
+        self.call = call
+        self.name = getattr(call, "__name__", type(call).__name__)
+        self.returns = returns
+
+
+def from_julia(value):
+    """Whether a value belongs to `juliacall`, such as a function written in Julia."""
+    juliacall = sys.modules.get("juliacall")
+    return juliacall is not None and isinstance(value, juliacall.AnyValue)
+
+
+def function(value, returns, name):
+    """A function as an argument. One that is written in Julia stays as it is."""
+    if value is None or from_julia(value):
+        return value
+    if not callable(value):
+        raise TypeError(f"{name} has to be a function, got {value!r}")
+    return Function(value, returns)
+
+
+def vector(value, name):
+    """Three numbers, a function of the position that returns them, or the state of a magnet."""
+    return function(value, "vector", name) if callable(value) else point(value, name)
+
+
 def point(value, name="point"):
     """A position: a number stays one, and a sequence becomes a tuple."""
     if value is None or isinstance(value, str) or np.ndim(value) == 0:
@@ -208,7 +237,7 @@ def encode(value):
         return _encoded_table(value)
     if isinstance(value, np.generic):
         return value.item()
-    if value is None or isinstance(value, (bool, int, float, complex, str, Text)):
+    if value is None or isinstance(value, (bool, int, float, complex, str, Text, Function)) or from_julia(value):
         return value
     if isinstance(value, Rows):
         return Rows(_native(value.array))
@@ -221,7 +250,7 @@ def encode(value):
     if isinstance(value, Mapping):
         return {str(k): encode(v) for k, v in value.items()}
     if callable(value):
-        raise TypeError("Python functions are not accepted here yet")
+        raise TypeError(f"a function or class is not accepted here, got {value!r}")
     raise TypeError(f"cannot pass an object of the type {type(value).__name__} to MagnetoPhotonic.jl")
 
 
@@ -341,6 +370,8 @@ class JuliaObject(Held):
 def _brief(value):
     if isinstance(value, Text):
         return repr(value.value)
+    if isinstance(value, Function):
+        return f"<function {value.name}>"
     if isinstance(value, Rows):
         value = value.array
     if isinstance(value, np.ndarray) and value.size > 6:
@@ -383,3 +414,16 @@ class Record(Mapping):
 
     def __repr__(self):
         return f"Record({', '.join(f'{k}={_brief(v)}' for k, v in self._values.items())})"
+
+
+class _Unavailable:
+    """In the place of a result that cannot be used. Any access raises an error."""
+
+    def __init__(self, message):
+        object.__setattr__(self, "_message", message)
+
+    def __getattr__(self, name):
+        raise ValueError(self._message)
+
+    def __getitem__(self, name):
+        raise ValueError(self._message)

@@ -1,6 +1,6 @@
 """Magnets that change under light: the terms that describe them, their energies, and their states."""
 
-from ._julia import JuliaObject, compute, evaluate, point, several, several_or_none
+from ._julia import JuliaObject, compute, evaluate, function, point, several, several_or_none, vector
 from .checkpoints import Saved
 
 __all__ = ["DynamicLLG", "Exchange", "Ferrimagnet", "FourTemperatureLLB", "InverseFaradayTorque", "MagneticState",
@@ -83,8 +83,9 @@ class FourTemperatureLLB(JuliaObject):
         Steps of the light between two updates of the magnet (default 8).
     step : float, optional
         Largest step of the magnet (s, default 1e-16).
-    initial : {"up", "down", "demagnetized"} or MagneticState, optional
-        With "up", the default, the TM sublattice points along the easy axis.
+    initial : {"up", "down", "demagnetized"}, function or MagneticState, optional
+        With "up", the default, the TM sublattice points along the easy axis. A function of the position (m, one
+        argument for each axis of the scene) returns one of the three names for each cell.
     noise : bool, optional
         Whether the heat bath of the spins also acts at random (default False).
     seed : int, optional
@@ -96,7 +97,8 @@ class FourTemperatureLLB(JuliaObject):
     def __init__(self, medium, *, easy_axis, magnet=None, cell=None, every=None, step=None, initial=None, noise=None,
                  seed=None, smooth=None):
         self._create(medium, easy_axis=easy_axis, magnet=magnet, cell=point(cell, "cell"), every=every, step=step,
-                     initial=initial, noise=noise, seed=seed, smooth=smooth)
+                     initial=function(initial, "name", "initial") if callable(initial) else initial, noise=noise,
+                     seed=seed, smooth=smooth)
 
 
 class DynamicLLG(JuliaObject):
@@ -115,8 +117,9 @@ class DynamicLLG(JuliaObject):
         Size of the boxes that divide the magnet (m).
     energies : sequence of energies, optional
         Any of `Zeeman`, `UniaxialAnisotropy` and `Exchange`.
-    initial : three floats or SpinState, optional
-        Direction of the magnetization at the start (default (0, 0, 1)).
+    initial : three floats, function or SpinState, optional
+        Direction of the magnetization at the start (default (0, 0, 1)), which may be given by a function of the
+        position (m, one argument for each axis of the scene).
     demagnetization : three floats, optional
         Demagnetizing factors, which add the stray field of the initial magnetization (default (0, 0, 0)).
     temperature : float, optional
@@ -130,7 +133,7 @@ class DynamicLLG(JuliaObject):
     def __init__(self, medium, *, saturation, damping, cell, energies=None, initial=None, demagnetization=None,
                  temperature=None, gyromagnetic_ratio=None, seed=None):
         self._create(medium, saturation=saturation, damping=damping, cell=point(cell, "cell"),
-                     energies=several_or_none(energies), initial=point(initial, "initial"),
+                     energies=several_or_none(energies), initial=vector(initial, "initial"),
                      demagnetization=point(demagnetization, "demagnetization"), temperature=temperature,
                      gyromagnetic_ratio=gyromagnetic_ratio, seed=seed)
 
@@ -214,8 +217,8 @@ class MagneticState(_State):
     def __init__(self, magnet=None, *, cells=None, volume=None, initial=None, seed=None):
         self._create(*(() if magnet is None else (magnet,)), cells=cells, volume=volume, initial=initial, seed=seed)
 
-    def evolve(self, duration, *, step=None, noise=None, smooth=None, every=None, backend="cpu"):
-        """Advance the cells by `duration` (s) without light, and return their history.
+    def evolve(self, duration, *, power=None, step=None, noise=None, smooth=None, every=None, backend="cpu"):
+        """Advance the cells by `duration` (s) without the light of a simulation, and return their history.
 
         The history contains the means over the magnet at every multiple of `every` (s): the time `t`, the
         temperatures `Te`, `Tl`, `Ts_TM` and `Ts_RE` (K), the components `m_TM` and `m_RE` along the easy axis, and the
@@ -224,6 +227,8 @@ class MagneticState(_State):
         Parameters
         ----------
         duration : float
+        power : function, optional
+            The absorbed power (W/m³) in every cell as a function of the time (s), counted from the start of the call.
         step : float, optional
             Largest step (s, default 1e-16). While a magnet cools, 1e-15 to 4e-15 are sufficient.
         noise, smooth : bool, optional
@@ -232,16 +237,17 @@ class MagneticState(_State):
             (s), by default 1/200 of the duration.
         backend : {"cpu", "cuda"}, optional
         """
-        return compute("evolve!", self, duration, step=step, noise=noise, smooth=smooth, every=every, backend=backend)
+        return compute("evolve!", self, duration, power=function(power, "number", "power"), step=step, noise=noise,
+                       smooth=smooth, every=every, backend=backend)
 
 
 class SpinState(_State):
     """The magnetization of the cells of a ferromagnet.
 
     `Workspace.magnetic_state` extracts such a state from a run with a `DynamicLLG`. This constructor creates a block of
-    `count` cells with its corner at the origin. Its other parameters are those of `DynamicLLG`. A state can be
-    advanced without light (`evolve`), start another run (`DynamicLLG(..., initial=state)`) or serve as a fixed
-    magnetization (`VoigtGyrotropy(magnetization=state)`).
+    `count` cells with its corner at the origin. Its other parameters are those of `DynamicLLG`, where a function for
+    `initial` always receives three coordinates. A state can be advanced without light (`evolve`), start another run
+    (`DynamicLLG(..., initial=state)`) or serve as a fixed magnetization (`VoigtGyrotropy(magnetization=state)`).
 
     The values returned by `fields` are the centres `x`, `y`, `z` of the cells (m) and their `volume` (m³), the unit
     vectors `m` of the shape (3, cells), the total `energy` (J) and the time `t` (s).
@@ -258,7 +264,7 @@ class SpinState(_State):
                  demagnetization=None, temperature=None, gyromagnetic_ratio=None, seed=None):
         self._create(saturation=saturation, damping=damping, cell=point(cell, "cell"), count=point(count, "count"),
                      periodic=point(periodic, "periodic"), energies=several_or_none(energies),
-                     initial=point(initial, "initial"), demagnetization=point(demagnetization, "demagnetization"),
+                     initial=vector(initial, "initial"), demagnetization=point(demagnetization, "demagnetization"),
                      temperature=temperature, gyromagnetic_ratio=gyromagnetic_ratio, seed=seed)
 
     def evolve(self, duration, *, step, every=None, backend="cpu"):

@@ -1,6 +1,6 @@
 """The model of a simulation: the scene together with its terms, sources, boundaries and monitors."""
 
-from ._julia import JuliaObject, point, several
+from ._julia import Function, JuliaObject, encode, from_julia, several, vector
 
 __all__ = ["DispersivePoles", "LinearMaxwell", "MaxwellModel", "VoigtGyrotropy"]
 
@@ -25,6 +25,19 @@ class MaxwellModel(JuliaObject):
         self.monitors = dict(monitors or {})
         self._create(scene, terms=several(terms), sources=several(sources), boundaries=several(boundaries),
                      monitors=self.monitors)
+
+
+def model_function(model):
+    """A function that returns the model for given parameters, or a tuple of models, as Julia can call it."""
+
+    def models(parameters):
+        given = model(parameters)
+        models = (given,) if isinstance(given, MaxwellModel) else given
+        if not isinstance(models, (tuple, list)) or not all(isinstance(m, MaxwellModel) for m in models):
+            raise TypeError(f"the model function has to return a MaxwellModel or a tuple of them, but returned {given!r}")
+        return encode(tuple(models))
+
+    return model if from_julia(model) else Function(models, "models")
 
 
 class LinearMaxwell(JuliaObject):
@@ -52,11 +65,12 @@ class VoigtGyrotropy(JuliaObject):
 
     Parameters
     ----------
-    magnetization : three floats, MagneticState or SpinState, optional
-        A uniform magnetization or the state of a magnet, which remain fixed, in units of the one to which `omega_c`
-        refers. In 2D, it has to point along z. By default, the magnetization is that of the `FourTemperatureLLB` or
+    magnetization : three floats, function, MagneticState or SpinState, optional
+        A magnetization that remains fixed, in units of the one to which `omega_c` refers: uniform, a function of the
+        position (m, one argument for each axis of the scene) that returns three numbers, or the state of a magnet. On a
+        mesh in 2D, it has to point along z. By default, the magnetization is that of the `FourTemperatureLLB` or
         `DynamicLLG` in the same model, and follows its changes.
     """
 
     def __init__(self, *, magnetization=None):
-        self._create(magnetization=point(magnetization, "magnetization"))
+        self._create(magnetization=vector(magnetization, "magnetization"))

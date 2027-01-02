@@ -16,6 +16,7 @@ METHODS = {
     "magnetic_state": ["Workspace.magnetic_state"],
     "results": ["Workspace.results"],
     "roofline_report": ["Workspace.roofline_report"],
+    "set_initial_field!": ["Workspace.set_initial_field"],
     "save_checkpoint": ["Workspace.save_checkpoint", "MagneticState.save_checkpoint", "SpinState.save_checkpoint"],
     "solve!": ["Workspace.solve"],
     "step!": ["Workspace.step"],
@@ -23,17 +24,15 @@ METHODS = {
 }
 
 ABSENT = {
-    "design_gradient": "requires objectives as input, which follow in the next stage",
-    "set_initial_field!": "requires functions as input, which follow in the next stage",
     "mpi_ranks": "runs on several processes start from a Julia script",
     "PrecisionPolicy": "the abstract type of Float64Precision and MixedPrecision, which Python accepts by name as well",
 }
 
 #: Keywords of Julia functions that Python does not have, with the reason.
 ABSENT_KEYWORDS = {
-    "discretize": {"ranks", "split"},           # of runs on several processes
+    "design_gradient": {"ranks"},               # of runs on several processes
+    "discretize": {"ranks", "split"},
     "resume_from": {"ranks", "split"},
-    "evolve!": {"power"},                       # a function of the time, which follows in the next stage
     "roofline_report": {"io"},                  # Python returns the text
     "stream_bandwidth": set(),
 }
@@ -91,7 +90,7 @@ def test_same_keywords_of_functions(reference, name):
     renamed = {"start": "from", "stop": "to"}
     ours = {renamed.get(k, k) for k in ours}
     positional = {"stream_bandwidth": {"backend", "dtype"}, "generate_mesh": {"options"}, "step!": {"count"},
-                  "permittivity": {"magnetization"}, "cosine_bend": set(), "circular_bend": set()}.get(name, set())
+                  "design_gradient": {"parameters"}, "moved_mesh": {"parameters"}, "permittivity": {"magnetization"}, "cosine_bend": set(), "circular_bend": set()}.get(name, set())
     assert ours - positional == theirs - ABSENT_KEYWORDS.get(name, set())
 
 

@@ -4,8 +4,8 @@ Features take priority over speed. Each idea for higher speed is tried at most t
 
 # Before the release of 1.0
 
-- The Python package in `python/`. The release waits for it. Everything except functions as input is available. These functions and
-  `design_gradient` follow next, and then notebooks and tests on GitHub for Linux and Windows.
+- The Python package in `python/`. The release waits for it. The interface is complete. Notebooks and tests on GitHub for Linux and
+  Windows follow next.
 - The revision `v1-dev` in `python/src/magnetophotonic/_environment.py` and in the guide has to be replaced by the tag of each release.
 
 # After the release: other graphics cards and larger machines
@@ -26,7 +26,10 @@ These items were planned for version 1.0. They were moved behind it because they
   extension of the package for PythonCall.jl with a precompilation workload of its own would store the code in the state that Python needs.
 - Runs on several processes start from a Julia script. From Python, MPI.jl would be a further optional package, `mpiexec` would
   start one Python process for each rank, and scripts that also use mpi4py would need the same MPI library for both.
-- `state.evolve` cannot be interrupted, because it is a single call of Julia.
+- `state.evolve` and `design_gradient` cannot be interrupted, because each is a single call of Julia. A check between the steps, which the package
+  would offer to its callers, would change this.
+- Python functions of the position are called for one point at a time, which takes 1 to 3 µs per call. An option for functions that accept arrays of
+  positions would reduce the time for an initial field on 128³ cells from 10 to 20 s to less than a second.
 
 # Absorbing layers on meshes
 

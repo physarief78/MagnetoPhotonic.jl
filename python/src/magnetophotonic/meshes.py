@@ -4,6 +4,7 @@ import numpy as np
 
 from ._julia import JuliaObject, Table, Text, bridge, hold, require, rows
 from .checkpoints import file
+from .model import model_function
 
 __all__ = ["GmshMesher", "TetrahedronMesh", "TriangleMesh", "generate_mesh", "moved_mesh", "read_msh"]
 
@@ -141,11 +142,20 @@ def read_msh(path, *, scale=None, regions=None):
     return _Mesh._wrap(hold("read_msh", file(path), scale=scale, regions=names))
 
 
-def moved_mesh(mesh, model, moved, *, degree=None, film=None):
+def moved_mesh(mesh, model, moved, *, parameters=None, degree=None, film=None):
     """Move the mesh of `model` to fit the model `moved`, and return it.
 
     Both models contain the same shapes with different positions and sizes. The elements remain the same and their
     vertices follow the surfaces, so results vary smoothly with the shapes. `degree` and `film` are those of
     `NodalDGTD`.
+
+    To verify a gradient of `design_gradient`, `model` is the function that returns the model for given parameters. The
+    mesh belongs to the model for `parameters`, and `moved` contains the new ones. All points that the gradient would
+    move then follow the shapes. For a function that returns several models, the result is a tuple of meshes.
     """
-    return _Mesh._wrap(hold("moved_mesh", mesh, model, moved, degree=degree, film=film))
+    if not callable(model):
+        return _Mesh._wrap(hold("moved_mesh", mesh, model, moved, degree=degree, film=film))
+    if parameters is None:
+        raise TypeError("moved_mesh needs the parameters of the model function to which the mesh belongs")
+    handle = hold("moved_mesh", mesh, model_function(model), parameters, moved, degree=degree, film=film)
+    return tuple(map(_Mesh._wrap, handle)) if bridge().kind(handle) == "Tuple" else _Mesh._wrap(handle)

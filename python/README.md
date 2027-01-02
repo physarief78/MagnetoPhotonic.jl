@@ -33,8 +33,8 @@ r = ws.solve(tstop=100e-15)
 r.ahead.flux / mp.incident_spectrum(pulse, wavelengths)     # array([0.1412, 0.1114, 0.0898])
 ```
 
-The [guide](https://github.com/physarief78/MagnetoPhotonic.jl/blob/v1-dev/docs/src/python.md) describes the interface and its differences from
-Julia. The folder `examples` contains complete scripts.
+The [guide](https://github.com/physarief78/MagnetoPhotonic.jl/blob/v1-dev/docs/src/python.md) describes the interface, including magnets, meshes
+and inverse design, and its differences from Julia. The folder `examples` contains complete scripts.
 
 ## Development
 

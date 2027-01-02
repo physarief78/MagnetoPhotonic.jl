@@ -3,7 +3,9 @@
 import operator
 import sys
 
-from ._julia import Held, JuliaObject, Record, _Request, bridge, check_backend, evaluate, hold, require, run, warn
+from ._julia import (
+    Held, JuliaObject, Record, _Request, bridge, check_backend, evaluate, function, hold, require, run, warn,
+)
 from .checkpoints import Saved, file
 from .magnets import _State
 
@@ -132,6 +134,29 @@ class Workspace(Held, Saved):
     def time_step(self):
         """Duration of one step (s)."""
         return bridge().clock(self._jl)[2]
+
+    def set_initial_field(self, E, *, H=None, pml_initialization=None):
+        """Set the fields before the first step.
+
+        `E` and `H` are functions of the position (m) with one argument for each axis of the scene. They return the
+        three components in V/m and A/m, which are complex only for a model with `BlochPeriodic`. By default, H is
+        zero. The functions are called for one position after the other, so they receive numbers rather than arrays.
+
+        A Yee grid evaluates each component at its own position, and H half a time step before E. On a mesh in 2D, only
+        Ex, Ey and Hz exist, and the other components have to be zero.
+
+        Parameters
+        ----------
+        E : function
+        H : function, optional
+        pml_initialization : {"zero", "normal"}, optional
+            On a mesh, the start of the memory in the absorbing layers. "normal" suits a field that extends into a
+            `CPML` along a single axis with `alpha` above zero (default "zero").
+        """
+        if E is None:
+            raise TypeError("set_initial_field needs a function for E")
+        hold("set_initial_field!", self, function(E, "vector", "E"), H=function(H, "vector", "H"),
+             pml_initialization=pml_initialization)
 
     def step(self, count=1):
         """Advance by `count` steps."""

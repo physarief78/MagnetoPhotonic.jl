@@ -3,10 +3,6 @@
 The package `magnetophotonic` makes MagnetoPhotonic.jl available in Python scripts and notebooks. The simulations run in Julia, in the same process,
 and therefore return the same numbers at the same speed. Results are NumPy arrays.
 
-!!! note "State of the interface"
-    The interface covers the whole package with two exceptions: functions as input, for example for initial fields, and the gradients of
-    `design_gradient`. The section [Available only in Julia](@ref) lists the details.
-
 ## Installation
 
 Python 3.10 or later is required:
@@ -58,7 +54,7 @@ r = ws.solve(tstop=100e-15)
 r.ahead.flux / mp.incident_spectrum(pulse, wavelengths)     # array([0.1412, 0.1114, 0.0898])
 ```
 
-The folder [python/examples](https://github.com/physarief78/MagnetoPhotonic.jl/tree/v1-dev/python/examples) contains four complete scripts. One of them
+The folder [python/examples](https://github.com/physarief78/MagnetoPhotonic.jl/tree/v1-dev/python/examples) contains five complete scripts. One of them
 computes the light scattered by a glass rod and compares it with the exact series:
 
 ![Scattering width of a glass rod between 500 and 700 nm and its angular distribution at 600 nm, where the simulation follows the exact series](assets/python_glass_rod.png)
@@ -82,6 +78,8 @@ apply to Python as well. `help(mp.FluxSpectrum)` shows the description of a clas
 | `magnetic_state(ws)`, `evolve!(state, t)` | `ws.magnetic_state()`, `state.evolve(t)` |
 | `save_checkpoint(path, ws)`, `load_checkpoint!(ws, path)` | `ws.save_checkpoint(path)`, `ws.load_checkpoint(path)` |
 | `step_work(ws)`, `roofline_report(ws)` | `ws.step_work()`, `ws.roofline_report()` |
+| `set_initial_field!(ws, E; H)` | `ws.set_initial_field(E, H=...)` |
+| `design_gradient(f, model, θ, settings)`, `moved_mesh(mesh, model, θ, θ′)` | `mp.design_gradient(f, model, settings, parameters=θ)`, `mp.moved_mesh(mesh, model, θ′, parameters=θ)` |
 | `backend = CUDABackend()` | `backend="cuda"` |
 | `h_media = (gold => 5e-9,)` | `h_media={gold: 5e-9}` |
 | `TriangleMesh(points, triangles)`, vertices counted from 1 | `mp.TriangleMesh(points, triangles)`, vertices counted from 0 |
@@ -135,6 +133,32 @@ has reversed:
 
 `state.evolve` runs in a single call, so Ctrl-C takes effect at its end.
 
+## Functions as input
+
+Initial fields, magnetizations, the initial states of magnets and the absorbed power of `state.evolve` can be functions in Python:
+
+```python
+def spot(x, y):
+    return 0, 0, np.exp(-((x - 1e-6) ** 2 + (y - 1e-6) ** 2) / (0.2e-6) ** 2)
+
+cavity = mp.MaxwellModel(mp.Scene(size=(2e-6, 2e-6)), terms=[mp.LinearMaxwell()])
+ws = mp.discretize(cavity, mp.YeeFDTD(dx=20e-9))
+ws.set_initial_field(spot)                  # E (V/m) at each position, before the first step
+
+film = mp.MagneticState(cells=10)
+heated = film.evolve(2e-12, power=lambda t: 2e22 if t < 50e-15 else 0)      # W/m³
+```
+
+The same applies to `VoigtGyrotropy(magnetization=function)` and to `initial=function` of `FourTemperatureLLB`, `DynamicLLG` and `SpinState`. These
+functions receive one number for each axis and return three numbers, except for `FourTemperatureLLB`, where they return `"up"` or `"down"`. An error in
+such a function appears in Python with its own type and traceback.
+
+Julia calls them for one position after the other, or once in each step of `evolve`, which takes 1 to 3 µs per call. On a grid, each component has its own
+positions, so an initial electric field on 128³ cells takes 10 to 20 s. The steps of the run keep their speed.
+
+For larger grids, a function written in Julia avoids this delay. It is accepted wherever a Python function is, and `juliacall` creates it once the first
+object of `magnetophotonic` exists: `juliacall.Main.seval("(x, y, z) -> (0, 0, sinpi(x / 2e-6))")`.
+
 ## Meshes
 
 By default, Gmsh generates the mesh for `NodalDGTD` and `HybridFDTD_DGTD`. `GmshMesher` sets the sizes of its elements, and `generate_mesh` returns
@@ -163,9 +187,61 @@ ws = mp.discretize(disk, mp.NodalDGTD(mesh=mesh, degree=4))
 
 Messages that refer to an element by its number count from 1.
 
+## Gradients for inverse design
+
+`mp.design_gradient` returns the value of an objective together with its derivatives by all parameters of a design, as described in
+[Inverse design](guide/inverse_design.md). The objective is a function in Python, which receives the results of the run:
+
+```python
+def layers(density):
+    return mp.MaxwellModel(
+        mp.Scene([mp.DesignRegion(glass, start=1.2e-6, stop=1.8e-6, density=density)], size=3e-6),
+        terms=[mp.LinearMaxwell()],
+        sources=[mp.PlaneWavePulse(wavelength=800e-9, duration=8e-15, position=0.8e-6)],
+        boundaries=[mp.CPML(thickness=0.4e-6)],
+        monitors={"ahead": mp.FluxSpectrum(position=2.2e-6, wavelengths=[700e-9, 800e-9])},
+    )
+
+def contrast(r):
+    return np.log(r.ahead.flux[1] / r.ahead.flux[0])
+
+design = mp.design_gradient(contrast, layers(np.full(10, 0.5)), mp.YeeFDTD(dx=10e-9), tstop=250e-15)
+design.value, design.gradient               # a number and an array with the shape of the density
+```
+
+The sizes of shapes on a mesh, and the numbers of the light and of a magnet, are parameters of a function that returns the model. They are a number, an
+array, a tuple or a dictionary, and the gradient has the same form:
+
+```python
+def rod(p):
+    return mp.MaxwellModel(
+        mp.Scene([mp.Sphere(glass, center=(0.7e-6, 0.5e-6), radius=p["radius"])], size=(1.2e-6, 1e-6)),
+        terms=[mp.LinearMaxwell()],
+        sources=[mp.PointDipole(position=(0.2e-6, 0.5e-6), polarization="y", wavelength=600e-9, duration=3e-15, moment=1e-20)],
+        monitors={"behind": mp.FieldSpectrum(position=(1.1e-6, 0.5e-6), wavelengths=[600e-9])},
+    )
+
+settings = mp.NodalDGTD(mesh=mp.GmshMesher(h_max=0.1e-6), degree=3, boundary="absorbing")
+design = mp.design_gradient(lambda r: np.log(np.sum(np.abs(r.behind.E) ** 2)), rod, settings,
+                            parameters={"radius": 0.15e-6}, tstop=40e-15)
+design.gradient.radius                      # per metre
+```
+
+The script `bend_design.py` designs a pattern of 2500 cells that guides light around a corner. Its search consists of a few lines of NumPy. After 40 steps,
+which take three minutes on a processor with six cores, the pattern transmits 99.5 % of the light:
+
+![Transmission of the bend during the search, and the field of the final pattern, in which the light leaves the square through the upper guide](assets/python_bend.png)
+
+The package differentiates the run exactly and the objective numerically, with extrapolated differences of its results. For smooth objectives, the
+gradients agree with those of an objective in Julia to nine digits or more. An objective that is not smooth, or that contains random numbers, causes a
+warning. Python calls the objective about ten times for each number that it uses, which takes about a second for 1800 of them. If an objective uses many
+thousand numbers, a text in Julia, such as `"r -> log(r.ahead.flux[2] / r.ahead.flux[1])"`, is faster. Its indices count from 1.
+
+Like `state.evolve`, `mp.design_gradient` runs in a single call, which Ctrl-C interrupts at its end.
+
 ## Graphics cards
 
-NVIDIA cards are available for runs, for restarted runs and for the states of magnets:
+NVIDIA cards are available for runs, for restarted runs, for gradients and for the states of magnets:
 
 ```python
 ws = mp.discretize(model, mp.YeeFDTD(dx=2e-9), backend="cuda", precision="mixed")
@@ -190,6 +266,9 @@ r = ws.solve(tstop=80e-15)
 On the same backend, the results are identical to those of an uninterrupted run. A file is written every 5000 steps and at the end, and it replaces
 the previous one only after it is complete. `mp.checkpoint_info("run.h5")` describes a file. Julia and Python can read each other's files. The state of
 a magnet has the same methods, and `mp.load_checkpoint` reads it.
+
+A file contains the names of the functions in a model, and the model of the continued run has to use the same names. Whether their code has changed is not
+checked.
 
 ## Errors, warnings and interruptions
 
@@ -225,8 +304,6 @@ If a script also uses other Python packages that are based on `juliacall`, an ob
 
 ## Available only in Julia
 
-- **Functions as input.** Initial fields (`set_initial_field!`), magnetizations that depend on the position, the absorbed power `power(t)` of `evolve!`
-  and the objectives of `design_gradient` are functions, which Python cannot pass yet. They are planned for the next stage of the interface.
 - **Runs on several processes.** They start from a Julia script, as described in [Restart files and several processes](@ref). `mpi_ranks` is
   therefore absent.
 - **Own terms, monitors and energies.** Their methods run within each step and have to be written in Julia.

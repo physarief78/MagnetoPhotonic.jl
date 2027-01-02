@@ -95,7 +95,8 @@ def assert_same(ours, theirs, path="result"):
     if isinstance(ours, Mapping):
         assert list(ours) == [str(k) for k in _keys(theirs)], path
         for name in ours:
-            assert_same(ours[name], getattr(theirs, name), f"{path}.{name}")
+            other = theirs[name] if isinstance(theirs, Mapping) else getattr(theirs, name)
+            assert_same(ours[name], other, f"{path}.{name}")
     elif isinstance(ours, np.ndarray) and ours.dtype != object:
         expected = np.asarray(theirs)
         if expected.dtype == object or expected.shape != ours.shape:

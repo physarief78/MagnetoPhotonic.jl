@@ -31,7 +31,7 @@ v0.3.0, which remains available at its tag. The correspondence of the names is g
   cards has not been measured.
 - **Performance reports:** `step_work` estimates the work of a step, and `roofline_report` measures its speed.
 - **A Python package**, `magnetophotonic`, describes and runs the same models from Python and returns NumPy arrays, on the
-  processor and on NVIDIA cards. It does not yet accept functions as input, which excludes initial fields and inverse design.
+  processor and on NVIDIA cards. Initial fields, magnetizations and the objectives of inverse design can be functions in Python.
 - **A public protocol** allows users to define terms, monitors and magnetic energies. `test/public_api.jl` contains the list of public names, which
   remain valid throughout version 1.
 - The package now has a documentation site, 23 examples that share one environment, and scripts that determine the accuracy of each solver

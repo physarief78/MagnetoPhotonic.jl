@@ -52,7 +52,7 @@ def test_encode_reduces_to_plain_types():
 @pytest.mark.parametrize("value, message", [
     (object(), "cannot pass an object of the type object"),
     (np.array(["a"]), "an array of numbers is needed"),
-    (lambda x: x, "Python functions are not accepted"),
+    (lambda x: x, "a function or class is not accepted here"),
 ])
 def test_encode_rejects(value, message):
     with pytest.raises(TypeError, match=message):

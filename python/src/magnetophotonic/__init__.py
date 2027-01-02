@@ -15,11 +15,12 @@ except PackageNotFoundError:  # a source folder that is not installed
     __version__ = "unknown"
 
 from . import (  # noqa: E402
-    boundaries, checkpoints, geometry, magnets, materials, meshes, model, monitors, solvers, sources, workspace,
+    boundaries, checkpoints, design, geometry, magnets, materials, meshes, model, monitors, solvers, sources, workspace,
 )
 from ._julia import MagnetoPhotonicError, MagnetoPhotonicWarning, Record
 from .boundaries import *  # noqa: F403
 from .checkpoints import *  # noqa: F403
+from .design import *  # noqa: F403
 from .geometry import *  # noqa: F403
 from .magnets import *  # noqa: F403
 from .materials import *  # noqa: F403
@@ -32,7 +33,7 @@ from .workspace import *  # noqa: F403
 
 __all__ = ["MagnetoPhotonicError", "MagnetoPhotonicWarning", "Record", "vacuum"]
 for _module in (materials, geometry, model, magnets, sources, boundaries, monitors, meshes, solvers, workspace,
-                checkpoints):
+                checkpoints, design):
     __all__ += _module.__all__
 del _module
 

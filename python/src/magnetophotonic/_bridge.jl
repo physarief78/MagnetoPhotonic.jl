@@ -22,6 +22,7 @@ function from_python(x)
     kind == "Text" && return pyconvert(String, x.value)
     kind == "Rows" && return rows(pyconvert(Array, x.array))
     kind == "Table" && return Dict(from_python(k) => from_python(v) for (k, v) in x.items)
+    kind == "Function" && return PythonFunction{Symbol(pyconvert(String, x.returns))}(x.call, pyconvert(String, x.name))
     return pyconvert(Any, x)                     # numbers, and Julia values that Python holds
 end
 
@@ -30,11 +31,75 @@ rows(a::AbstractMatrix) = rows(a, Val(size(a, 2)))
 rows(a, ::Val{N}) where {N} = [ntuple(j -> a[i, j], Val(N)) for i in axes(a, 1)]
 
 # ---------------------------------------------------------------------------------------
+# Python functions that Julia calls.
+
+"""
+    PythonFunction{returns}(call, name)
+
+A Python function of numbers or parameters. It returns a `:vector` of three numbers, one `:number`, the `:name` of a choice, or `:models`;
+`_objective.jl` calls an `:objective`. Errors of the function return to Python with their own type and traceback.
+"""
+struct PythonFunction{returns} <: Function
+    call::Py
+    name::String
+end
+
+function (f::PythonFunction{R})(x...) where {R}
+    PythonCall.C.PyGILState_Check() == 1 || error("Julia called the Python function $(f.name) from a thread of its own")
+    return returned(Val(R), f, f.call(map(plain, x)...))
+end
+
+"Numbers and parameters as plain Python values."
+plain(x::Real) = x
+plain(x::AbstractArray) = to_python(x)
+plain(x::Tuple) = pytuple(map(plain, x))
+plain(x::NamedTuple) = pydict(String(k) => plain(v) for (k, v) in pairs(x))
+
+function returned(::Val{:vector}, f, y)
+    try
+        pylen(y) == 3 && return (number(y[0]), number(y[1]), number(y[2]))
+    catch e
+        e isa PyException || rethrow()
+    end
+    wrong_value(f, "three numbers", y)
+end
+function returned(::Val{:number}, f, y)
+    x = try
+        number(y)
+    catch e
+        e isa PyException || rethrow()
+        nothing
+    end
+    return x isa Real ? x : wrong_value(f, "a real number", y)
+end
+returned(::Val{:name}, f, y) = pyisinstance(y, pybuiltins.str) ? Symbol(pyconvert(String, y)) : wrong_value(f, "a string", y)
+returned(::Val{:models}, f, y) = from_python(y)
+
+wrong_value(f, expected, y) = throw(ArgumentError("the function $(f.name) has to return $expected, but returned $(pyconvert(String, pyrepr(y)))"))
+
+"A Python or NumPy number."
+function number(x::Py)
+    pyisinstance(x, pybuiltins.float) && return pyconvert(Float64, x)
+    pyisinstance(x, pybuiltins.int) && return pyconvert(Float64, pybuiltins.float(x))
+    is_complex = pyisinstance(x, pybuiltins.complex) || pyconvert(Bool, pyimport("numpy").iscomplexobj(x))
+    return is_complex ? pyconvert(ComplexF64, pybuiltins.complex(x)) : pyconvert(Float64, pybuiltins.float(x))
+end
+
+Base.show(io::IO, f::PythonFunction) = print(io, "the Python function ", f.name)
+
+# A restart file compares models. Of a function it knows the name, since addresses differ between two sessions.
+MP.write_config!(io::IO, f::PythonFunction, depth) = println(io, "Python function ", f.name)
+
+# ---------------------------------------------------------------------------------------
 # From Julia to Python.
 
 const RECORD = Ref{Py}()          # the Python function that builds a `Record` from names and values
+const UNAVAILABLE = Ref{Py}()     # the class of an object whose use raises an error with the given text
 
-use_record(f) = (RECORD[] = f; nothing)
+function use_classes(record, unavailable)
+    RECORD[], UNAVAILABLE[] = record, unavailable
+    return nothing
+end
 
 to_python(x) = Py(x)
 to_python(x::Type{<:Number}) = Py(lowercase(string(x)))
@@ -68,7 +133,7 @@ function Logging.handle_message(l::WarningCollector, level, message, source, gro
         Logging.handle_message(l.others, level, message, source, group, id, file, line; kwargs...)
     return nothing
 end
-is_ours(source) = source isa Module && Base.moduleroot(source) === MP
+is_ours(source) = source isa Module && (Base.moduleroot(source) === MP || source === @__MODULE__)
 
 "Run `f`. Return its value and the warnings of the package."
 function collecting(f)
@@ -104,13 +169,13 @@ end
 
 "A workspace, the printed summary and the warnings. The summary is returned as text, so that it appears wherever Python prints."
 function workspace(request, verbose::Bool, name::String)
-    run() = invoke(request; verbose, backend = backend(name))
-    text, (ws, found) = verbose ? with_printed_text(run) : ("", run())
+    text, (ws, found) = with_printed_text(() -> invoke(request; verbose, backend = backend(name)), verbose)
     return pytuple((pyjl(ws), text, pylist(found)))
 end
 
-"What `f` prints, and its value."
-function with_printed_text(f)
+"What `f` prints if it is `verbose`, and its value."
+function with_printed_text(f, verbose)
+    verbose || return "", f()
     path, io = mktemp()
     try
         value = redirect_stdout(f, io)
@@ -239,9 +304,12 @@ function explain(e)
     e isa Union{ArgumentError,DimensionMismatch} && return ("value", e.msg)
     e isa OutOfMemoryError && return ("memory", "not enough memory")
     text = sprint(showerror, e)
+    e isa Union{InexactError,Meta.ParseError} && return ("value", text)
     e isa MethodError && return ("type", replace(first(split(text, '\n')), "MethodError: " => ""))
     e isa ErrorException && return ("run", e.msg)
     return ("run", text)
 end
+
+include("_objective.jl")
 
 end

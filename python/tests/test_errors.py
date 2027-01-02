@@ -40,11 +40,6 @@ def test_invalid_input(call, kind, message):
     assert error.value.__cause__ is None and error.value.__context__ is None
 
 
-def test_functions_are_not_accepted_yet():
-    with pytest.raises(TypeError, match="Python functions are not accepted here yet"):
-        mp.VoigtGyrotropy(magnetization=lambda x: (1, 0, 0))
-
-
 def test_missing_optional_package(reference, monkeypatch):
     """The message contains the command that installs the package."""
     monkeypatch.setitem(mp._julia.OPTIONAL, "gmsh", ("Gnuplot", "the generation of meshes"))

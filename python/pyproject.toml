@@ -29,7 +29,7 @@ Repository = "https://github.com/physarief78/MagnetoPhotonic.jl"
 where = ["src"]
 
 [tool.setuptools.package-data]
-magnetophotonic = ["_bridge.jl"]
+magnetophotonic = ["*.jl"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
