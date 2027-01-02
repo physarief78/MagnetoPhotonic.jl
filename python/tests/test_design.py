@@ -52,6 +52,28 @@ def flat(x):
     return np.ravel(x).astype(float)
 
 
+def test_monitor_derivatives(reference):
+    """Two simultaneous perturbations can both miss this linear contrast on a flat spectrum."""
+    slopes = reference("""
+        let B = Main.MagnetoPhotonicBridge
+            contrast(a) = (a[4] - a[1]) - (a[8] - a[5])
+            first(B.array_slopes(contrast, ones(8)))
+        end
+    """)
+    np.testing.assert_allclose(slopes, [-1, 0, 0, 1, 1, 0, 0, -1], atol=1e-12)
+
+
+def test_monitor_derivative_near_domain_boundary(reference):
+    """The first three distances cross the boundary. Smaller centred differences are valid."""
+    slope = reference("""
+        let B = Main.MagnetoPhotonicBridge
+            root(x) = x <= 0.002 ? sqrt(0.002 - x) : NaN
+            first(B.differences(root, 0.01))
+        end
+    """)
+    assert slope == pytest.approx(-0.5 / np.sqrt(0.002), rel=1e-9)
+
+
 def test_gradient_of_a_pattern(reference):
     """An objective with NumPy functions and a condition, against the exact derivatives and against two more runs."""
     def objective(r):

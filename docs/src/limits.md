@@ -81,7 +81,9 @@ Runs on the processor and on a graphics card agree to rounding error but are not
 
 ## Magnets
 
-- The **switching rule** of [`FourTemperatureLLB`](@ref) is calibrated to experiments on GdFeCo.
+- The **switching rule** of [`FourTemperatureLLB`](@ref) is calibrated to experiments on GdFeCo. As long as the spins of a switched cell
+  remain above the Curie temperature, it holds the TM sublattice at about half of its saturation, although a real film would lose its magnetization.
+  The state during this time should not be interpreted.
 - The magnetic cells of a [`FourTemperatureLLB`](@ref) exchange neither heat nor magnetization, and domain walls consequently do not move.
 - [`DynamicLLG`](@ref) starts from zero field. The stray field of an initial magnetization that varies in space is therefore absent from the run,
   while that of a uniform magnetization can be specified through the `demagnetization` factors.

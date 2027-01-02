@@ -305,7 +305,7 @@ function explain(e)
     e isa OutOfMemoryError && return ("memory", "not enough memory")
     text = sprint(showerror, e)
     e isa Union{InexactError,Meta.ParseError} && return ("value", text)
-    e isa MethodError && return ("type", replace(first(split(text, '\n')), "MethodError: " => ""))
+    e isa Union{MethodError,TypeError} && return ("type", replace(first(split(text, '\n')), r"^(Method|Type)Error: " => ""))
     e isa ErrorException && return ("run", e.msg)
     return ("run", text)
 end

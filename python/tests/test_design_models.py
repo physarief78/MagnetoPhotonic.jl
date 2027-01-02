@@ -94,7 +94,11 @@ def test_gradient_of_a_run_that_heats_a_magnet():
     r = assert_same_gradient(objective, "r -> sum(r.final.m_TM[1, :]) / size(r.final.m_TM, 2) + 1e-4 * r.trace.Te[end]", switching,
                              mp.YeeFDTD(dx=5e-9, courant=0.95), parameters=parameters, tstop=60e-15)
     assert isinstance(r.gradient.damping, np.ndarray) and r.gradient.damping.shape == (1,)
-    assert r.results.trace.Te.size > 200 and calls < 200
+    # A Python objective is sampled on both sides of each real component. Bound
+    # the cost per component, including the five possible extrapolation rows.
+    samples = sum(np.size(a) for monitor in r.results.values() for a in monitor.values())
+    assert r.results.trace.Te.size > 200
+    assert 4 * r.results.trace.Te.size < calls <= 1 + 12 * samples
 
     def value(amplitude):
         ws = mp.discretize(switching({**parameters, "amplitude": amplitude}), mp.YeeFDTD(dx=5e-9, courant=0.95), verbose=False)

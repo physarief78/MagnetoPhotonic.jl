@@ -57,3 +57,23 @@ Each script prints its results, in most cases alongside an exact solution or the
 | `checkpoint_and_resume.jl` | a run that stops and goes on from a file |
 | `roofline_benchmark.jl` | the speed of your hardware |
 | `scaling_benchmark.jl`, `slurm/` | strong and weak scaling on several processes |
+
+## Notebooks and scripts in Python
+
+The notebooks explain each step and contain their results, which GitHub displays without an installation:
+
+| Notebook | What it shows |
+|:--|:--|
+| [`first_simulation.ipynb`](https://github.com/physarief78/MagnetoPhotonic.jl/blob/v1-dev/python/notebooks/first_simulation.ipynb) | a gold film in one dimension, its thickness and the size of the cells, next to the exact result |
+| [`magnetic_switching.ipynb`](https://github.com/physarief78/MagnetoPhotonic.jl/blob/v1-dev/python/notebooks/magnetic_switching.ipynb) | how much light switches a GdFeCo film, for pulses from 20 fs to 10 ps |
+| [`flat_lens.ipynb`](https://github.com/physarief78/MagnetoPhotonic.jl/blob/v1-dev/python/notebooks/flat_lens.ipynb) | a flat lens, designed with gradients and the optimizer of SciPy |
+
+The folder [`python/examples`](https://github.com/physarief78/MagnetoPhotonic.jl/tree/v1-dev/python/examples) contains scripts:
+
+| Script | What it shows |
+|:--|:--|
+| `gold_film.py` | a gold film, next to the exact result |
+| `glass_rod.py` | the light that a glass rod scatters in each direction, next to the exact series |
+| `gold_cylinder.py` | a gold cylinder on a generated mesh, next to the exact series |
+| `switch_and_read.py` | a pulse switches a GdFeCo film, and a second one reads it |
+| `bend_design.py` | a pattern that guides light around a corner |

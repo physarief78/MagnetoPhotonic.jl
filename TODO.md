@@ -4,9 +4,9 @@ Features take priority over speed. Each idea for higher speed is tried at most t
 
 # Before the release of 1.0
 
-- The Python package in `python/`. The release waits for it. The interface is complete. Notebooks and tests on GitHub for Linux and
-  Windows follow next.
-- The revision `v1-dev` in `python/src/magnetophotonic/_environment.py` and in the guide has to be replaced by the tag of each release.
+- The tests of the Python package on GitHub, for Linux and Windows, have to pass.
+- The revision `v1-dev` in `python/src/magnetophotonic/_environment.py`, in the documentation and in the notebooks has to be
+  replaced by the tag of each release.
 
 # After the release: other graphics cards and larger machines
 

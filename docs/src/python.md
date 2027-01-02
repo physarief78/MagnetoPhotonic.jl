@@ -1,7 +1,8 @@
 # Python
 
-The package `magnetophotonic` makes MagnetoPhotonic.jl available in Python scripts and notebooks. The simulations run in Julia, in the same process,
-and therefore return the same numbers at the same speed. Results are NumPy arrays.
+The package `magnetophotonic` lets Python scripts and notebooks use the same Julia solvers as MagnetoPhotonic.jl. Julia runs in the Python process
+and returns results as NumPy arrays. The first call can take longer while Julia compiles the solver. Passing data between languages and evaluating
+callbacks in Python can also add time.
 
 ## Installation
 
@@ -54,8 +55,10 @@ r = ws.solve(tstop=100e-15)
 r.ahead.flux / mp.incident_spectrum(pulse, wavelengths)     # array([0.1412, 0.1114, 0.0898])
 ```
 
-The folder [python/examples](https://github.com/physarief78/MagnetoPhotonic.jl/tree/v1-dev/python/examples) contains five complete scripts. One of them
-computes the light scattered by a glass rod and compares it with the exact series:
+The notebook [first_simulation.ipynb](https://github.com/physarief78/MagnetoPhotonic.jl/blob/v1-dev/python/notebooks/first_simulation.ipynb)
+explains this simulation step by step and varies the film and the grid. Two further notebooks switch a magnet with light and design a flat lens. They
+require Jupyter, Matplotlib and SciPy. [Examples](@ref) lists them together with five scripts, one of which computes the light scattered by a glass rod
+and compares it with the exact series:
 
 ![Scattering width of a glass rod between 500 and 700 nm and its angular distribution at 600 nm, where the simulation follows the exact series](assets/python_glass_rod.png)
 
@@ -63,8 +66,8 @@ On cells of 10 nm, the largest error of the scattering width is 0.13 %, and that
 
 ## Differences from Julia
 
-Names, units and default values are those of the Julia package, so its [guide](@ref "Scenes and media") and its [reference](@ref "Models, scenes and media")
-apply to Python as well. `help(mp.FluxSpectrum)` shows the description of a class in Python. The following table lists the differences:
+Names, units and default values are those of the Julia package, so its [guide](@ref "Scenes and media") applies to Python as well. The
+[Python reference](@ref) describes every class and function, as does `help(mp.FluxSpectrum)` in Python. The following table lists the differences:
 
 | Julia | Python |
 |---|---|
@@ -232,10 +235,14 @@ which take three minutes on a processor with six cores, the pattern transmits 99
 
 ![Transmission of the bend during the search, and the field of the final pattern, in which the light leaves the square through the upper guide](assets/python_bend.png)
 
-The package differentiates the run exactly and the objective numerically, with extrapolated differences of its results. For smooth objectives, the
-gradients agree with those of an objective in Julia to nine digits or more. An objective that is not smooth, or that contains random numbers, causes a
-warning. Python calls the objective about ten times for each number that it uses, which takes about a second for 1800 of them. If an objective uses many
-thousand numbers, a text in Julia, such as `"r -> log(r.ahead.flux[2] / r.ahead.flux[1])"`, is faster. Its indices count from 1.
+The solver propagates gradients through the simulation with its adjoint. For a Python objective, the package estimates the derivative
+with respect to each real and imaginary component of the differentiable monitor outputs using extrapolated centred differences. A change to several
+components at once can cancel, so it checks each component separately, even when the objective reads only a few samples. This repeats the
+objective evaluation without rerunning the simulation. For long traces, an objective written in Julia, such as
+`"r -> log(r.ahead.flux[2] / r.ahead.flux[1])"`, lets the package use automatic differentiation. Its indices count from 1.
+
+Use a smooth, deterministic objective. The package can warn when the estimates disagree. A warning cannot catch every discontinuity,
+so check important gradients against a change in the design.
 
 Like `state.evolve`, `mp.design_gradient` runs in a single call, which Ctrl-C interrupts at its end.
 
@@ -290,8 +297,8 @@ The Julia packages are installed in the folder `environments` of the Julia depot
 have no access to the internet, `python -m magnetophotonic` should be run once on a login node.
 
 To use an environment of your own, for example with other Julia packages, set the two variables of
-[juliacall](https://juliapy.github.io/PythonCall.jl/stable/juliacall/) before Python starts. The environment has to contain MagnetoPhotonic and the
-version of PythonCall that belongs to `juliacall`:
+[juliacall](https://juliapy.github.io/PythonCall.jl/stable/juliacall/) before Python starts. Install MagnetoPhotonic and PythonCall in that environment.
+The PythonCall version must match the installed `juliacall` version exactly. Even a different patch version can prevent Julia from starting.
 
 ```
 PYTHON_JULIACALL_EXE=/path/to/julia

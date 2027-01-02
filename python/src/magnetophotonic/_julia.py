@@ -45,6 +45,10 @@ def _start():
         if "IPython" in sys.modules:
             _default("juliacall-autoload-ipython-extension", "PYTHON_JULIACALL_AUTOLOAD_IPYTHON_EXTENSION", "yes")
     if os.name == "nt":
+        # hashlib can load Python's libcrypto by itself. Load its matching libssl
+        # before Julia adds its own DLLs, or Gmsh may try to mix the two builds.
+        import ssl  # noqa: F401
+
         # The garbage collector of Julia pauses threads by access violations, which Julia handles itself. On Windows,
         # faulthandler would report each of them as a fatal error.
         faulthandler.disable()

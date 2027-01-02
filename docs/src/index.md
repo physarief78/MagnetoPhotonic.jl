@@ -12,7 +12,7 @@ The physics is described once, as a [`MaxwellModel`](@ref) in SI units, and the 
 | [`NodalDGTD`](@ref) | triangles and tetrahedra that follow curved metals, thin films and narrow gaps |
 | [`HybridFDTD_DGTD`](@ref) | a large scene on a Yee grid with one small box of curved or magnetic detail |
 
-All three run on the processor and on NVIDIA graphics cards.
+All three run on the processor and on NVIDIA graphics cards. The same simulations can also be written in [Python](@ref).
 
 ## What it can do
 

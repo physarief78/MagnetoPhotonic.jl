@@ -23,6 +23,7 @@ def film(monitors=None, **settings):
     (lambda: mp.FluxSpectrum(position=1e-6, wavelengths=[]), ValueError, "needs at least one wavelength"),
     (lambda: mp.Slab(mp.vacuum, start=0, stop=1, axis="w"), ValueError, "w"),
     (lambda: mp.Medium("m", poles=[3]), TypeError, "no method matching"),
+    (lambda: mp.GmshMesher(h_max=1e-7, curvature_grading=12.5), TypeError, "^in keyword argument curvature_grading, expected"),
     (lambda: mp.TriangleMesh([(0, 0), (1, 0), (0, 1)], [(1, 2, 3)]), ValueError, "outside 0 to 2"),
     (lambda: mp.TriangleMesh([(0, 0), (1, 0), (0, 1)], [(0.0, 1.0, 2.0)]), TypeError, "given by integers"),
     (lambda: mp.TetrahedronMesh([(0, 0), (1, 0)], [(0, 1, 2, 3)]), ValueError, r"shape \(n, 3\), got \(2, 2\)"),
@@ -52,6 +53,21 @@ def test_python_rejects_unknown_arguments():
         mp.Slab(mp.vacuum, thickness=1)
     with pytest.raises(TypeError, match="missing 1 required keyword-only argument: 'stop'"):
         mp.Slab(mp.vacuum, start=0)
+
+
+def test_step_count_and_stop_time():
+    ws = film()
+    with pytest.raises(ValueError, match="count"):
+        ws.step(-1)
+    with pytest.raises(TypeError):
+        ws.step(1.5)
+    for tstop in (np.nan, np.inf, -np.inf):
+        with pytest.raises(ValueError, match="tstop"):
+            ws.solve(tstop=tstop)
+    ws.step(0)
+    assert ws.steps == 0
+    ws.step(np.int64(2))
+    assert ws.steps == 2
 
 
 def test_unstable_run():

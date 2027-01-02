@@ -68,7 +68,10 @@ def prepare():
         if not _julia(program, folder, PREPARE, source, revision, version("juliacall")):
             raise RuntimeError("Julia could not install MagnetoPhotonic.jl. The command `python -m magnetophotonic` "
                                "repeats the installation and prints the reason.")
-        (folder / "julia.txt").write_text(str(program), encoding="utf-8")
+        # Readers check this marker before taking the lock. Publish it in one step.
+        marker = folder / "julia.tmp"
+        marker.write_text(str(program), encoding="utf-8")
+        marker.replace(folder / "julia.txt")
     return str(program)
 
 
@@ -100,7 +103,10 @@ def forget():
 
 def checkout():
     """The clone of the repository in which this file lies, whose Julia code is then used, or None."""
-    root = Path(__file__).resolve().parents[3]
+    package = Path(__file__).resolve().parent
+    if package.parent.name != "src" or package.parent.parent.name != "python":
+        return None
+    root = package.parent.parent.parent
     project = root / "Project.toml"
     return root if project.is_file() and 'name = "MagnetoPhotonic"' in project.read_text(encoding="utf-8") else None
 
@@ -115,5 +121,10 @@ def _folder():
 def _prepared(folder):
     """The Julia program of an environment that is ready, or None."""
     note = folder / "julia.txt"
-    program = note.read_text(encoding="utf-8") if note.is_file() else ""
+    try:
+        program = note.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    if not (folder / "Project.toml").is_file() or not (folder / "Manifest.toml").is_file():
+        return None
     return program if program and Path(program).is_file() else None

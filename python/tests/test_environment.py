@@ -30,6 +30,8 @@ def test_prepared_once(depot, monkeypatch):
         calls.append(1)
         folder = env._folder()
         folder.mkdir(parents=True, exist_ok=True)
+        (folder / "Project.toml").touch()
+        (folder / "Manifest.toml").touch()
         (folder / "julia.txt").write_text(str(program), encoding="utf-8")
         return str(program)
 
@@ -42,6 +44,17 @@ def test_prepared_once(depot, monkeypatch):
     program.unlink()  # Julia has been replaced by another version
     env.locate()
     assert len(calls) == 3
+    program.touch()
+    for i, filename in enumerate(("Manifest.toml", "Project.toml"), start=4):
+        (env._folder() / filename).unlink()
+        assert env.locate() == expected and len(calls) == i
+
+
+def test_wheel_ignores_unrelated_julia_project(depot, monkeypatch):
+    (depot / "Project.toml").write_text('name = "MagnetoPhotonic"', encoding="utf-8")
+    path = depot / "Lib" / "site-packages" / "magnetophotonic" / "_environment.py"
+    monkeypatch.setattr(env, "__file__", str(path))
+    assert env.checkout() is None
 
 
 def test_clone_and_release_have_their_own_environments(depot, monkeypatch):

@@ -26,7 +26,7 @@ function MP.objective_slopes(f::PythonFunction{:objective}, runs)
                 others[i][j] = python_result(known, monitor_result(run, k, MP.with_arrays(numbers_of(i, k), nested(path, a))))
                 return or_nan(() -> evaluate(others))
             end
-            new, w, d = array_slopes(with_array, foldl(getindex, path; init = numbers_of(i, k)), value)
+            new, w, d = array_slopes(with_array, foldl(getindex, path; init = numbers_of(i, k)))
             append!(slopes[i], new)
             weight, doubt = max(weight, w), max(doubt, d)
         end
@@ -92,16 +92,18 @@ function or_nan(f)
 end
 
 """
-    array_slopes(f, a, value) -> (slopes, weight, doubt)
+    array_slopes(f, a) -> (slopes, weight, doubt)
 
 The derivatives of the objective f(a) by all `numbers` of an array or number. `weight` is the largest derivative and `doubt` the largest estimated
 error, both multiplied by the size of the numbers.
 """
-function array_slopes(f, a, value)
+function array_slopes(f, a)
     sizes = entry_sizes(a)
     largest = maximum(sizes; init = 0.0)
     slopes, weight, doubt = zeros(length(sizes)), 0.0, 0.0
-    for i in used_entries(f, a, eachindex(sizes), largest, value)
+    # A joint perturbation can cancel even for a linear contrast of four samples.
+    # NumPy objectives are opaque, so check each real degree of freedom separately.
+    for i in eachindex(sizes)
         slopes[i], error = extrapolated(δ -> f(shifted(a, i, δ)), sizes[i], largest)
         weight, doubt = max(weight, largest * abs(slopes[i])), max(doubt, largest * error)
     end
@@ -113,31 +115,12 @@ entry_sizes(a::Real) = [abs(Float64(a))]
 entry_sizes(a::AbstractArray{<:Real}) = Vector{Float64}(abs.(vec(a)))
 entry_sizes(a::AbstractArray{<:Complex}) = repeat(Vector{Float64}(abs.(vec(a))), 2)
 
-"The array a with δ added to its numbers i, of which the real parts come first."
-shifted(a::Real, i, δ) = a + only(δ)
+"The array a with δ added to number i. The real parts come first."
+shifted(a::Real, i, δ) = a + δ
 function shifted(a::AbstractArray, i, δ)
     b = Array{eltype(a) <: Complex ? ComplexF64 : Float64}(a)
-    for (i, δ) in zip(i, δ)
-        b[mod1(i, length(b))] += i > length(b) ? im * δ : δ
-    end
+    b[mod1(i, length(b))] += i > length(b) ? im * δ : δ
     return b
-end
-
-"""
-    used_entries(f, a, range, largest, value) -> [i, …]
-
-The numbers of an array a, among those in the `range`, on which the objective f(a) depends, found by repeated halving. Small irregular changes of all
-numbers in a part show whether the objective depends on any of them, which saves the differences for the others.
-"""
-function used_entries(f, a, range, largest, value)
-    length(range) < 5 && return collect(range)
-    responds = iszero(largest) || any((0.37, 0.71)) do start
-        f(shifted(a, range, 1e-3 * largest .* (mod.(start .+ 0.6180339887 .* range, 1) .- 0.5))) != value
-    end
-    responds || return Int[]
-    length(range) < 17 && return collect(range)
-    middle = (first(range) + last(range)) ÷ 2
-    return [used_entries(f, a, first(range):middle, largest, value); used_entries(f, a, middle+1:last(range), largest, value)]
 end
 
 """
@@ -164,10 +147,19 @@ function differences(f, h)
         rounding = 4eps() * max(abs(above), abs(below)) / h
         return (above - below) / 2h
     end
-    previous = [centred(h)]
-    slope, doubt = previous[1], Inf
+    # A finite objective may only be defined locally. Start the extrapolation
+    # table at the first valid pair so a failed probe cannot poison later rows.
+    slope = centred(h)
+    for _ in 1:20
+        isfinite(slope) && break
+        h /= 2
+        slope = centred(h)
+    end
+    isfinite(slope) || return NaN, Inf
+    previous, doubt = [slope], Inf
     for k in 1:5
         row = [centred(h / 2^k)]
+        isfinite(row[1]) || break
         foreach(j -> push!(row, row[j] + (row[j] - previous[j]) / (4^j - 1)), 1:k)
         change = abs(row[end] - previous[end])
         change ≤ 20rounding && return row[end], 0.0

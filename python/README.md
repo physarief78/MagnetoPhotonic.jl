@@ -34,11 +34,12 @@ r.ahead.flux / mp.incident_spectrum(pulse, wavelengths)     # array([0.1412, 0.1
 ```
 
 The [guide](https://github.com/physarief78/MagnetoPhotonic.jl/blob/v1-dev/docs/src/python.md) describes the interface, including magnets, meshes
-and inverse design, and its differences from Julia. The folder `examples` contains complete scripts.
+and inverse design, and its differences from Julia. Three notebooks in the folder `notebooks` simulate a gold film, switch a magnet with light and design a
+flat lens, and the folder `examples` contains complete scripts. They require Matplotlib and SciPy.
 
 ## Development
 
-In a clone of the repository, `pip install -e "python[test]"` installs the Python package together with the Julia code of the clone. The tests compare
+In a clone of the repository, `pip install -e "python[test,examples]"` installs the Python package together with the Julia code of the clone. The tests compare
 each class and complete simulations with Julia, in every digit. Those of cards, automatic meshes and restart files are skipped if the corresponding
 Julia package is missing:
 

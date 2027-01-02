@@ -158,6 +158,22 @@ julia --project -e "using Pkg; Pkg.test(test_args = [\"yee\", \"quality\"])"
 All parts are listed in `test/runtests.jl`. The tests with Gmsh are located in `test/gmsh`, and those with actual MPI processes in `test/mpi`. To run
 the parts on a graphics card, set `MP_TEST_BACKEND=cuda` in an environment that contains CUDA.jl.
 
+The Python package has tests of its own. They compare each class and complete simulations with Julia, and they also run the notebooks:
+
+```
+pip install -e "python[test,examples]"
+python -m magnetophotonic --add gmsh hdf5
+pytest python
+```
+
+The page [Python reference](@ref) is generated from the docstrings of the Python package. After a change of a docstring or a signature,
+`python docs/python_reference.py` writes it again. The notebooks are stored with their outputs, so they have to be run from the first to the last cell before a
+change is committed.
+
+GitHub runs the Julia tests on Linux and the Python tests on Linux and Windows. The installation jobs also build and install a wheel.
+On a branch or pull request they pair that wheel with the Julia source from the same checkout, even before the release tag exists.
+On a tag they check that the wheel names this exact tag and let it fetch the Julia package as it would for a user.
+
 This site is built with the following commands:
 
 ```

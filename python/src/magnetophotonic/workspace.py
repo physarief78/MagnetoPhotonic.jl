@@ -1,7 +1,9 @@
 """Placing a model on a grid or mesh, and running it."""
 
+import math
 import operator
 import sys
+from itertools import chain
 
 from ._julia import (
     Held, JuliaObject, Record, _Request, bridge, check_backend, evaluate, function, hold, require, run, warn,
@@ -159,7 +161,10 @@ class Workspace(Held, Saved):
              pml_initialization=pml_initialization)
 
     def step(self, count=1):
-        """Advance by `count` steps."""
+        """Advance by `count` steps, where `count` is a non-negative integer."""
+        count = operator.index(count)
+        if count < 0:
+            raise ValueError("count must be non-negative")
         self._advance(count)
 
     def solve(self, *, tstop, checkpoint_path=None, checkpoint_every=0):
@@ -171,15 +176,18 @@ class Workspace(Held, Saved):
         With a `checkpoint_path`, the run writes a restart file at the end, and additionally whenever the number of
         steps is a multiple of `checkpoint_every`.
         """
+        tstop = float(tstop)
+        if not math.isfinite(tstop):
+            raise ValueError("tstop must be finite")
         every = operator.index(checkpoint_every)
         if every < 0 or every > 0 and checkpoint_path is None:
             raise ValueError("checkpoint_every is a number of steps and requires a checkpoint_path")
         if checkpoint_path is not None:
             require("hdf5")
         now = self.steps
-        end = now + run(bridge().steps_until, self._jl, float(tstop))
+        end = now + run(bridge().steps_until, self._jl, tstop)
         stops = range((now // every + 1) * every, end, every) if every else ()
-        for stop in (*stops, end):
+        for stop in chain(stops, (end,)):
             self._advance(stop - self.steps)
             if checkpoint_path is not None:
                 self.save_checkpoint(checkpoint_path)

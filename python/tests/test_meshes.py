@@ -1,5 +1,8 @@
 """Generated, stored and moved meshes are those of Julia, and so are the results on them."""
 
+import subprocess
+import sys
+
 import numpy as np
 import pytest
 
@@ -11,6 +14,18 @@ pytestmark = pytest.mark.usefixtures("gmsh")
 
 def assert_same_mesh(reference, ours, theirs):
     assert reference("(a, b) -> a.points == b.points && MP.simplices(a) == MP.simplices(b)")(ours._jl, theirs)
+
+
+def test_gmsh_after_hashlib():
+    """Start fresh so other tests cannot have loaded both OpenSSL libraries already."""
+    code = """
+import hashlib
+from magnetophotonic._julia import require
+require("gmsh")
+import ssl
+ssl.create_default_context()
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
 
 
 def test_generated_mesh(reference, tmp_path):
