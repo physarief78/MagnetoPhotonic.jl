@@ -621,7 +621,7 @@ function add_snapshot!(way::LLGBack, gradient, state::SpinState, s::MagnetSnapsh
     n_dark = s.after > 0 ? ceil(Int, s.after / s.step - 1e-9) : 0
     dt_dark = n_dark > 0 ? s.after / n_dark : 0.0
     # Chunk dark history if it would take more than an eighth of free device memory.
-    free = something(free_memory(backend), 0.5 * Sys.free_memory())
+    free = something(free_memory(backend), 0.5 * free_host_memory())
     budget = max(24 * n, floor(Int, 0.125 * free))
     dark_stretch = n_dark > 0 ? max(1, min(n_dark, budget ÷ (24 * n))) : 0
     anchors = Vector{Vector{NTuple{3,Float64}}}()

@@ -1,6 +1,6 @@
 name: macOS
 
-# Trial of both packages on a Mac with an Apple processor. It runs only on the branch "macos-trial".
+# Second trial on a Mac with an Apple processor: the parts that failed or did not start in the first one.
 on:
   push:
     branches: [macos-trial]
@@ -9,17 +9,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.sha }}
   cancel-in-progress: true
 
 defaults:
   run:
     shell: bash
-
-env:
-  RUNS: python/tests/test_runs_yee.py python/tests/test_runs_dg.py python/tests/test_magnets.py python/tests/test_checkpoints.py python/tests/test_meshes.py
-  DESIGN: python/tests/test_design.py python/tests/test_design_models.py
-  NOTEBOOKS: python/tests/test_notebooks.py
 
 jobs:
   julia:
@@ -29,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [yee, dg, films, ports, waves, magnets, steps, refinement, design, shapes, switching, spins, hybrid, checkpoint, roofline, ranks, ranks_dg, quality, gmsh, mpi]
+        part: [dg, spins, gmsh, switching, roofline, waves]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,6 +39,8 @@ jobs:
       - name: Describe the computer
         run: julia --startup-file=no -e 'using InteractiveUtils; versioninfo(); println("free ", Sys.free_memory() / 2^30, " of ", Sys.total_memory() / 2^30, " GiB")'
       - uses: julia-actions/julia-buildpkg@v1
+      - name: Compare the two measures of free memory
+        run: julia --startup-file=no --project=. -e 'using MagnetoPhotonic; println("unused ", Sys.free_memory() / 2^30, ", available ", MagnetoPhotonic.free_host_memory() / 2^30, " of ", Sys.total_memory() / 2^30, " GiB")'
       - uses: julia-actions/julia-runtest@v1
         if: matrix.part != 'gmsh' && matrix.part != 'mpi'
         with:
@@ -60,38 +57,3 @@ jobs:
           julia --project=test/mpi -e 'using Pkg; Pkg.instantiate()'
           julia --project=test/mpi test/mpi/runtests.jl
 
-  python:
-    name: Python - ${{ matrix.part }}
-    runs-on: macos-latest
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [interface, runs, design, notebooks]
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.13'
-      - uses: julia-actions/setup-julia@v2
-        with:
-          version: '1'
-      - uses: julia-actions/cache@v2
-        with:
-          cache-name: macos-python
-          include-matrix: false
-      - name: Install the package
-        run: |
-          python -m pip install -e "python[test,examples]"
-          python -m magnetophotonic --add gmsh hdf5
-      - name: Test
-        run: |
-          case "${{ matrix.part }}" in
-            runs)      files="$RUNS" ;;
-            design)    files="$DESIGN" ;;
-            notebooks) files="$NOTEBOOKS" ;;
-            interface) files="python/tests $(printf -- '--ignore=%s ' $RUNS $DESIGN $NOTEBOOKS)" ;;
-          esac
-          python -m pytest -ra --durations=10 $files

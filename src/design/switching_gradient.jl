@@ -206,7 +206,7 @@ function build_llb_run(model, ws, magnet::FourTemperatureLLBState, state, nsteps
 end
 
 function spin_stretch_plan(ws, magnet::DynamicLLGState, state, options, stretch; need_currents::Bool = true, stage_window = nothing)
-    free = something(free_memory(options.backend), 0.5 * Sys.free_memory())
+    free = something(free_memory(options.backend), 0.5 * free_host_memory())
     budget = RECORD_SHARE * max(0.0, free - state)
     n = length(magnet.spins.m)
     opt = magnet.optical === nothing ? 0 : 3 * sizeof(field_type(options.precision))
@@ -384,14 +384,14 @@ How many steps the record of a stretch can hold: a multiple of the steps in a wi
 """
 function stretch_length(ws, magnet::FourTemperatureLLBState, state, options)
     (; every, medium) = magnet.term
-    free = something(free_memory(options.backend), 0.5 * Sys.free_memory())
+    free = something(free_memory(options.backend), 0.5 * free_host_memory())
     cells = length(magnet.cells) * (sizeof(eltype(magnet.cells)) + 3 * sizeof(field_type(options.precision)))
     window = every * level_size(ws, medium) + cells
     return max(1, floor(Int, RECORD_SHARE * max(0.0, free - state) / window)) * every
 end
 
 function stretch_length(ws, magnet::DynamicLLGState, state, options; need_currents::Bool = true)
-    free = something(free_memory(options.backend), 0.5 * Sys.free_memory())
+    free = something(free_memory(options.backend), 0.5 * free_host_memory())
     n = length(magnet.spins.m)
     opt = magnet.optical === nothing ? 0 : 3 * sizeof(field_type(options.precision))
     per_step = level_size(ws, magnet.term.medium; need_currents) + n * (2 * sizeof(NTuple{3,Float64}) + opt)

@@ -56,7 +56,7 @@
         ports = (a = ModePort(position = 1.4e-6, modes = 2), b = ModePort(position = 2.6e-6, direction = -1, modes = 2))
         m = model(s; sources = (ModeSource(ports.a; wavelength = 1.55e-6, duration = 20e-15),), monitors = (; S = SParameterMonitor(ports; wavelengths = λs)),
                   boundaries = (CPML(thickness = 1e-6, axes = (:x,)),))
-        ws = discretize(m, NodalDGTD(; mesh = GmshMesher(h_max = 0.5e-6, curvature_grading = 8), degree = 3); verbose = false)
+        ws = discretize(m, NodalDGTD(; mesh = GmshMesher(h_max = 0.5e-6, curvature_grading = 12), degree = 3); verbose = false)
         section = ws.states[findfirst(x -> x isa MP.ModeSourceDGState, ws.states)].section
         @test any(((k, f),) -> MP.straight_face(ws.mesh, k, f) === nothing, section.faces)
         S = solve!(ws; tstop = 200e-15).S
