@@ -64,11 +64,11 @@ The notebooks explain each step and contain their results, which GitHub displays
 
 | Notebook | What it shows |
 |:--|:--|
-| [`first_simulation.ipynb`](https://github.com/physarief78/MagnetoPhotonic.jl/blob/v1.0.0-rc1/python/notebooks/first_simulation.ipynb) | a gold film in one dimension, its thickness and the size of the cells, next to the exact result |
-| [`magnetic_switching.ipynb`](https://github.com/physarief78/MagnetoPhotonic.jl/blob/v1.0.0-rc1/python/notebooks/magnetic_switching.ipynb) | how much light switches a GdFeCo film, for pulses from 20 fs to 10 ps |
-| [`flat_lens.ipynb`](https://github.com/physarief78/MagnetoPhotonic.jl/blob/v1.0.0-rc1/python/notebooks/flat_lens.ipynb) | a flat lens, designed with gradients and the optimizer of SciPy |
+| [`first_simulation.ipynb`](https://github.com/physarief78/MagnetoPhotonic.jl/blob/v1.0.0/python/notebooks/first_simulation.ipynb) | a gold film in one dimension, its thickness and the size of the cells, next to the exact result |
+| [`magnetic_switching.ipynb`](https://github.com/physarief78/MagnetoPhotonic.jl/blob/v1.0.0/python/notebooks/magnetic_switching.ipynb) | how much light switches a GdFeCo film, for pulses from 20 fs to 10 ps |
+| [`flat_lens.ipynb`](https://github.com/physarief78/MagnetoPhotonic.jl/blob/v1.0.0/python/notebooks/flat_lens.ipynb) | a flat lens, designed with gradients and the optimizer of SciPy |
 
-The folder [`python/examples`](https://github.com/physarief78/MagnetoPhotonic.jl/tree/v1.0.0-rc1/python/examples) contains scripts:
+The folder [`python/examples`](https://github.com/physarief78/MagnetoPhotonic.jl/tree/v1.0.0/python/examples) contains scripts:
 
 | Script | What it shows |
 |:--|:--|

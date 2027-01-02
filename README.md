@@ -138,6 +138,10 @@ intended for problems in which the magnetization has to *evolve*, and for those 
 
 Meep offers cylindrical coordinates, nonlinear media and a library of materials, and it has a large community and years of use on large clusters.
 
+## Contributing
+
+Error reports, corrections and new physics are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to submit them.
+
 ## Citing
 
 Please cite the software record of the release that was used. The concept DOI [10.5281/zenodo.21866442](https://doi.org/10.5281/zenodo.21866442)

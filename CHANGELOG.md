@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.0.0 - unreleased
+## v1.0.0 - 2027-01-02
 
 Version 1 is a new code with a new interface, and scripts and restart files of v0.3.0 are not compatible with it. The research paper is based on
 v0.3.0, which remains available at its tag. The correspondence of the names is given on the documentation page "Coming from v0.3.0".
@@ -37,6 +37,8 @@ v0.3.0, which remains available at its tag. The correspondence of the names is g
   remain valid throughout version 1.
 - The package now has a documentation site, 23 examples that share one environment, and scripts that determine the accuracy of each solver
   (`validation`).
+- `CONTRIBUTING.md` describes how errors are reported and changes are submitted, and the documentation page "Notation and conventions" lists the
+  symbols, units and positions of the fields that the code uses.
 
 ### Changed since v0.3.0
 

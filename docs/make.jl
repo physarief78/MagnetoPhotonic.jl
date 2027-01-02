@@ -34,10 +34,12 @@ makedocs(;
             "Restart files and several processes" => "guide/distributed.md",
         ],
         "Mathematical formulation" => "theory.md",
+        "Notation and conventions" => "notation.md",
         "Verification" => "verification.md",
         "Numerical limits" => "limits.md",
         "Examples" => "examples.md",
         "Developer guide" => "developer.md",
+        "Making a release" => "releasing.md",
         "Coming from v0.3.0" => "migration.md",
         "Reference" => [
             "Models, scenes and media" => "api/models.md",

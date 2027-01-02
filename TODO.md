@@ -1,12 +1,46 @@
 # Roadmap
 
-Features take priority over speed. Each idea for higher speed is tried at most three times.
+Readability and features take priority over speed. Each idea for higher speed is tried at most three times.
 
-# Before the release of 1.0
+# Readability
 
-- The installation from the tag `v1.0.0-rc1` has to be tested in Julia and in Python.
-- The revision `v1.0.0-rc1` in `python/src/magnetophotonic/_environment.py`, in the documentation and in the notebooks has to be
-  replaced by `v1.0.0`, and later by the tag of each release.
+The first principle of `CONTRIBUTING.md` is that the code can be compared with its equations line by line. The parts listed below do not meet it yet. In
+`src` and `ext`, 46 of 1,850 functions have more than 50 lines and 10 have more than 100. Each part should be revised in a pull request of its own, which
+leaves the results unchanged and is accompanied by a measurement of the time per step.
+
+- Maxwell's equations on 3D meshes. The same equations are written five times: in `straight_element_3d!` and `curved_element_3d!` for processors, and in
+  `dg3d_linear_block!`, `dg3d_straight_block!` and `dg3d_curved_wadg_block!` (147 lines) for graphics cards. The derivatives, the flux through the faces
+  and the mass matrix should each be one function that all five use. The file `src/terms/linear_maxwell.jl` has 1,773 lines and should be divided into
+  one file for the grid, one for 2D meshes and one for 3D meshes.
+- Thin films as sheets. `film_stage!` (150 lines, processors) and `film_stage_gpu!` (304 lines, graphics cards) contain the same equations twice. One
+  function for each step, namely the curl along the film, the exchange across it, the poles and the absorbing layers, should serve both.
+- Coupling of a grid and a mesh. `build_hybrid_coupler` (184 lines) repeats the same search for E and for H, which one function could perform for both.
+  The equations of the coupling are described only briefly in the documentation and should be added to the page "Mathematical formulation".
+- Magnets on uniform grids. `follow_magnetization_uniform!` contains the same average three times, once for each axis, and `detect_uniform_yee_magnet`
+  and `detect_uniform_ife_box` test the same conditions. One description of a uniform magnet and one function with the axis as an argument would
+  suffice.
+- Gradients through a magnet. `spin_param_step!` has 36 arguments, `turn_cells_back!` 19 and `window_back!` 18. Arguments that belong together should form
+  a struct with a name, and the transposed equations should be derived in the documentation.
+- The switching rule of GdFeCo. `switching_rule` contains about twenty calibrated numbers without names. They should become named parameters with a unit
+  and a note on their origin.
+- Preparation of a run: `geometry` in the extension for Gmsh (169 lines), `discretize` for hybrid runs (117), `dg_mesh` in 3D (110), `stable_time_step`
+  (109), `YeeMaterial` (102) and `_build_dg_workspace` (95). Each of them should be divided into functions with names.
+- Restart files. `src/core/checkpoint_io.jl` has 1,484 lines and the extension for HDF5 1,012. They could be divided according to the type of simulation.
+- Links from each equation on the page "Mathematical formulation" to the function that implements it.
+- Long lines. In `src`, 5,361 of 36,831 lines have more than 92 characters, as do 343 lines of the Python package. They should be shortened when the
+  surrounding code is revised.
+
+# Automatic checks
+
+Each of the following items is in use at DFTK.jl or at the Atomic Simulation Environment and is still missing here:
+
+- A rule on GitHub that permits a merge into `main` only after selected jobs have passed.
+- Tests of the Julia package on Windows and macOS. At present they run on Linux only, and the Python package is tested on Linux and Windows.
+- A measurement of the share of the code that the tests cover.
+- Style and type checks of the Python package with ruff and mypy.
+- Tests with the oldest supported versions of the dependencies. At present only the oldest version of Julia is tested.
+- Tests that run the short scripts in `examples`.
+- A place for questions, such as GitHub Discussions, and a page with answers to frequent questions once the first ones have been asked.
 
 # After the release: other graphics cards and larger machines
 

@@ -2,7 +2,8 @@ cff-version: 1.2.0
 message: "If you use MagnetoPhotonic.jl, please cite the software and the research paper below."
 title: MagnetoPhotonic.jl
 type: software
-version: 1.0.0-rc1
+version: 1.0.0
+date-released: 2027-01-02
 authors:
   - family-names: Mulyana
     given-names: Muhammad Arief

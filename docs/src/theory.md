@@ -6,7 +6,7 @@ Fields vary as ``e^{-iωt}``. Every spectrum is ``\tilde f(ω) = \sum_n f(t_n)\,
 
 All inputs and results are in SI units. Internally, lengths are measured in units of ``L_0 = 1`` µm and electric fields in units of ``E_0 = 1`` V/m,
 with ``ε_0 = μ_0 = c_0 = 1``. The equations below are written in these units, and [`OpticalUnits`](@ref) lists the remaining ones. The physical
-constants are those of CODATA 2022.
+constants are those of CODATA 2022. [Notation and conventions](@ref) lists the symbols and their names in the code.
 
 ## Equations
 

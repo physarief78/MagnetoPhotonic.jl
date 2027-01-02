@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "magnetophotonic"
-version = "1.0.0rc1"
+version = "1.0.0"
 description = "Simulation of light in nanostructures and magnetic media: the Python interface of MagnetoPhotonic.jl"
 readme = "README.md"
 requires-python = ">=3.10"
